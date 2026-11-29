@@ -1,0 +1,17 @@
+# swx-vfl-one.txt (DRAFTER round 237, lever VF1L = fn4 dspark_conf_rows N + 1000 x T; COORD-NOTE 07:54 26.11.; READY 09:4x): in-process arms for
+# kit/vfl-one.sh (lq349-db5's one-node form on radiance-local:ds41-drafter-vfl-9e301462); lines 'LABEL N GENS JSON', every arm sets both keys.
+# s = served (gate 0.5 at 1 decoded sequence, no plane at 2..5, budget 3.0 at 6..11, 2.0 from 12) = lq349's s; v17 = VF1L: the same tiers, VF1's
+# cumulative cut at 0.17 at 1..5 decoded sequences (rows 17000 = no load bound + T 17); vb17 / sb = again (A B B A a load).
+warm 4 1 {"dspark_conf":122006330,"dspark_conf_rows":1}
+s 1 3 {"dspark_conf":122006330,"dspark_conf_rows":1}
+v17 1 3 {"dspark_conf":122006330,"dspark_conf_rows":17000}
+vb17 1 3 {"dspark_conf":122006330,"dspark_conf_rows":17000}
+sb 1 3 {"dspark_conf":122006330,"dspark_conf_rows":1}
+s 4 3 {"dspark_conf":122006330,"dspark_conf_rows":1}
+v17 4 3 {"dspark_conf":122006330,"dspark_conf_rows":17000}
+vb17 4 3 {"dspark_conf":122006330,"dspark_conf_rows":17000}
+sb 4 3 {"dspark_conf":122006330,"dspark_conf_rows":1}
+s 8 2 {"dspark_conf":122006330,"dspark_conf_rows":1}
+v17 8 2 {"dspark_conf":122006330,"dspark_conf_rows":17000}
+vb17 8 2 {"dspark_conf":122006330,"dspark_conf_rows":17000}
+sb 8 2 {"dspark_conf":122006330,"dspark_conf_rows":1}

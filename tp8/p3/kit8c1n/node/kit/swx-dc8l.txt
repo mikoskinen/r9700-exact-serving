@@ -1,0 +1,17 @@
+t4 a1,c8,c16,c32,cold {"pp_tband": 4, "pp_lead_seg": 0}
+t4l5 a1,c8,c16,c32,loadid32 {"pp_tband": 4, "pp_lead_seg": 141914}
+t4l4 c8,c16 {"pp_tband": 4, "pp_lead_seg": 141898}
+t5 a1,c8,c16,c32,loadid32 {"pp_tband": 5, "pp_lead_seg": 0}
+t5l5 a1,c8,c16,c32,cold {"pp_tband": 5, "pp_lead_seg": 141914}
+t4bs c8,c16,c32 {"pp_tband": 4, "pp_bg_split": 2, "pp_lead_seg": 0}
+t4sp c8,c16,c32 {"pp_tband": 4, "host_spin": 1812, "pp_lead_seg": 0}
+t4sl c8,c16,c32 {"pp_tband": 4, "host_slack": 1, "pp_lead_seg": 0}
+t5ss a1,c8,c16,c32,cold,loadid32 {"pp_tband": 5, "host_spin": 1812, "host_slack": 1, "pp_lead_seg": 0}
+t5ssl5 a1,c8,c16,c32,loadid32 {"pp_tband": 5, "host_spin": 1812, "host_slack": 1, "pp_lead_seg": 141914}
+t4b c8,c16,c32 {"pp_tband": 4, "pp_lead_seg": 0}
+t4l5b c8 {"pp_tband": 4, "pp_lead_seg": 141914}
+t5b c8,c16,c32 {"pp_tband": 5, "pp_lead_seg": 0}
+t5l5b c8 {"pp_tband": 5, "pp_lead_seg": 141914}
+t4l4t c8,c16 {"pp_tband": 4, "pp_lead_seg": 404034}
+t4l3t a1,c8,loadid32 {"pp_tband": 4, "pp_lead_seg": 404018}
+t5l4t c8 {"pp_tband": 5, "pp_lead_seg": 404034}

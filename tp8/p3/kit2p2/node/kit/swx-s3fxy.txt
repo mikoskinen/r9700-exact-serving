@@ -1,0 +1,8 @@
+s2 a1,c16,c32 {"ds41_shexp_lane": 2, "ds41_wmk": 2, "ds41_e2": 1}
+s6 a1,c16,c32 {"ds41_shexp_lane": 6, "ds41_wmk": 2, "ds41_e2": 1}
+w11 c16,c32 {"ds41_shexp_lane": 2, "ds41_wmk": 11, "ds41_e2": 1}
+s6w11 a1,c16,c32,loadid32 {"ds41_shexp_lane": 6, "ds41_wmk": 11, "ds41_e2": 1}
+s6w11f a1,c16,c32 {"ds41_shexp_lane": 6, "ds41_wmk": 11, "ds41_e2": 3}
+s2b c16,c32 {"ds41_shexp_lane": 2, "ds41_wmk": 2, "ds41_e2": 1}
+s6w11fx a1,c16,c32 {"ds41_shexp_lane": 6, "ds41_wmk": 11, "ds41_e2": 3, "drafter_mx": 6}
+s6w11fy a1,c16,c32 {"ds41_shexp_lane": 6, "ds41_wmk": 11, "ds41_e2": 3, "drafter_mx": 7}

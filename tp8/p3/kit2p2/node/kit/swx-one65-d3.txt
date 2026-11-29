@@ -1,0 +1,4 @@
+d2 c32 {"dspark_mhr": 2033407, "ds41_rr1": 1, "drafter_bf": 120}
+d3 a1,loadid32,c32 {"dspark_mhr": 2033407, "ds41_rr1": 1, "drafter_bf": 120, "sched_row_cap": 64, "ds41_argather": 64}
+d3b c32 {"dspark_mhr": 2033407, "ds41_rr1": 1, "drafter_bf": 120, "sched_row_cap": 64, "ds41_argather": 64}
+d2b c32 {"dspark_mhr": 2033407, "ds41_rr1": 1, "drafter_bf": 120}

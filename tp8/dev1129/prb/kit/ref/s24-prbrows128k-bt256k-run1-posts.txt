@@ -1,0 +1,5 @@
+{"pp_tband":6,"ds41_sphc_attn":195,"pp_prb_x":23041915,"sched_tail_inner":133664,"ds41_bi":119,"pp_bg_room":1159729216,"arena_hold":300000,"stage_noyield":0,"pp_send_ash":0,"aql_waitk":0,"pp_cold_bg":1}
+{"sched_row_cap":64,"pp_merge":0,"dspark_conf":123006330,"draft_short_blk":4,"draft_occ":17,"draft_dcap":4,"ds41_e2":35,"ds41_wmk":40019,"ds41_argather":64,"dspark_mhr":17237759,"drafter_bf":120}
+{"pc_entry":16,"sched_bi_srpt":20000,"pc_unrest":3,"pc_keep":17,"pp_lbp":0,"pp_dha":0,"pp_lead_seg":0}
+{"heat_min_gain_x100":75,"heat_hyst_x100":125,"pp_bg_room":2101312,"arena_hold":300000}
+{"pp_prb_x":0}

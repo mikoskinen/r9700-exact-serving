@@ -1,0 +1,5 @@
+twc0 a1,loadid32,c16,c32,cold {"draft_occ": 17, "drafter_mx": 2, "draft_dcap_n": 108, "ds41_twin": 0}
+twc16 a1,loadid32 {"draft_occ": 17, "drafter_mx": 2, "draft_dcap_n": 108, "ds41_twin": 16}
+twc7 a1,loadid32,c16,c32,cold {"draft_occ": 17, "drafter_mx": 2, "draft_dcap_n": 108, "ds41_twin": 7}
+twc23 a1,loadid32,c16,c32,cold {"draft_occ": 17, "drafter_mx": 2, "draft_dcap_n": 108, "ds41_twin": 23}
+twc31 a1,loadid32,c16,c32,cold {"draft_occ": 17, "drafter_mx": 2, "draft_dcap_n": 108, "ds41_twin": 31, "ds41_engdd": 0}

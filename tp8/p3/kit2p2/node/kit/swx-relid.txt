@@ -1,0 +1,1 @@
+xr a1,loadid32 {"pc_keep":17,"pp_long_bg":1026,"sched_bi_srpt":20000,"ix_lds":14,"pc_unrest":3,"tape_cap":256}

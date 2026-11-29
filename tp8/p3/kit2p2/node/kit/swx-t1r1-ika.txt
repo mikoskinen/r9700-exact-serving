@@ -1,0 +1,6 @@
+a8 a1,c16,c32 {"drafter_mx": 8, "dspark_mhr": 7, "dspark_walk": 1, "ds41_e2": 3}
+w7 a1,c16,c32 {"drafter_mx": 7, "dspark_mhr": 7, "dspark_walk": 1, "ds41_e2": 3}
+d1543 a1,c16,c32 {"drafter_mx": 7, "dspark_mhr": 1543, "dspark_walk": 1, "ds41_e2": 3}
+p1799w3 a1,c16,c32 {"drafter_mx": 7, "dspark_mhr": 1799, "dspark_walk": 3, "ds41_e2": 3}
+e23 a1,c16,c32,loadid32 {"drafter_mx": 7, "dspark_mhr": 1799, "dspark_walk": 3, "ds41_e2": 23}
+a8b c16,c32 {"drafter_mx": 8, "dspark_mhr": 7, "dspark_walk": 1, "ds41_e2": 3}

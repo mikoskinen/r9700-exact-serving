@@ -1,0 +1,17 @@
+# DRAFTER track round 72 ASK UPDATE (FINDINGS 'DRAFTER track ASK UPDATE 19:50'): START QD on image ds41-drafter-dkp-129f6a0c (= ds41-drafter-dpre-049e1f33 + lever DKP's deepseek41.so), start env as arms-tp4-qd.txt's + RADIANCE_DS41_DSPARK_DKP=0; P / E / K as arms-tp4-qd.txt, Q = K + lever DKP (dspark_mhr + 64 = 127: the context pass's three window-key projections started together, each into its own rows; rule A); P E K Q Q K E P a load
+dP8a 8 2 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1, "dspark_mhr": 23, "dspark_hs": 1, "ds41_f32dec": 1}
+dE8a 8 2 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1, "dspark_mhr": 63, "dspark_hs": 1, "ds41_f32dec": 1}
+dK8a 8 2 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1, "dspark_mhr": 63, "dspark_hs": 1, "ds41_f32dec": 9}
+dQ8a 8 2 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1, "dspark_mhr": 127, "dspark_hs": 1, "ds41_f32dec": 9}
+dQ8b 8 2 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1, "dspark_mhr": 127, "dspark_hs": 1, "ds41_f32dec": 9}
+dK8b 8 2 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1, "dspark_mhr": 63, "dspark_hs": 1, "ds41_f32dec": 9}
+dE8b 8 2 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1, "dspark_mhr": 63, "dspark_hs": 1, "ds41_f32dec": 1}
+dP8b 8 2 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1, "dspark_mhr": 23, "dspark_hs": 1, "ds41_f32dec": 1}
+dP16a 16 2 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1, "dspark_mhr": 23, "dspark_hs": 1, "ds41_f32dec": 1}
+dE16a 16 2 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1, "dspark_mhr": 63, "dspark_hs": 1, "ds41_f32dec": 1}
+dK16a 16 2 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1, "dspark_mhr": 63, "dspark_hs": 1, "ds41_f32dec": 9}
+dQ16a 16 2 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1, "dspark_mhr": 127, "dspark_hs": 1, "ds41_f32dec": 9}
+dQ16b 16 2 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1, "dspark_mhr": 127, "dspark_hs": 1, "ds41_f32dec": 9}
+dK16b 16 2 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1, "dspark_mhr": 63, "dspark_hs": 1, "ds41_f32dec": 9}
+dE16b 16 2 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1, "dspark_mhr": 63, "dspark_hs": 1, "ds41_f32dec": 1}
+dP16b 16 2 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1, "dspark_mhr": 23, "dspark_hs": 1, "ds41_f32dec": 1}

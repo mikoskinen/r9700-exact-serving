@@ -1,0 +1,5 @@
+# Technical Review: CPython Standard Library Source Files
+
+## Overview
+
+The files provided are a cross-section of CPython's standard library, spanning bootstrap modules (`__future__`, `__hello__`, `spam`), platform support (`_aix_support`, `_android_support`, `_apple

@@ -1,0 +1,1 @@
+tw15 a1,loadid32,c16,c32,cold {"draft_occ": 17, "drafter_mx": 2, "draft_dcap_n": 108, "ds41_twin": 15, "ds41_engdd": 0}

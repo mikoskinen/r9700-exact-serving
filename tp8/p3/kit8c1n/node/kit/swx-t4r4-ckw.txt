@@ -1,0 +1,6 @@
+ck0 c16 {"aql_ika": 2, "aql_cik": 0}
+ck1 c16 {"aql_ika": 2, "aql_cik": 1}
+ck8192 a1,c16 {"aql_ika": 2, "aql_cik": 8192}
+ck8192b c16 {"aql_ika": 2, "aql_cik": 8192}
+ck1b c16 {"aql_ika": 2, "aql_cik": 1}
+ck0b c16 {"aql_ika": 2, "aql_cik": 0}

@@ -1,0 +1,6 @@
+X16 a1,c16,c32,loadid32 {"ds41_shexp_lane": 6, "ds41_e2": 1, "drafter_mx": 7, "exl3_x3d": 2, "exl3_x3d_pf": 1, "ix_lds": 6, "draft_short_blk": 2, "sched_row_cap": 48, "ds41_argather": 48, "ds41_wmk": 16}
+d3X16 a1,c32,loadid32 {"ds41_shexp_lane": 6, "ds41_e2": 1, "drafter_mx": 7, "exl3_x3d": 2, "exl3_x3d_pf": 1, "ix_lds": 6, "draft_short_blk": 3, "sched_row_cap": 64, "ds41_argather": 64, "ds41_wmk": 16}
+d3X17 a1,c32,loadid32 {"ds41_shexp_lane": 6, "ds41_e2": 1, "drafter_mx": 7, "exl3_x3d": 2, "exl3_x3d_pf": 1, "ix_lds": 6, "draft_short_blk": 3, "sched_row_cap": 64, "ds41_argather": 64, "ds41_wmk": 17}
+X162 c16,c32 {"ds41_shexp_lane": 6, "ds41_e2": 1, "drafter_mx": 7, "exl3_x3d": 2, "exl3_x3d_pf": 1, "ix_lds": 6, "draft_short_blk": 2, "sched_row_cap": 48, "ds41_argather": 48, "ds41_wmk": 16}
+d3X162 c32 {"ds41_shexp_lane": 6, "ds41_e2": 1, "drafter_mx": 7, "exl3_x3d": 2, "exl3_x3d_pf": 1, "ix_lds": 6, "draft_short_blk": 3, "sched_row_cap": 64, "ds41_argather": 64, "ds41_wmk": 16}
+d3X172 c32 {"ds41_shexp_lane": 6, "ds41_e2": 1, "drafter_mx": 7, "exl3_x3d": 2, "exl3_x3d_pf": 1, "ix_lds": 6, "draft_short_blk": 3, "sched_row_cap": 64, "ds41_argather": 64, "ds41_wmk": 17}

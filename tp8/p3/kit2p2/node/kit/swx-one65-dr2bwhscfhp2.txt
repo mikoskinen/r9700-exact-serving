@@ -1,0 +1,20 @@
+d0 a1,u1,c1,c4,c8,c16,c32 {"dspark_mhr": 2033407, "ds41_rr1": 1, "drafter_bf": 120}
+dbw a1,loadid32,c16,c32 {"dspark_mhr": 2033407, "ds41_rr1": 1, "drafter_bf": 120, "ds41_bi": 14}
+dhs a1,loadid32,c16,c32 {"dspark_mhr": 2033407, "ds41_rr1": 1, "drafter_bf": 120, "ds41_wmk": 119}
+dwr a1,loadid32,c1,c4,c8,c16,c32 {"dspark_mhr": 8382207, "ds41_rr1": 1, "drafter_bf": 120}
+do10 a1,loadid32,c1,c4,c8 {"dspark_mhr": 8382207, "ds41_rr1": 1, "drafter_bf": 10120}
+dos a1,loadid32,c1,c4,c8 {"dspark_mhr": 8382207, "ds41_rr1": 1, "drafter_bf": 1608120}
+do20 c8 {"dspark_mhr": 8382207, "ds41_rr1": 1, "drafter_bf": 20120}
+do20b c8 {"dspark_mhr": 8382207, "ds41_rr1": 1, "drafter_bf": 20120}
+do10b c1,c4,c8 {"dspark_mhr": 8382207, "ds41_rr1": 1, "drafter_bf": 10120}
+dosb c1,c4,c8 {"dspark_mhr": 8382207, "ds41_rr1": 1, "drafter_bf": 1608120}
+dwrb c1,c4,c8,c16,c32 {"dspark_mhr": 8382207, "ds41_rr1": 1, "drafter_bf": 120}
+dbwb c16,c32 {"dspark_mhr": 2033407, "ds41_rr1": 1, "drafter_bf": 120, "ds41_bi": 14}
+dhsb c16,c32 {"dspark_mhr": 2033407, "ds41_rr1": 1, "drafter_bf": 120, "ds41_wmk": 119}
+d0b a1,u1,c1,c4,c8,c16,c32 {"dspark_mhr": 2033407, "ds41_rr1": 1, "drafter_bf": 120}
+dcf a1,loadid32,c16,c32 {"dspark_mhr": 2033407, "ds41_rr1": 1, "drafter_bf": 120, "ds41_wmk": 10119}
+dhsc c16,c32 {"dspark_mhr": 2033407, "ds41_rr1": 1, "drafter_bf": 120, "ds41_wmk": 119}
+dcfb a1,c16,c32 {"dspark_mhr": 2033407, "ds41_rr1": 1, "drafter_bf": 120, "ds41_wmk": 10119}
+dhp a1,c4,c8,c16 {"dspark_mhr": 2033407, "ds41_rr1": 1, "drafter_bf": 120, "ds41_wmk": 20119}
+dhsd c4,c8,c16 {"dspark_mhr": 2033407, "ds41_rr1": 1, "drafter_bf": 120, "ds41_wmk": 119}
+dhpb c4,c8,c16 {"dspark_mhr": 2033407, "ds41_rr1": 1, "drafter_bf": 120, "ds41_wmk": 20119}

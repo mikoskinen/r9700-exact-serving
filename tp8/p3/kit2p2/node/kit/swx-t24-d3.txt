@@ -1,0 +1,4 @@
+d2 a1,c16,c32 {"draft_short_blk": 2, "sched_row_cap": 48, "ds41_argather": 48, "ds41_wmk": 2}
+d3 a1,c16,c32,loadid32 {"draft_short_blk": 3, "sched_row_cap": 64, "ds41_argather": 64, "ds41_wmk": 8}
+d2b c16,c32 {"draft_short_blk": 2, "sched_row_cap": 48, "ds41_argather": 48, "ds41_wmk": 2}
+d3b c16,c32 {"draft_short_blk": 3, "sched_row_cap": 64, "ds41_argather": 64, "ds41_wmk": 8}

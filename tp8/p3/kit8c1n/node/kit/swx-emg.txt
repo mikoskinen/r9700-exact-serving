@@ -1,0 +1,5 @@
+# DRAFTER track round 74 (lever EMG, rule A): the pair's drafter arms on image ds41-drafter-emg-e25e169c with RADIANCE_DS41_DSPARK_EMG=0 in the leader's PPENV beside swx-dkp.txt's env (MHR=7, DPR / DPH / DQR / DKP = 0): m127 = swx-dkp.txt's, m255 = m127 + EMG (dspark_mhr + 128)
+m127 a1,c16,c32,loadid32 {"dspark_mhr": 127}
+m255 a1,c16,c32,loadid32 {"dspark_mhr": 255}
+m255b c16,c32 {"dspark_mhr": 255}
+m127b c16,c32 {"dspark_mhr": 127}

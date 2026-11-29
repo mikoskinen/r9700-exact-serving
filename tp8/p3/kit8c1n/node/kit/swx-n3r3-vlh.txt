@@ -1,0 +1,4 @@
+s0 c1,u1,c8,c16,c32 {"dspark_conf": 1, "draft_short_blk": 0}
+vlh a1,c1,u1,c8,c16,c32,loadid32,cold {"dspark_conf": 12320, "draft_short_blk": 3}
+vlhb a1,c8,c16,c32 {"dspark_conf": 12320, "draft_short_blk": 3}
+s0b c8,c16,c32 {"dspark_conf": 1, "draft_short_blk": 0}

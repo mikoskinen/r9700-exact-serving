@@ -1,0 +1,5 @@
+tb3 a1,c16,c32,loadid32 {"pp_tband": 3}
+tb1 c16,c32 {"pp_tband": 1}
+tb3b c16,c32 {"pp_tband": 3}
+tb1b c16,c32 {"pp_tband": 1}
+F a1,c16,c32,loadid32 {"ds41_e2": 3}

@@ -1,0 +1,7 @@
+r22 c16,c32 {"pp_fol_reserve": 22}
+l2 c16,c32 {"pp_lead_seg": 34}
+t64 c16,c32 {"pp_merge": 64}
+p23s c16,c32 {"pp_bg_room": 4160, "pp_bg_join_ms": 250}
+mL c16,c32 {"pp_merge": 65, "pp_lead_seg": 34}
+all a1,c16,c32,loadid32 {"pp_fol_reserve": 22, "pp_lead_seg": 34, "pp_merge": 65, "pp_bg_room": 4160, "pp_bg_join_ms": 250}
+w0b c16,c32 {"pp_fol_reserve": 0, "pp_lead_seg": 0, "pp_merge": 0}

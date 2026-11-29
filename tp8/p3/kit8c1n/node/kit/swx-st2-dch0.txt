@@ -1,0 +1,13 @@
+# swx-st2-dch0.txt (DRAFTER round 233; kit/r233/st2-dch0.sh) = swx-st2-one.txt without b5s2q: lines 'LABEL N GENS JSON'
+# (lq339-vlb's arm JSON: every arm sets the five varied keys). One gen a cell: the stamps CSV is the product; cells are split by their idle gaps.
+warm 24 1 {"draft_occ":17,"dspark_conf":122006330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":19}
+u 24 1 {"draft_occ":17,"dspark_conf":122006330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":19}
+b7s2 24 1 {"draft_occ":0,"dspark_conf":120706330,"draft_short_blk":2,"dspark_vl":0,"ds41_wmk":19}
+u 32 1 {"draft_occ":17,"dspark_conf":122006330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":19}
+b5s2 32 1 {"draft_occ":0,"dspark_conf":120506330,"draft_short_blk":2,"dspark_vl":0,"ds41_wmk":19}
+# + DRAFTER round 234 (FINDINGS DRAFTER note + ASK 07:07): the same 2-row cells with the MOVER QUIET (fn4 heat_min_gain_x100 10000: a
+# swap needs hot >= cold x 1.25 + 100; the start's value is 75 = lq347's fn dump), LAST so no other cell sees its placement: lq347's drafter
+# passes are 97 % 'loaded' (dependent gaps ~11 us in the first ~3 ms behind the trunk, while the mover's ~27 swaps a step copy) vs 14 / 13
+# 'clean' passes 1.07 / 0.55 ms shorter (kit/st/passgap.py); these two cells read that split with the swaps (nearly) stopped.
+b7s2h 24 1 {"draft_occ":0,"dspark_conf":120706330,"draft_short_blk":2,"dspark_vl":0,"ds41_wmk":19,"heat_min_gain_x100":10000}
+b5s2h 32 1 {"draft_occ":0,"dspark_conf":120506330,"draft_short_blk":2,"dspark_vl":0,"ds41_wmk":19,"heat_min_gain_x100":10000}

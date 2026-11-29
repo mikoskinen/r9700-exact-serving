@@ -1,0 +1,4 @@
+x0 c8,c16,c32 {"ds41_mix_wv": 4000, "ds41_f32dec": 12}
+x1 a1,c8,c16,c32,loadid32 {"ds41_mix_wv": 3000, "ds41_f32dec": 13}
+x1b c8,c16,c32 {"ds41_mix_wv": 3000, "ds41_f32dec": 13}
+x0b a1,c8,c16,c32 {"ds41_mix_wv": 4000, "ds41_f32dec": 12}

@@ -1,0 +1,1 @@
+bipsk0 c32 {"ds41_bi": 0, "ds41_psk": 0, "ds41_psk_l20": 0, "ds41_psk_cr": 0}

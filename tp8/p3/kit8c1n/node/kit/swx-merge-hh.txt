@@ -1,0 +1,5 @@
+mg1 c16,c32 {"pp_merge": 1}
+mg17 a1,c16,c32,loadid32 {"pp_merge": 17}
+mg1h c16,c32 {"pp_merge": 1, "pp_merge_ms": 300}
+mg17h c16,c32 {"pp_merge": 17, "pp_merge_ms": 300}
+mg0 c16,c32 {"pp_merge": 0}

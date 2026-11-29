@@ -1,0 +1,5 @@
+x0 a1,c16,c32,cold,cold64,cold130 {"exl3_x3d_pf": 0, "sched_tail_grid": 256}
+x1 a1,c16,c32,cold,cold64,cold130,loadid32 {"exl3_x3d_pf": 1, "sched_tail_grid": 256}
+x1t cold64,cold130 {"exl3_x3d_pf": 1, "sched_tail_grid": 128}
+x0b c16,c32,cold {"exl3_x3d_pf": 0, "sched_tail_grid": 256}
+x1b c16,c32,cold {"exl3_x3d_pf": 1, "sched_tail_grid": 256}

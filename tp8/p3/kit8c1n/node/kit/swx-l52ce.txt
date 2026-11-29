@@ -1,0 +1,7 @@
+w0 a1,c16,c32 {"pp_lead_seg": 0, "pp_fol_reserve": 0, "pp_merge": 0}
+r22 c16,c32 {"pp_fol_reserve": 22}
+l5s c16,c32 {"pp_lead_seg": 594, "pp_fol_reserve": 0}
+h5s c16,c32 {"pp_lead_seg": 602, "pp_fol_reserve": 0}
+f1s c16,c32 {"pp_lead_seg": 545, "pp_fol_reserve": 0}
+all4 a1,c16,c32,loadid32 {"pp_fol_reserve": 22, "pp_lead_seg": 34, "pp_merge": 64, "pp_bg_room": 4160, "pp_bg_join_ms": 250}
+w0b c16,c32 {"pp_lead_seg": 0, "pp_fol_reserve": 0, "pp_merge": 0}

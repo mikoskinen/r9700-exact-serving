@@ -1,0 +1,4 @@
+s0 a1,c8,c16,c32 {"ds41_mix_wv": 0, "dspark_mhr": 5, "sched_pub_inc": 0, "ds41_f32dec": 12}
+st a1,c8,c16,c32,loadid32,cold,cold64,cold130 {"ds41_mix_wv": 3000, "dspark_mhr": 458757, "sched_pub_inc": 1, "ds41_f32dec": 13}
+stb c8,c16,c32 {"ds41_mix_wv": 3000, "dspark_mhr": 458757, "sched_pub_inc": 1, "ds41_f32dec": 13}
+s0b a1,c8,c16,c32 {"ds41_mix_wv": 0, "dspark_mhr": 5, "sched_pub_inc": 0, "ds41_f32dec": 12}

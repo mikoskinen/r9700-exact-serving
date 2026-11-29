@@ -1,0 +1,4 @@
+R11 a1,c16,c32 {"ds41_f32dec": 11}
+R12 a1,c16,c32,loadid32 {"ds41_f32dec": 12}
+R11b c16,c32 {"ds41_f32dec": 11}
+R12b c16,c32 {"ds41_f32dec": 12}

@@ -1,0 +1,5 @@
+bs0 a1,c8,c16,c32 {"pp_bg_split": 0}
+bs2 a1,c8,c16,c32,loadid32 {"pp_bg_split": 2}
+bs1 c8,c16,c32 {"pp_bg_split": 1}
+bs2b c8,c16,c32 {"pp_bg_split": 2}
+bs0b c8,c16,c32 {"pp_bg_split": 0}

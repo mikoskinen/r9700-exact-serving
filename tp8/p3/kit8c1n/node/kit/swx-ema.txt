@@ -1,0 +1,4 @@
+m5 a1,c16,c32,loadid32 {"dspark_hs": 1, "dspark_mhr": 5}
+m6 c16,c32 {"dspark_hs": 1, "dspark_mhr": 6}
+m7 a1,c16,c32,loadid32 {"dspark_hs": 1, "dspark_mhr": 7}
+m5b c16,c32 {"dspark_hs": 1, "dspark_mhr": 5}

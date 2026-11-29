@@ -1,0 +1,4 @@
+x4d2 a1,c32 {"draft_occ": 17, "draft_dcap": 2, "drafter_mx": 2, "dspark_mhr": 0}
+x4d2k a1,c32,loadid32 {"draft_occ": 17, "draft_dcap": 2, "drafter_mx": 2, "dspark_mhr": 3}
+c16ak a1,c16 {"drafter_mx": 3, "draft_cost_age": 256, "dspark_mhr": 0}
+c16akk a1,c16 {"drafter_mx": 3, "draft_cost_age": 256, "dspark_mhr": 3}

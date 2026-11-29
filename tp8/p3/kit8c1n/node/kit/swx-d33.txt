@@ -1,0 +1,4 @@
+s15 a1,c16,c32 {"pp_seg_set": 15}
+s0 a1,c16,c32,loadid32 {"pp_seg_set": 0}
+s128 c16,c32 {"pp_seg_set": 128}
+s15b c16,c32 {"pp_seg_set": 15}

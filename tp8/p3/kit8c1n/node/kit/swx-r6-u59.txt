@@ -1,0 +1,9 @@
+f0 a1,c1,c4,c8,c16 {"pp_wait_steal": 258, "host_spin": 0}
+sa c1,c4,c8,c16 {"host_spin": 4096}
+wl c4 {"pp_wait_steal": 770}
+w0 c4 {"pp_wait_steal": 0}
+w0b c4 {"pp_wait_steal": 0}
+wlb c4 {"pp_wait_steal": 770}
+ss c1,c4,c8 {"host_spin": 4884}
+s0 c1,c4,c8,c16 {"host_spin": 0}
+f0b c1,c4,c8,c16 {"pp_wait_steal": 258, "host_spin": 0}

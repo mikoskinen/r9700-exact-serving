@@ -1,0 +1,22 @@
+# swx-mxd-one.txt (DRAFTER round 225, lever MXD = fn4 dspark_vl + 10^6 x T; FINDINGS DRAFTER note + ASK 03:2x, READY 03:2x): in-process arms for
+# kit/mxd-one.sh (lq339-vlb's one-node form on radiance-local:ds41-drafter-mxd-f8b03bb8); lines 'LABEL N GENS JSON', every arm sets all five varied keys.
+# u = today's one-node (undrafted from 17 rows); b7s2 / b5s2 = lq339's best budget arms (2-row block); m = + MXD at T 0.15 (dspark_vl 15000000),
+# m5 = + MXD at T 0.05 (c32); ...b = the same arm again (A B B A at c32). GENS 3 cells = three newcomer rotations (the one-rotation window question, FINDINGS note).
+warm 24 1 {"draft_occ":17,"dspark_conf":122006330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":19}
+u 24 1 {"draft_occ":17,"dspark_conf":122006330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":19}
+b7s2 24 1 {"draft_occ":0,"dspark_conf":120706330,"draft_short_blk":2,"dspark_vl":0,"ds41_wmk":19}
+b7s2m 24 1 {"draft_occ":0,"dspark_conf":120706330,"draft_short_blk":2,"dspark_vl":15000000,"ds41_wmk":19}
+u 32 1 {"draft_occ":17,"dspark_conf":122006330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":19}
+b5s2 32 1 {"draft_occ":0,"dspark_conf":120506330,"draft_short_blk":2,"dspark_vl":0,"ds41_wmk":19}
+b5s2m 32 1 {"draft_occ":0,"dspark_conf":120506330,"draft_short_blk":2,"dspark_vl":15000000,"ds41_wmk":19}
+b5s2m5 32 1 {"draft_occ":0,"dspark_conf":120506330,"draft_short_blk":2,"dspark_vl":5000000,"ds41_wmk":19}
+b5s2mb 32 1 {"draft_occ":0,"dspark_conf":120506330,"draft_short_blk":2,"dspark_vl":15000000,"ds41_wmk":19}
+b5s2b 32 1 {"draft_occ":0,"dspark_conf":120506330,"draft_short_blk":2,"dspark_vl":0,"ds41_wmk":19}
+ug3 32 3 {"draft_occ":17,"dspark_conf":122006330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":19}
+b5s2g3 32 3 {"draft_occ":0,"dspark_conf":120506330,"draft_short_blk":2,"dspark_vl":0,"ds41_wmk":19}
+b5s2mg3 32 3 {"draft_occ":0,"dspark_conf":120506330,"draft_short_blk":2,"dspark_vl":15000000,"ds41_wmk":19}
+# + DRAFTER round 227 (COORD 02:43 26.11.: VLX / VLP second read on the KEPT 2-row forms, FORCE_AL-free): x = + VLX (dspark_vl 4802 = lq339's
+# b5x / b3x), p = + VLP (dspark_vl 1 = lq339's b5p); read = /stats tokens a sequence-step (kit/r227/ownq.py form) vs b7s2 / b5s2 + b5s2b's spread.
+b7s2x 24 1 {"draft_occ":0,"dspark_conf":120706330,"draft_short_blk":2,"dspark_vl":4802,"ds41_wmk":19}
+b7s2p 24 1 {"draft_occ":0,"dspark_conf":120706330,"draft_short_blk":2,"dspark_vl":1,"ds41_wmk":19}
+b5s2x 32 1 {"draft_occ":0,"dspark_conf":120506330,"draft_short_blk":2,"dspark_vl":4802,"ds41_wmk":19}

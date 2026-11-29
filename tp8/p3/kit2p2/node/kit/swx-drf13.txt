@@ -1,0 +1,4 @@
+stk a1,c16,c32,loadid32 {"draft_occ": 17, "drafter_mx": 2, "draft_dcap_n": 108, "draft_head_cut": 0}
+stk4 a1,c16,c32,loadid32 {"draft_occ": 17, "drafter_mx": 4, "draft_dcap_n": 108, "draft_head_cut": 0}
+stk5 a1,c16,c32,loadid32 {"draft_occ": 17, "drafter_mx": 5, "draft_dcap_n": 108, "draft_head_cut": 0}
+stk5h a1,c16,c32,loadid32 {"draft_occ": 17, "drafter_mx": 5, "draft_dcap_n": 108, "draft_head_cut": 1}

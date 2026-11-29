@@ -1,0 +1,13 @@
+# lq-hero300-tp4f phase 1 (COORD 14:26 item 1): pub = lq-hero300-tp4e's published one-machine draft set, pair = S1P14F's (lq-hero300-tp4d); each load pub / pair / pub / pair
+pub1 4 3 {"draft_occ": 13, "draft_dcap": 3, "draft_dcap_n": 8, "sched_tail_grid": 512, "draft_cost_age": 0, "draft_head_cut": 0}
+pair1 4 3 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1}
+pub2 4 3 {"draft_occ": 13, "draft_dcap": 3, "draft_dcap_n": 8, "sched_tail_grid": 512, "draft_cost_age": 0, "draft_head_cut": 0}
+pair2 4 3 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1}
+pub1 8 2 {"draft_occ": 13, "draft_dcap": 3, "draft_dcap_n": 8, "sched_tail_grid": 512, "draft_cost_age": 0, "draft_head_cut": 0}
+pair1 8 2 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1}
+pub2 8 2 {"draft_occ": 13, "draft_dcap": 3, "draft_dcap_n": 8, "sched_tail_grid": 512, "draft_cost_age": 0, "draft_head_cut": 0}
+pair2 8 2 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1}
+pub1 16 1 {"draft_occ": 13, "draft_dcap": 3, "draft_dcap_n": 8, "sched_tail_grid": 512, "draft_cost_age": 0, "draft_head_cut": 0}
+pair1 16 1 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1}
+pub2 16 1 {"draft_occ": 13, "draft_dcap": 3, "draft_dcap_n": 8, "sched_tail_grid": 512, "draft_cost_age": 0, "draft_head_cut": 0}
+pair2 16 1 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1}

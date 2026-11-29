@@ -1,0 +1,2 @@
+stk a1,loadid32 {"draft_occ": 17, "drafter_mx": 2, "draft_dcap_n": 108}
+iqrsw a1,loadid32 {"draft_occ": 17, "drafter_mx": 2, "draft_dcap_n": 108, "ds41_engdd": 0, "ds41_e2": 0, "ds41_shexp_lane": 0, "ds41_qnfold": 0, "ds41_swfold": 0, "draft_lend": 0}

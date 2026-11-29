@@ -1,0 +1,4 @@
+m60 a1,c16,c32 {"dspark_mhr": 60}
+m63 a1,c16,c32,loadid32 {"dspark_mhr": 63}
+m63b c16,c32 {"dspark_mhr": 63}
+m60b c16,c32 {"dspark_mhr": 60}

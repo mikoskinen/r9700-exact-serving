@@ -1,0 +1,3 @@
+twc23 a1,loadid32,c16,c32,cold {"draft_occ": 17, "drafter_mx": 2, "draft_dcap_n": 108, "ds41_twin": 23}
+twp215 a1,loadid32,c16,c32,cold {"draft_occ": 17, "drafter_mx": 2, "draft_dcap_n": 108, "ds41_twin": 215}
+twp87 a1,loadid32,c32 {"draft_occ": 17, "drafter_mx": 2, "draft_dcap_n": 108, "ds41_twin": 87}

@@ -1,0 +1,8 @@
+f9 a1,c1,u1 {"ds41_f32dec": 9}
+f11 a1,c1,u1 {"ds41_f32dec": 11}
+f12 c1,u1 {"ds41_f32dec": 12}
+f12b c1,u1 {"ds41_f32dec": 12}
+f11b c1,u1 {"ds41_f32dec": 11}
+f9b c1,u1 {"ds41_f32dec": 9}
+vlv c16,c32 {"dspark_conf": 2, "dspark_conf_rows": 0}
+vlv1 c1 {"dspark_conf": 2}

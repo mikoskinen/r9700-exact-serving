@@ -1,0 +1,2 @@
+a3 a1,c1,c8,c16,c32,loadid32 {"ds41_mix_wv": 3000}
+a3b a1,c1,c8,c16,c32 {"ds41_mix_wv": 3000}

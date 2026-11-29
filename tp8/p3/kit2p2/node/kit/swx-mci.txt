@@ -1,0 +1,4 @@
+ik0 c16,c32 {"aql_ika": 0}
+ik1 a1,c16,c32,loadid32 {"aql_ika": 1}
+ik0b c16,c32 {"aql_ika": 0}
+ik1b c16,c32,cold {"aql_ika": 1}

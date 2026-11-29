@@ -1,0 +1,2 @@
+x6p a1,c16,c32,loadid32 {"exl3_x3d": 5}
+x3d2 c16,c32 {"exl3_x3d": 2}

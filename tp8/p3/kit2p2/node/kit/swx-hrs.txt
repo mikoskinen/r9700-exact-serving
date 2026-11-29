@@ -1,0 +1,4 @@
+S c16,c32 {"ds41_shexp_lane": 6, "ds41_wmk": 11, "ds41_e2": 3, "drafter_mx": 7, "exl3_x3d": 2, "exl3_x3d_pf": 1}
+H a1,c16,c32,loadid32 {"ds41_shexp_lane": 6, "ds41_wmk": 12, "ds41_e2": 3, "drafter_mx": 7, "exl3_x3d": 2, "exl3_x3d_pf": 1}
+S2 c16,c32 {"ds41_shexp_lane": 6, "ds41_wmk": 11, "ds41_e2": 3, "drafter_mx": 7, "exl3_x3d": 2, "exl3_x3d_pf": 1}
+H2 c16,c32 {"ds41_shexp_lane": 6, "ds41_wmk": 12, "ds41_e2": 3, "drafter_mx": 7, "exl3_x3d": 2, "exl3_x3d_pf": 1}

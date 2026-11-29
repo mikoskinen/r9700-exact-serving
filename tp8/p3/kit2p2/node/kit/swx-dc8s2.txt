@@ -1,0 +1,6 @@
+t4 a1,c8,c16,c32,loadid32,cold {"pp_tband": 4, "pp_lead_seg": 0}
+t5 a1,c8,c16,c32,loadid32 {"pp_tband": 5, "pp_lead_seg": 0}
+t5l5 a1,c8,c16,c32,loadid32,cold {"pp_tband": 5, "pp_lead_seg": 141914}
+t5w50 c8,c16 {"pp_tband": 5, "pp_tband_bound": 200050, "pp_lead_seg": 0}
+t5b c8,c16,c32 {"pp_tband": 5, "pp_lead_seg": 0}
+t4b c8,c16,c32 {"pp_tband": 4, "pp_lead_seg": 0}

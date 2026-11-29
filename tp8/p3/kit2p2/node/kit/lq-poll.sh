@@ -1,0 +1,5 @@
+#!/bin/bash
+# lq-poll.sh NAME: one look at a loop pair (no waiting): the leader's key lines, identity, the follower's KV-check / error lines
+N=${1:?NAME}; R=gpu/ds41/exl3-test/runs/xdsm/tp8loop
+timeout 40 ssh gpu02 "cd $R/$N 2>/dev/null || { echo 'no leader dir'; exit; }; grep -E 'HEALTHY|VIRHE|STOP|refused|check answer p|agg |DEEPQ|cold [0-9]+ \(|VARIANT|setsw|HOLD|1u |END|DONE|engine error|NIC after|pipeline lines' run.log | sed -E 's/(tailgrid|switches [0-9]+ of).*//' | cut -c1-420 | tail -${TAILN:-30}; echo '-- identity'; cat identity.txt 2>/dev/null; ls DONE S4-DONE VQ-DONE STOP-* 2>/dev/null | tr '\n' ' '; echo; docker ps --format '{{.Names}} {{.Status}}'"
+timeout 40 ssh gpu03 "c=deepseek-fol; docker ps -q -f name=^/\$c\$ | grep -q . && L=\"docker logs \$c\" || L=\"zcat \$(ls -t $R/$N-f/engine-\$c-*.log.gz 2>/dev/null | head -1)\"; echo \"-- follower (\$(docker ps --format '{{.Status}}' -f name=^/\$c\$)): KV-copy check lines \$(\$L 2>&1 | grep -c 'KV-copy check'), NOT-owner lines \$(\$L 2>&1 | grep -c 'NOT the owner'), E lines \$(\$L 2>&1 | grep -c '^E ')\"; \$L 2>&1 | grep -E 'KV-copy check|NOT the owner|^E ' | tail -3 | cut -c1-400"

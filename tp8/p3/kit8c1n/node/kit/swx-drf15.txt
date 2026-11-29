@@ -1,0 +1,6 @@
+stk a1,c16,c32,loadid32 {"draft_occ": 17, "drafter_mx": 2, "draft_dcap_n": 108, "draft_head_cut": 0, "ds41_tsk": 0}
+stkT a1,c16,c32,loadid32 {"draft_occ": 17, "drafter_mx": 2, "draft_dcap_n": 108, "draft_head_cut": 0, "ds41_tsk": 1}
+stk5h c16,c32 {"draft_occ": 17, "drafter_mx": 5, "draft_dcap_n": 108, "draft_head_cut": 1, "ds41_tsk": 0}
+stk5hT a1,c16,c32,loadid32 {"draft_occ": 17, "drafter_mx": 5, "draft_dcap_n": 108, "draft_head_cut": 1, "ds41_tsk": 1}
+stkTb c16,c32 {"draft_occ": 17, "drafter_mx": 2, "draft_dcap_n": 108, "draft_head_cut": 0, "ds41_tsk": 1}
+stkb c16,c32 {"draft_occ": 17, "drafter_mx": 2, "draft_dcap_n": 108, "draft_head_cut": 0, "ds41_tsk": 0}

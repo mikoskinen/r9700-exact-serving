@@ -1,0 +1,5 @@
+s0 a1,c8,c16,c32 {"exl3_x3d": 2, "exl3_x6w": 0}
+f5 a1,c8,c16,c32,loadid32 {"exl3_x3d": 5, "exl3_x6w": 5}
+s2 c8,c16,c32 {"exl3_x3d": 2, "exl3_x6w": 2}
+f5b a1,c8,c16,c32 {"exl3_x3d": 5, "exl3_x6w": 5}
+s0b c8,c16,c32 {"exl3_x3d": 2, "exl3_x6w": 0}

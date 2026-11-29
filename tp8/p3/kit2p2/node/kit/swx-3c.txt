@@ -1,0 +1,2 @@
+x4d3 a1,c32,loadid32 {"draft_occ": 17, "draft_dcap": 3, "drafter_mx": 2, "sched_row_cap": 64}
+x4d2 c32 {"draft_occ": 17, "draft_dcap": 2, "drafter_mx": 2}

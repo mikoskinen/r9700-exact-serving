@@ -1,0 +1,5 @@
+r0 a1,c16,c32 {"pp_fol_reserve": 0}
+r22 a1,c16,c32,loadid32 {"pp_fol_reserve": 22}
+r25 c16,c32 {"pp_fol_reserve": 25}
+r22b c16,c32 {"pp_fol_reserve": 22}
+r0b c16,c32 {"pp_fol_reserve": 0}

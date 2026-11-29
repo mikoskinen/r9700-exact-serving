@@ -1,0 +1,6 @@
+occ17 {"draft_occ": 17}
+occ9 {"draft_occ": 9}
+dcap4 {"draft_dcap": 4}
+dcap2 {"draft_dcap": 2}
+mt1024 {"sched_mixed_tok": 1024}
+mt512 {"sched_mixed_tok": 512}

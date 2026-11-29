@@ -1,0 +1,5 @@
+stk a1,c16,c32 {"draft_occ": 17, "drafter_mx": 2, "draft_dcap_n": 108, "ds41_prefetch": 0}
+stkp a1,c16,c32,loadid32 {"draft_occ": 17, "drafter_mx": 2, "draft_dcap_n": 108, "ds41_prefetch": 7}
+stkb c16,c32 {"draft_occ": 17, "drafter_mx": 2, "draft_dcap_n": 108, "ds41_prefetch": 0}
+stkpb c16,c32 {"draft_occ": 17, "drafter_mx": 2, "draft_dcap_n": 108, "ds41_prefetch": 7}
+stkp1 c32 {"draft_occ": 17, "drafter_mx": 2, "draft_dcap_n": 108, "ds41_prefetch": 1}

@@ -1,0 +1,78 @@
+#!/bin/bash
+# cblrun.sh RUN (PREFILL round 128, 28.11.; QUEUE P172 lever CBL, COORDINATOR 05:43: 'one start m10 vs m10 + CBD-lend in process (c16 x3 /
+# c32 x2 each)') = devpf/r128/lrlrun.sh (a frozen cbdrun.sh: the m9 / m10 form + CBD's envs; the scrk envs through ARS) with: (1) the cut
+# 10,31 (milestone 10's); (2) the leader also RADIANCE_PP_BAND_LEND=1 (lever CBL: layer 30's static weights lent to the slab while no band
+# pass is in flight; start line 'lever CBL (RADIANCE_PP_BAND_LEND=1, tp8 loop P172): on; ...') and RADIANCE_PP_LRL_CUTS=${LRLC:-2,4,6,8};
+# (3) the arms, in process:
+#   M = pp_tband 0 + F (6264699)          (= milestone 10's program; the band layer declared, its weights LENT: decode ~ m10's),
+#   K = pp_tband 6 + F + BVD (23041915)   (= m11's prefill bits + the lend: recalled at PIE's idle entry / a band head, lent after),
+#   L = pp_tband 6 + K + LRL (56596347)   (+ lever LRL, colds only);
+#   a1x (M), c16 x3 + c32 x2 under M, idle 16k M x2, then K: idle 16k x2, c16 x3 + c32 x2 (re-lent after the colds), 64k / 131k K,
+#   straight 16k K (the recall at the band head), then L: idle 16k x2, 64k / 131k L, then a1c + loadid32 under K.
+# Read: devpf/r128/lrlread.sh RUN (+ the 'lever CBL' lines: grep 'lever CBL' in the leader's log). SIMG defaults to the CBL image.
+S=/home/mikoskinen/gpu/ds41/tp8/mx4tp8/scripts; K=/home/mikoskinen/gpu/ds41/tp8/loop/kit; RUN=${RUN:-${1:?RUN}}
+PRBX=${PRBX:-6264699}; SIMG=${SIMG:-radiance-local:ds41-devpf-1acc2cea-ars}; ARS2=${ARS2- R4D_AR_SHARE_SLOT=2}
+# HRL=N (default unset = off, like-for-like with mx180-m7s): the LEADER's --gpu-headroom-mib N (MXLX, as rcnode.sh's l2304; the later flag wins)
+# = a zero-build margin for the low-VRAM line (DRAFTER NOTE 00:35: leader card 0 under ~24-30 MiB free -> +15 us a dependent launch; mx180-m7s
+# ran card 0 at 29 MiB through its c16 cells): HRL=320 keeps ~64 MiB more free on every leader card out of the ~231 MiB a card ARS + COU free.
+[ -n "${HRL:-}" ] && export MXLX="--gpu-headroom-mib $HRL${MXLX:+ $MXLX}"
+# HRF=N (default unset = off): the FOLLOWER's --gpu-headroom-mib N (MXFX, as rcnode.sh's f2304): mx180-m7s's follower least free was 142 / 168 /
+# 168 / 168 MiB over the run at 256, so HRF=192 gives each follower card 64 MiB of slab (~15 slots; the follower's GiB = the c32 / prefill GiB,
+# FINDINGS DECODE NOTE 01:12: A c32 ~+0.4 %) and leaves >= ~78 MiB free.
+[ -n "${HRF:-}" ] && export MXFX="--gpu-headroom-mib $HRF${MXFX:+ $MXFX}"
+# Image (round 141 later, QUEUE D190 lever ARS2): radiance-local:ds41-dev-ars-6fdcc290 (= m7 + libr4d d2655ce1 = ARS + ARS2) when BOTH nodes have it,
+# with ARS2 on (R4D_AR_SHARE_SLOT=2: the shared AR instance at half a message a slot, mHC's streams gather in 2 pieces above 2,080 rows;
+# ARS2='' = off); else radiance-local:ds41-dev-ars-7a35d6ba (ARS only) with ARS2 off. SIMG overrides (then ARS2 only if you set it).
+if [ -z "${SIMG:-}" ]; then
+  if ssh -n gpu02 "docker image inspect radiance-local:ds41-dev-ars-6fdcc290 > /dev/null 2>&1" && \
+     ssh -n gpu03 "docker image inspect radiance-local:ds41-dev-ars-6fdcc290 > /dev/null 2>&1"; then
+    SIMG=radiance-local:ds41-dev-ars-6fdcc290; ARS2=${ARS2- R4D_AR_SHARE_SLOT=2}
+  else
+    SIMG=radiance-local:ds41-dev-ars-7a35d6ba; ARS2=''
+  fi
+fi
+ARS2=${ARS2:-}; [ "${ARS-unset}" = "" ] && ARS2=''
+echo "ars.sh: image $SIMG, ARS='${ARS- R4D_AR_SHARE=21299200 R4D_AR_TRACE=1}' ARS2='$ARS2' COU=${COU-on} HRL=${HRL:-off} HRF=${HRF:-off}"
+IMG=$SIMG; CUT=${CUTV:-10,31}; SIDE=${SIDECX:-p108-rsa-w8s-mx4-1028.rad}; TB=$(( ${CUT#*,} - 1 ))
+[ "${DRYRUN:-0}" = 1 ] || for h in gpu02 gpu03; do ssh -n $h "docker image inspect $IMG > /dev/null 2>&1" || { echo "$h: no $IMG"; exit 1; }; done
+# P170: the band layer's data on the leader (as tband.sh LCHK=30) and the sidecar on both nodes
+if [ "${DRYRUN:-0}" != 1 ]; then
+  ssh -n gpu02 "test -s ~/models/ds41-mx4-lead/$SIDE" || { echo "gpu02: no ~/models/ds41-mx4-lead/$SIDE"; exit 1; }
+  ssh -n gpu03 "test -s ~/models/ds41-mx4/$SIDE" || { echo "gpu03: no ~/models/ds41-mx4/$SIDE (the hard link of p108-rsa-w8s-mx4.rad)"; exit 1; }
+  Z=$(head -c 1048576 /dev/zero | md5sum | cut -d" " -f1)
+  for LL in $TB 30; do
+    A=$(python3 -c "import json; print(json.load(open('/home/mikoskinen/gpu/ds41/tp8/prefill15/cut31/mx4-L$LL.json'))['ranges'][0][0])")
+    ssh -n gpu02 "dd if=\$HOME/models/ds41-mx4-lead/deepseek-v4.1-flash-1017-mxfp4-official.rad iflag=skip_bytes,count_bytes skip=$A count=1048576 bs=1M status=none | md5sum" | grep -q "$Z" && { echo "gpu02: leader layer $LL looks empty"; exit 1; }
+  done
+fi
+B=${KB:-'{"ds41_sphc_attn":195,"pp_prb_x":59,"sched_tail_inner":133664,"ds41_bi":70,"pp_bg_room":0,"arena_hold":0}'}
+KB7='{"ds41_sphc_attn":195,"pp_prb_x":'$PRBX',"sched_tail_inner":133664,"ds41_bi":119,"pp_bg_room":1159729216,"arena_hold":300000,"stage_noyield":0,"pp_send_ash":0,"aql_waitk":0,"pp_cold_bg":1}'
+DR7=${DR:-'{"sched_row_cap":64,"pp_merge":0,"dspark_conf":123006330,"draft_short_blk":4,"draft_occ":17,"draft_dcap":4,"ds41_e2":35,"ds41_wmk":40019,"ds41_argather":64,"dspark_mhr":17237759,"drafter_bf":120}'}
+KM='{"pp_tband":0,"pp_prb_x":'$PRBX'}'; KK='{"pp_tband":6,"pp_prb_x":'$((PRBX + 16777216))'}'; KL='{"pp_tband":6,"pp_prb_x":'$((PRBX + 16777216 + 33554432))'}'
+C=('sw:hb:{"place_hb":960}' c1:1:w0 "sw:kept:$KB7" "sw:dr:$DR7" "sw:m0:$KM" gs:a1x c16:1:m1 c16:1:m2 c16:1:m3 c32:1:m1 c32:1:m2
+   idle:5 cold16000:M1 idle:5 cold16000:M2
+   "sw:k:$KK" idle:5 cold16000:K1 idle:5 cold16000:K2 c16:1:k1 c16:1:k2 c16:1:k3 c32:1:k1 c32:1:k2
+   idle:5 cold64000:K1 idle:5 cold130000:K1 coldnc16000:KS
+   "sw:l:$KL" idle:5 cold16000:L1 idle:5 cold16000:L2 idle:5 cold64000:L1 idle:5 cold130000:L1
+   "sw:k5:$KK" gs:a1c loadid32:K)
+V="RADIANCE_PLACE_BODY_LAYERS=20 RADIANCE_VRAM_EXPERTS_FIRST=1 RADIANCE_KV_TOKENS=1081344 RADIANCE_KVRAM_SLOT_TOKENS=262144 R4D_MX_DJ=1 RADIANCE_DS41_ROPE_ROWS=1 RADIANCE_STEP_BT_TOKENS=131072 RADIANCE_DS41_DEC_IRUN=12 RADIANCE_XO_SLOTS=0 RADIANCE_PP_PRB=1 RADIANCE_DS41_RSA=1 RADIANCE_DS41_RSA_MIN_ROWS=4096 RADIANCE_DS41_MXF=1 R4D_MXF_D3=2 RADIANCE_DS41_MXF_CHAIN=0 R4D_MXF_PAD4K=0 RADIANCE_DS41_MX1_MAX=64 RADIANCE_DS41_BI_DBAND=2 RADIANCE_DS41_DKV_GPIECE=2 RADIANCE_RGS_ROWS=64 RADIANCE_DS41_CP64=1 RADIANCE_DS41_ARGATHER_MAX=64 RADIANCE_PP_ARENA_RUNGS_HIGH=2560,3072,3584 RADIANCE_DS41_PP_TBAND=1 RADIANCE_PP_PF_TIMELINE=1${STACK- RADIANCE_KVRAM_SLOT_TOKENS=131072 RADIANCE_PP_WIN_STEPS=4 RADIANCE_AQL_CODE_USE=1}${ARS- R4D_AR_SHARE=21299200 R4D_AR_TRACE=1}${ARS2}"
+M="MXENV=\"RADIANCE_DS41_ETP=1 RADIANCE_PLACE_HB_RANKS=0,1,2,3 RADIANCE_XPREFETCH=1 RADIANCE_LOG_STEPS${SHADOW- RADIANCE_PLACE_SHADOW_SLOTS=8}\""
+COUL=3df15435de92,1d661184cca5,0a9303569f2e,1c8aab11a588,97cb6e3da45d,6155b6d537d8,043d8f31473b,e09cf21536ec,634681baac2b,0d0ecbc33ac8,8031409c3ab1,63be7ad52e72,ed9f19897a5e,8caa1d0494dc,b549835f409c,be14261a54d1,094b3167760b,2012572ff767,a0be205127d0,51eecd45065f,16b0f3708229,2c350d29bea3,0dd856a7d117,8f395ed7ff1f,197fb507b8a2,7f4529c49315,b4ee8dcfb197,f54917f6c55f,82a4f4fe15a3,ec9c21832ea3,6b7599248fe4,b3655a8f52c2,0c4aa3a000f3,cf2ac61bbb1c,a94e333bf94a,efbd212ab184,80e22d7d45e0,9bcbb6a3a2b3,7728d3e89a10,46544a812d09,766a8bab7143,f9b9344a7731,80a0cabe19cb,fb15f6c9e932,38d4bc93072c,30585b4117be,3cfc993cf732,7430176a646a,c4cb3b0d2bd0,6947da39479d,fbd1fa0f0a2b,68ae130eaf90,7bb77b593a4f,8dcb6a0f38eb,2d2d3042af75,a3268db4b992,f661331e299a,0ebc716ffa33,fb3e457bb7b8,256634e954c4,7efaa61d8fc8,10242b94408a,9c969c8a7f68,43a819702e6d,71c6ac27cf11,3d737f4b9731,b22c6184827a,fcfc0406df13,28105cccf6d4,48adb7e22ce6,a30a5be5178f,deb7a1254310,f226f4c854a5,1b752c6c9f2b,a20208660439,0d9e2c3c740d,fdf8772a74b3,16b756d55b77,afae5b9e8505,d8a14e5caa77,0d66b9797629,ae0fa2298145,996e42ca9ed2,831be86cfaf7,70d52ba181dd,44f85fa5f061,7c1055c12355,7b9b1fb2882e,b3fd3853ad5f,f5c23ee2ac90,4297dcf746ad,d60a6d6c8612,d31d5b39144c,d6f1103eb47e,a39141987ad3,fc8ebbd7cc80,8913e553e07d,f9907bb91214,dadfdfa0e255,c94ee0cb87b5,6ef1637f8d19,27892c1eb2ef,9d74a8ab4554,336238747a5b,0480d37c4e9b,113b5959c9e7,85854f1ff171,3f57603177a6,1fd1ea671e86,208fbb517534,c1096867cf74,2a1d97bf78c2,2e3c03d3eb77,11b56c26ffa4
+COUF=3df15435de92,1d661184cca5,0a9303569f2e,1c8aab11a588,97cb6e3da45d,8270d8ae29df,6155b6d537d8,043d8f31473b,e09cf21536ec,634681baac2b,0d0ecbc33ac8,8031409c3ab1,63be7ad52e72,ed9f19897a5e,8caa1d0494dc,23920e61d9d9,b549835f409c,be14261a54d1,094b3167760b,2012572ff767,a0be205127d0,51eecd45065f,16b0f3708229,2c350d29bea3,0dd856a7d117,8f395ed7ff1f,197fb507b8a2,7f4529c49315,b4ee8dcfb197,f54917f6c55f,82a4f4fe15a3,ec9c21832ea3,6b7599248fe4,b3655a8f52c2,0c4aa3a000f3,cf2ac61bbb1c,a94e333bf94a,efbd212ab184,80e22d7d45e0,9bcbb6a3a2b3,7728d3e89a10,46544a812d09,4d43c9f92e08,766a8bab7143,f9b9344a7731,80a0cabe19cb,fb15f6c9e932,38d4bc93072c,30585b4117be,3cfc993cf732,7430176a646a,c4cb3b0d2bd0,6947da39479d,fbd1fa0f0a2b,68ae130eaf90,7bb77b593a4f,8dcb6a0f38eb,2d2d3042af75,a3268db4b992,f661331e299a,0ebc716ffa33,fb3e457bb7b8,256634e954c4,7efaa61d8fc8,10242b94408a,9c969c8a7f68,43a819702e6d,71c6ac27cf11,3d737f4b9731,b22c6184827a,fcfc0406df13,28105cccf6d4,48adb7e22ce6,a30a5be5178f,deb7a1254310,f226f4c854a5,1b752c6c9f2b,5ffaa705bb43,a20208660439,0d9e2c3c740d,fdf8772a74b3,16b756d55b77,b2e59fe541a0,afae5b9e8505,d8a14e5caa77,0d66b9797629,ae0fa2298145,996e42ca9ed2,831be86cfaf7,70d52ba181dd,44f85fa5f061,7c1055c12355,7b9b1fb2882e,38b854015798,b3fd3853ad5f,f5c23ee2ac90,4297dcf746ad,d60a6d6c8612,d31d5b39144c,d6f1103eb47e,a39141987ad3,fc8ebbd7cc80,8913e553e07d,f9907bb91214,dadfdfa0e255,c94ee0cb87b5,6ef1637f8d19,27892c1eb2ef,9d74a8ab4554,336238747a5b,0480d37c4e9b,113b5959c9e7,85854f1ff171,3f57603177a6,1fd1ea671e86,208fbb517534,c1096867cf74,2a1d97bf78c2,2e3c03d3eb77,11b56c26ffa4
+L="RADDL=\"RADIANCE_PP_BAND_LEND=${CBL-1} RADIANCE_PP_LRL_CUTS=${LRLC:-2,4,6,8} RADIANCE_PP_TAIL_BAND=6 RADIANCE_PP_BAND_MAX_ROWS=4160 RADIANCE_PP_PRB_IDLE_MS=3000 RADIANCE_PP_SPAN_TAIL=0 RADIANCE_SCHED_SPAN_MIN=8192 RADIANCE_DS41_DSPARK_SHORT=2,3,1,4 RADIANCE_DS41_DRO=/opt/radiance/share/radiance/dro/dro-dch-1116.txt${COU- RADIANCE_AQL_PRELOAD_SKIP=$COUL}\" "
+ENVS="XFPPX=\"RADIANCE_PP_FOL_ARENA=3${COU- RADIANCE_AQL_PRELOAD_SKIP=$COUF}${FOLX:+ $FOLX}\" MXAD=\"env file RADIANCE_DS41_DRO\" ${L}SIDECX=$SIDE RIMG=$IMG A8=1 STAMP=0 RADDB=\"$V\" CUTV=$CUT HPL=${HPL:-15360} HPF=${HPF:-16384} $M"
+if [ "${DRYRUN:-0}" = 1 ]; then echo "IMG $IMG"; echo "ENVS $ENVS"; echo "MXLX ${MXLX:-} MXFX ${MXFX:-}"; printf '%s\n' "${C[@]}"; exit 0; fi
+[ -n "${PREV:-}" ] && until ssh -n gpu02 "[ -e gpu/ds41/exl3-test/runs/xdsm/tp8loop/$PREV/DONE ]"; do sleep 10; done
+until [ -z "$(ssh -n gpu02 'docker ps -q --filter name=^deepseek$')" ] && [ -z "$(ssh -n gpu03 'docker ps -q --filter name=^deepseek-fol$')" ]; do sleep 10; done
+cd /home/mikoskinen/gpu/ds41/tp8/loop || exit 1
+eval "env $ENVS bash $K/mx4-relidxu.sh $RUN" > /home/mikoskinen/gpu/ds41/tp8/mx4tp8/start-$RUN.out 2>&1
+tail -1 /home/mikoskinen/gpu/ds41/tp8/mx4tp8/start-$RUN.out | cut -c1-140
+# the unlogged check: these must be ABSENT in both containers' env
+for h in gpu02:deepseek gpu03:deepseek-fol; do
+  until ssh -n ${h%%:*} "docker inspect ${h#*:} > /dev/null 2>&1"; do sleep 5; done
+  echo "${h%%:*} log envs present (want none): $(ssh -n ${h%%:*} "docker inspect ${h#*:} --format '{{range .Config.Env}}{{println .}}{{end}}'" | grep -E '^(RADIANCE_AQL_STAMP=[1-9]|RADIANCE_AQL_STAMP_DRAIN|RADIANCE_PP_STAMPS|RADIANCE_DEBUG_MISS_LOG|RADIANCE_PP_PRB_WINDOW|RADIANCE_DS41_PF_|RADIANCE_VRAM_TRACE|RADIANCE_XP_LOG|RADIANCE_STAGE_LINE|RADIANCE_DS41_TK2_STATS|RADIANCE_PP_PF_TIMELINE|RADIANCE_LOG_STEP|RADIANCE_PP_BGRATE_LINE_S|RADIANCE_PC_MISS)' | tr '\n' ' ')"
+done
+REFA1=${REFM:-/home/mikoskinen/gpu/ds41/exl3-test/runs/xdsm/tp8loop/mx60-mxk/id/a1m.jsonl} bash $S/mxwait2.sh $RUN "${C[@]}"; rc=$?
+[ "${KEEP:-0}" = 1 ] || ssh -n gpu02 "touch gpu/ds41/exl3-test/runs/xdsm/tp8loop/$RUN/cmd/END"
+until ssh -n gpu02 "[ -e gpu/ds41/exl3-test/runs/xdsm/tp8loop/$RUN/DONE ]"; do sleep 5; done
+echo "$RUN ended rc $rc $(date +%H:%M:%S)"

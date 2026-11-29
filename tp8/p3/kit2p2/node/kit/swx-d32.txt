@@ -1,0 +1,5 @@
+w0 a1,c16,c32 {"pp_lead_seg": 0, "pp_fol_reserve": 0}
+l2 a1,c16,c32,loadid32 {"pp_lead_seg": 34, "pp_fol_reserve": 0}
+l1 c16,c32 {"pp_lead_seg": 2, "pp_fol_reserve": 0}
+m2 c16,c32 {"pp_lead_seg": 33, "pp_fol_reserve": 0}
+l2r c16,c32 {"pp_lead_seg": 34, "pp_fol_reserve": 22}

@@ -1,0 +1,6 @@
+f5 a1,c8,c16,c32 {"exl3_x3d": 5, "exl3_x6w": 5}
+x17 a1,c8,c16,c32,loadid32 {"exl3_x3d": 5, "exl3_x6w": 4}
+x17b a1,c8,c16,c32 {"exl3_x3d": 5, "exl3_x6w": 4}
+f5b c8,c16,c32 {"exl3_x3d": 5, "exl3_x6w": 5}
+sl2 a1,c16,c8 {"dspark_mhr": 4100}
+x5f a1,c16,c32 {"exl3_x3d": 5, "exl3_x6w": 0}

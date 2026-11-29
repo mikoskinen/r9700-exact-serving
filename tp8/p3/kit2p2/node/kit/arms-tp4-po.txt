@@ -1,0 +1,1 @@
+# START PO1 / PO2 (PREFILL round 54, QUEUE P52): no kit cell after GO -- the cells run by hand (kit/po-hand.sh) during TP4HOLD; this file only makes the kit stop the server after GO + END

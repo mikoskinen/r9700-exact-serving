@@ -1,0 +1,4 @@
+mg5 c16,c32 {"pp_merge": 5}
+mg5d1 a1,c16,c32,loadid32 {"pp_merge": 5, "draft_occ": 0}
+mg37d1 c16,c32 {"pp_merge": 37, "draft_occ": 0}
+mg8 c16,c32 {"pp_merge": 8}

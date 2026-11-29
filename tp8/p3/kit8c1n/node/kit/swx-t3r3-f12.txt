@@ -1,0 +1,5 @@
+f9 c16,c32,cold,cold64 {"ds41_f32dec": 9}
+f12 a1,c16,c32,cold,cold64,loadid32 {"ds41_f32dec": 12}
+f12b a1,c16,c32,cold {"ds41_f32dec": 12}
+f9b a1,c16,c32 {"ds41_f32dec": 9}
+w20 a1,c16,c32 {"ds41_f32dec": 9, "ds41_wmk": 20}

@@ -1,0 +1,24 @@
+# swx-db7-one.txt (DRAFTER round 223: QUEUE DRF6 lever DB7 + DRF3 the count decision incl. lever VF1; READY 01:51 + UPDATE 02:00): in-process arms
+# for BOTH one-node starts of kit/db7-one.sh (block 5 = DB7 unset, block 7 = DB7=7); lines 'LABEL N GENS JSON', every arm sets both varied keys.
+# s = served (gate 0.5 at 1 decoded sequence, no plane at 2..5, budget 3.0 at 6..11), o = observe (no cut at any load; the plane read and
+# /stats draft_conf.conf.joint counted), p17 = lever VF1, the cumulative cut at P_j >= 0.17 (c1: under dspark_conf_rows 1; c4 / c8: rows 0),
+# g40 / g30 = the gate at 0.4 / 0.3 (1 sequence only); ob / pb17 / sb = o / p17 / s again (A B C ... C B A).
+warm 4 1 {"dspark_conf":122006330,"dspark_conf_rows":1}
+s 1 3 {"dspark_conf":122006330,"dspark_conf_rows":1}
+o 1 3 {"dspark_conf":2,"dspark_conf_rows":0}
+p17 1 3 {"dspark_conf":417,"dspark_conf_rows":1}
+g40 1 3 {"dspark_conf":40,"dspark_conf_rows":1}
+g30 1 3 {"dspark_conf":30,"dspark_conf_rows":1}
+pb17 1 3 {"dspark_conf":417,"dspark_conf_rows":1}
+ob 1 3 {"dspark_conf":2,"dspark_conf_rows":0}
+sb 1 3 {"dspark_conf":122006330,"dspark_conf_rows":1}
+s 4 3 {"dspark_conf":122006330,"dspark_conf_rows":1}
+o 4 3 {"dspark_conf":2,"dspark_conf_rows":0}
+p17 4 3 {"dspark_conf":417,"dspark_conf_rows":0}
+ob 4 3 {"dspark_conf":2,"dspark_conf_rows":0}
+sb 4 3 {"dspark_conf":122006330,"dspark_conf_rows":1}
+s 8 2 {"dspark_conf":122006330,"dspark_conf_rows":1}
+o 8 2 {"dspark_conf":2,"dspark_conf_rows":0}
+p17 8 2 {"dspark_conf":417,"dspark_conf_rows":0}
+ob 8 2 {"dspark_conf":2,"dspark_conf_rows":0}
+sb 8 2 {"dspark_conf":122006330,"dspark_conf_rows":1}

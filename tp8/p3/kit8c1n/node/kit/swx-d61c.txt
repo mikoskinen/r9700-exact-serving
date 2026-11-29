@@ -1,0 +1,4 @@
+spc0 cold,cold64 {"host_spin": 0}
+spc20 cold,cold64 {"host_spin": 20}
+spc20n cold,cold64 {"host_spin": 1812}
+spc0b cold,cold64 {"host_spin": 0}

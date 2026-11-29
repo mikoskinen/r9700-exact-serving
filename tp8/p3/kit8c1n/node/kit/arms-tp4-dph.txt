@@ -1,0 +1,9 @@
+# DRAFTER track round 68 ASK (FINDINGS 'DRAFTER track ASK' 16:xx): one-machine drafter read, gpu02 alone, tp4; the pair draft set of lq-hero300-tp4f phase 1; A = the drafter at BEST's levels (dspark_mhr 4, dspark_hs 0), B = every exact drafter level + DPR + DPH (31) + DHS (1); A B B A a load
+dA8a 8 2 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1, "dspark_mhr": 4, "dspark_hs": 0}
+dB8a 8 2 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1, "dspark_mhr": 31, "dspark_hs": 1}
+dB8b 8 2 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1, "dspark_mhr": 31, "dspark_hs": 1}
+dA8b 8 2 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1, "dspark_mhr": 4, "dspark_hs": 0}
+dA16a 16 2 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1, "dspark_mhr": 4, "dspark_hs": 0}
+dB16a 16 2 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1, "dspark_mhr": 31, "dspark_hs": 1}
+dB16b 16 2 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1, "dspark_mhr": 31, "dspark_hs": 1}
+dA16b 16 2 {"draft_occ": 17, "draft_dcap": 3, "draft_dcap_n": 108, "sched_tail_grid": 256, "draft_cost_age": 256, "draft_head_cut": 1, "dspark_mhr": 4, "dspark_hs": 0}

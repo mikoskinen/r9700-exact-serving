@@ -1,0 +1,4 @@
+sn0 c16,c32 {"ds41_twin": 215, "sample_narrow": 0}
+sn1 a1,c16,c32 {"ds41_twin": 215, "sample_narrow": 1}
+sn1b c16,c32 {"ds41_twin": 215, "sample_narrow": 1}
+sn0b c16,c32 {"ds41_twin": 215, "sample_narrow": 0}

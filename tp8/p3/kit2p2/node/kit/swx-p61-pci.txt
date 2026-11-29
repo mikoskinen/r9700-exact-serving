@@ -1,0 +1,6 @@
+pc0 cold,cold64,cold130 {"pp_cold_bg": 0, "sched_pub_inc": 0}
+pi1 cold,cold64,cold130 {"pp_cold_bg": 0, "sched_pub_inc": 1}
+pi1b cold,cold64,cold130,c16,c32 {"pp_cold_bg": 0, "sched_pub_inc": 1}
+pc0b cold,cold64,cold130,c16,c32 {"pp_cold_bg": 0, "sched_pub_inc": 0}
+cbp1 cold,cold64,cold130 {"pp_cold_bg": 1, "sched_pub_inc": 1}
+rt loadid32,cold {"pp_cold_bg": 0, "sched_pub_inc": 0}

@@ -1,0 +1,2 @@
+x4d2s a1,c32,loadid32 {"draft_occ": 17, "draft_dcap": 2, "drafter_mx": 2}
+x4o2 c16,c32 {"draft_occ": 17, "drafter_mx": 2, "draft_cost_age": 256}

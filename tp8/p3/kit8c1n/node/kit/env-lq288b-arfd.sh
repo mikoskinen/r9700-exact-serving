@@ -1,0 +1,25 @@
+export CUT=10\,32
+export NOC16=1
+export VG16=1
+export LXFLAGS=--draft-short-from\ 12
+export SWX=/home/mikoskinen/gpu/ds41/tp8-s4/kit/none.txt
+export SELFREF=1
+export HOLDMIN=1
+export SIDECAR=p30t-i8-twin.rad
+export G32=3
+export STAMP=1
+export FXFLAGS=''
+export G16=3
+export NOCOLD=1
+export SET_SWITCHES=\{\"stage_short\":\ 1025\,\ \"stage_pick\":\ 1\,\ \"ds41_shexp_lane\":\ 6\,\ \"sched_tail_inner\":\ 1\,\ \"stage_lone\":\ 1\,\ \"draft_occ\":\ 17\,\ \"drafter_mx\":\ 7\,\ \"draft_dcap_n\":\ 108\,\ \"draft_cost_age\":\ 256\,\ \"sched_tail_grid\":\ 256\,\ \"ds41_tsk\":\ 3\,\ \"ds41_f32dec\":\ 12\,\ \"ds41_twin\":\ 215\,\ \"draft_head_cut\":\ 1\,\ \"exl3_x3d\":\ 5\,\ \"ds41_sphc\":\ 768\,\ \"ds41_sphc_seg\":\ 4\,\ \"ix_lds\":\ 6\,\ \"ds41_wmk\":\ 19\,\ \"ds41_e2\":\ 3\,\ \"exl3_x3d_pf\":\ 1\,\ \"dspark_mhr\":\ 5\,\ \"pp_rband\":\ 0\,\ \"aql_hdp\":\ 1\,\ \"ds41_sphc_attn\":\ 3\,\ \"ds41_csplit\":\ 1\,\ \"pp_send_ash\":\ 1\,\ \"sched_lane_room\":\ 1\,\ \"exl3_x6w\":\ 4\,\ \"dspark_conf\":\ 122006330\,\ \"draft_short_blk\":\ 3\}
+export XFLAGS=--pp-lanes\ 4
+export ALLOWDIFF=env\ RADIANCE_WEIGHT_SIDECAR\,env\ file\ RADIANCE_WEIGHT_SIDECAR\,image\,env\ RADIANCE_DRAFT_HEAD_CUT\,switches\,env\ RADIANCE_PP_SEND_ASH\,env\ RADIANCE_SCHED_PUB_PROMPT\,env\ RADIANCE_SCHED_PUB_HOLD_MS\,env\ RADIANCE_SCHED_LANE_ROOM\,env\ RADIANCE_DS41_DSPARK_ARF\,env\ RADIANCE_DS41_WALK_GEO
+export CELLS=vq
+export DROP_SWITCHES=exl3_xr
+export NOC32=1
+export IMG=radiance-local:ds41-devpf-6a6bb5ec
+export LINK=verbs
+export HOLD=1
+export VG32=1
+export IMGID=7eb804e5155e
+export PPENV=RADIANCE_PP_KV_CHECK=64\ RADIANCE_PP_STAGE_MS=600000\ RADIANCE_PP_CTXSKIP_LANES=1\ RADIANCE_PP_BG_LANE=2\ RADIANCE_PP_SEG_LAYERS=2\ RADIANCE_PP_SEG_AHEAD=0\ RADIANCE_PP_READY_FIRST=1\ RADIANCE_PP_NODE_IDLE=1\ RADIANCE_AQL_PRELOAD=1\ RADIANCE_PP_WIN_STEPS=3\ RADIANCE_PP_SPAN_SHORT=24576\ RADIANCE_PP_SPAN_TAIL=8192\ RADIANCE_DS41_SPHC=768\ RADIANCE_DS41_SPHC_X1=1\ RADIANCE_DS41_SPHC_ATTN=1\ RADIANCE_DS41_SPHC_SEG=4\ RADIANCE_DS41_TWIN=215\ RADIANCE_PP_PF_TIMELINE=1\ RADIANCE_DS41_WALK_WM=1\ RADIANCE_DS41_DSPARK_AWM=1\ RADIANCE_DS41_DSPARK_DEP=1\ RADIANCE_DS41_DSPARK_MHR=5\ RADIANCE_KV_PLACED=1\ RADIANCE_DS41_TSK=0\ RADIANCE_LOG_STEPS=1\ RADIANCE_PP_BGRATE_LINE_S=10\ RADIANCE_DS41_ATTN_SKIP=1\ RADIANCE_DS41_ROPE8=1\ RADIANCE_DS41_DSPARK_WIL=1\ RADIANCE_PP_NODE_IDLE=2\ RADIANCE_PP_NODE_IDLE_S=10\ RADIANCE_DS41_GATHER_W=1\ RADIANCE_DS41_DSPARK_FCS=1\ RADIANCE_DS41_SPHC_ATTN=3\ RADIANCE_DS41_CAND_SPLIT=1\ RADIANCE_DS41_Q6IL=1\ RADIANCE_DS41_Q8IL=1\ RADIANCE_DS41_Q5IL=1\ RADIANCE_DS41_DSPARK_RF=1\ RADIANCE_AQL_HDP_FLUSH=1\ RADIANCE_SCHED_PREEMPT_REPLAY=1\ RADIANCE_HOME=/opt/radiance/share/radiance-ika:/opt/radiance/share/radiance\ RADIANCE_DS41_AR_PCN=1\ RADIANCE_DS41_AR_PCN_BI=1\ RADIANCE_DS41_DSPARK_SHORT=2\,3\ RADIANCE_DRAFT_HEAD_CUT=1\ RADIANCE_PP_SEND_ASH=2048\ RADIANCE_SCHED_PUB_PROMPT=2\ RADIANCE_SCHED_PUB_HOLD_MS=3000\ RADIANCE_SCHED_LANE_ROOM=1\ RADIANCE_DS41_DSPARK_ARF=2\ RADIANCE_DS41_WALK_GEO=104

@@ -1,0 +1,25 @@
+# lq339-vlb (TEST round 4, 26.11.): one-node c24 / c32 VLH2 confidence-budget slot (TESTQUEUE 22:04; DRAFTER READY 22:33 / 22:58 / 23:16 / 00:03)
+# lines 'LABEL N GENS JSON'; every arm sets all five varied keys (base = the one-node set: draft_occ 17, dspark_conf 122006330, draft_short_blk 3, dspark_vl 0, ds41_wmk 19)
+# warm = the start's first mb cell (lq338: the first cell of a one-node start runs +22 % slow), not read
+warm 24 1 {"draft_occ":17,"dspark_conf":122006330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":19}
+u 24 1 {"draft_occ":17,"dspark_conf":122006330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":19}
+b3 24 1 {"draft_occ":0,"dspark_conf":120306330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":19}
+b5 24 1 {"draft_occ":0,"dspark_conf":120506330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":19}
+b7 24 1 {"draft_occ":0,"dspark_conf":120706330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":19}
+b3s2 24 1 {"draft_occ":0,"dspark_conf":120306330,"draft_short_blk":2,"dspark_vl":0,"ds41_wmk":19}
+b5s2 24 1 {"draft_occ":0,"dspark_conf":120506330,"draft_short_blk":2,"dspark_vl":0,"ds41_wmk":19}
+b5w 24 1 {"draft_occ":0,"dspark_conf":120506330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":22}
+b7w 24 1 {"draft_occ":0,"dspark_conf":120706330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":22}
+b5r 24 1 {"draft_occ":0,"dspark_conf":2120506330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":19}
+b5p 24 1 {"draft_occ":0,"dspark_conf":120506330,"draft_short_blk":3,"dspark_vl":1,"ds41_wmk":19}
+b5x 24 1 {"draft_occ":0,"dspark_conf":120506330,"draft_short_blk":3,"dspark_vl":4802,"ds41_wmk":19}
+b5px 24 1 {"draft_occ":0,"dspark_conf":120506330,"draft_short_blk":3,"dspark_vl":4803,"ds41_wmk":19}
+b5rpx 24 1 {"draft_occ":0,"dspark_conf":2120506330,"draft_short_blk":3,"dspark_vl":4803,"ds41_wmk":19}
+u 32 1 {"draft_occ":17,"dspark_conf":122006330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":19}
+b3 32 1 {"draft_occ":0,"dspark_conf":120306330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":19}
+b5 32 1 {"draft_occ":0,"dspark_conf":120506330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":19}
+b3s2 32 1 {"draft_occ":0,"dspark_conf":120306330,"draft_short_blk":2,"dspark_vl":0,"ds41_wmk":19}
+b5s2 32 1 {"draft_occ":0,"dspark_conf":120506330,"draft_short_blk":2,"dspark_vl":0,"ds41_wmk":19}
+b5w 32 1 {"draft_occ":0,"dspark_conf":120506330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":22}
+b3w 32 1 {"draft_occ":0,"dspark_conf":120306330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":22}
+b3x 32 1 {"draft_occ":0,"dspark_conf":120306330,"draft_short_blk":3,"dspark_vl":4802,"ds41_wmk":19}

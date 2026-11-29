@@ -1,0 +1,4 @@
+sp0 a1,c16,c32 {"ds41_sphc": 2048, "ds41_sphc_attn": 0, "ds41_sphc_seg": 0}
+sp1 a1,c16,c32 {"ds41_sphc": 1024, "ds41_sphc_attn": 1, "ds41_sphc_seg": 3}
+sp2 c32 {"ds41_sphc": 1024, "ds41_sphc_attn": 1, "ds41_sphc_seg": 2}
+tg256 cold,rep {"sched_tail_grid": 256}

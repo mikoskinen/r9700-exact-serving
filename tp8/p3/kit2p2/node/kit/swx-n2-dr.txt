@@ -1,0 +1,8 @@
+n0 a1,c8,c16,c32 {"aql_waitk": 0, "ds41_rr1": 0, "dspark_hs": 0}
+wk a1,loadid32,c16,c32 {"aql_waitk": 1, "ds41_rr1": 0, "dspark_hs": 0}
+rr a1,c16,c32 {"aql_waitk": 0, "ds41_rr1": 1, "dspark_hs": 0}
+hs a1,c8,c1 {"aql_waitk": 0, "ds41_rr1": 0, "dspark_hs": 1}
+hsb c8,c1 {"aql_waitk": 0, "ds41_rr1": 0, "dspark_hs": 1}
+rrb c16,c32 {"aql_waitk": 0, "ds41_rr1": 1, "dspark_hs": 0}
+wkb c16,c32 {"aql_waitk": 1, "ds41_rr1": 0, "dspark_hs": 0}
+n0b c8,c16,c32,c1 {"aql_waitk": 0, "ds41_rr1": 0, "dspark_hs": 0}

@@ -1,0 +1,5 @@
+s0 a1,cold,cold64,cold130 {"pp_long_bg": 0, "pp_wait_steal": 0}
+lw0 c16,c32,loadid32 {"pp_long_bg": 0, "pp_wait_steal": 0}
+lw2 a1,c16,c32,loadid32 {"pp_long_bg": 2, "pp_wait_steal": 2}
+lw2b c16,c32,loadid32 {"pp_long_bg": 2, "pp_wait_steal": 2}
+lw0b c16,c32,loadid32 {"pp_long_bg": 0, "pp_wait_steal": 0}

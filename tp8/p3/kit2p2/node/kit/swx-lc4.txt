@@ -1,0 +1,4 @@
+i6 a1,cold,cold64,cold130,c16,c32,loadid32 {"ix_lds": 6}
+i7 a1,cold,cold64,cold130,c16,c32,loadid32 {"ix_lds": 7}
+i7b cold,cold64,cold130,c16,c32 {"ix_lds": 7}
+i6b cold,cold64,cold130,c16,c32 {"ix_lds": 6}

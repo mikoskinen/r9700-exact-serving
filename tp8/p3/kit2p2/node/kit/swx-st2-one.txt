@@ -1,0 +1,9 @@
+# swx-st2-one.txt (DRAFTER round 224; kit/st2-one.sh): in-process arms of the stamped one-node start, lines 'LABEL N GENS JSON'
+# (lq339-vlb's arm JSON: every arm sets the five varied keys). One gen a cell: the stamps CSV is the product; cells are split by their idle gaps.
+warm 24 1 {"draft_occ":17,"dspark_conf":122006330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":19}
+u 24 1 {"draft_occ":17,"dspark_conf":122006330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":19}
+b7s2 24 1 {"draft_occ":0,"dspark_conf":120706330,"draft_short_blk":2,"dspark_vl":0,"ds41_wmk":19}
+u 32 1 {"draft_occ":17,"dspark_conf":122006330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":19}
+b5s2 32 1 {"draft_occ":0,"dspark_conf":120506330,"draft_short_blk":2,"dspark_vl":0,"ds41_wmk":19}
+# + DRAFTER round 227 (lever Q8W, image q8w-db97d47d): b5s2 again at ds41_wmk 21 = the drafter's q8_0 IL codes at 49..64 rows (64 query rows here)
+b5s2q 32 1 {"draft_occ":0,"dspark_conf":120506330,"draft_short_blk":2,"dspark_vl":0,"ds41_wmk":21}

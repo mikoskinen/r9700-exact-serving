@@ -1,0 +1,8 @@
+b0h a1,c8 {"pp_tband": 0, "pp_lead_seg": 0, "draft_dcap": 5, "draft_dcap_n": 104}
+t5h a1,c8 {"pp_tband": 5, "pp_lead_seg": 0, "draft_dcap": 5, "draft_dcap_n": 104}
+t5hb c8 {"pp_tband": 5, "pp_lead_seg": 0, "draft_dcap": 5, "draft_dcap_n": 104}
+b0hb c8 {"pp_tband": 0, "pp_lead_seg": 0, "draft_dcap": 5, "draft_dcap_n": 104}
+b0 c16,c32 {"pp_tband": 0, "pp_lead_seg": 0, "draft_dcap": 3, "draft_dcap_n": 108}
+t5 c16,c32 {"pp_tband": 5, "pp_lead_seg": 0, "draft_dcap": 3, "draft_dcap_n": 108}
+t5b c16,c32 {"pp_tband": 5, "pp_lead_seg": 0, "draft_dcap": 3, "draft_dcap_n": 108}
+b0b c16,c32 {"pp_tband": 0, "pp_lead_seg": 0, "draft_dcap": 3, "draft_dcap_n": 108}

@@ -1,0 +1,4 @@
+cb1 cold,cold64,cold130 {"pp_cold_bg": 1}
+cb2 cold,cold64,cold130 {"pp_cold_bg": 2}
+cb2b cold,cold64,cold130 {"pp_cold_bg": 2}
+cb1b cold,cold64,cold130 {"pp_cold_bg": 1}

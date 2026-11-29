@@ -1,0 +1,4 @@
+s1024 a1,c16,c32 {"draft_occ": 17, "drafter_mx": 2, "draft_dcap_n": 108, "ds41_sphc": 1024}
+s768 a1,loadid32,c16,c32 {"draft_occ": 17, "drafter_mx": 2, "draft_dcap_n": 108, "ds41_sphc": 0}
+s1024r c16,c32 {"draft_occ": 17, "drafter_mx": 2, "draft_dcap_n": 108, "ds41_sphc": 1024}
+s768r c16,c32 {"draft_occ": 17, "drafter_mx": 2, "draft_dcap_n": 108, "ds41_sphc": 0}

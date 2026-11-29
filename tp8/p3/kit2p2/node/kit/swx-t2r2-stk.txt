@@ -1,0 +1,4 @@
+st a1,c16,c32,loadid32 {"exl3_x6w": 4}
+f5d c16,c32 {"exl3_x6w": 5, "ds41_wmk": 14, "ds41_tsk": 2, "ds41_f32dec": 1, "dspark_mhr": 4, "aql_hdp": 0}
+stb a1,c16,c32,cold,cold64,cold130 {"exl3_x6w": 4}
+f5db c16,c32 {"exl3_x6w": 5, "ds41_wmk": 14, "ds41_tsk": 2, "ds41_f32dec": 1, "dspark_mhr": 4, "aql_hdp": 0}

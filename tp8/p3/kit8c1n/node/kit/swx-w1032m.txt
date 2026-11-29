@@ -1,0 +1,2 @@
+deep cold64,cold130 {"sched_mixed_tok": 576}
+m2112 a1,c16,c32 {"sched_mixed_tok": 2112}

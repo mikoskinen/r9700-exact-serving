@@ -1,0 +1,4 @@
+w0 c8,c16,c32 {"pp_wait_steal": 0}
+w2 a1,c8,c16,c32,loadid32 {"pp_wait_steal": 2}
+w2b c8,c16,c32 {"pp_wait_steal": 2}
+w0b c8,c16,c32 {"pp_wait_steal": 0}

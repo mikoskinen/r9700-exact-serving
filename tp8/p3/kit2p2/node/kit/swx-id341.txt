@@ -1,0 +1,3 @@
+il a1,loadid32,cold {"pc_keep":17,"pp_long_bg":1026,"sched_bi_srpt":20000,"pc_unrest":3,"tape_cap":256,"pc_entry":16,"pp_dha":0,"sched_pub_inc":1,"pp_merge":0,"ix_lds":94,"pp_lbp":1,"pp_lead_seg":0,"pp_bg_restore":1,"ds41_arcoded":0}
+c1k cold,cold64 {"pc_keep":17,"pp_long_bg":1026,"sched_bi_srpt":20000,"pc_unrest":3,"tape_cap":256,"pc_entry":16,"pp_dha":0,"sched_pub_inc":1,"pp_merge":0,"ix_lds":94,"pp_lbp":1,"pp_lead_seg":0,"pp_bg_restore":1,"ds41_arcoded":1024}
+c1kb cold,cold64 {"pc_keep":17,"pp_long_bg":1026,"sched_bi_srpt":20000,"pc_unrest":3,"tape_cap":256,"pc_entry":16,"pp_dha":0,"sched_pub_inc":1,"pp_merge":0,"ix_lds":94,"pp_lbp":1,"pp_lead_seg":0,"pp_bg_restore":1,"ds41_arcoded":1024}

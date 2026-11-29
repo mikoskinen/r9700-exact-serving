@@ -1,0 +1,4 @@
+t64 a1,c16,c32,loadid32 {"pp_merge": 64}
+mg65 c16,c32 {"pp_merge": 65}
+t0 c16,c32 {"pp_merge": 0}
+t64b c16,c32 {"pp_merge": 64}

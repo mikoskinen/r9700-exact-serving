@@ -1,0 +1,32 @@
+{
+ "ds41_argather": [
+  48,
+  400,
+  "{\"error\":{\"message\":\"ds41_argather: ds41_argather=48 refused: the plugin that serves it does not know that value\",\"type\":\"invalid_request_error\",\"param\":\"ds41_argather\",\"code\":null}}"
+ ],
+ "draft_lend": [
+  1,
+  400,
+  "{\"error\":{\"message\":\"draft_lend: draft_lend=1 refused: the drafter's lend is not set up here: no drafter expert slab to lend (a static plan, a drafter without routed experts of its own, or one that cannot run the adaptive window)\",\"type\":\"invalid_request_error\",\"param\":\"draft_lend\",\"code\":null}}"
+ ],
+ "ds41_moe1": [
+  1,
+  400,
+  "{\"error\":{\"message\":\"ds41_moe1: ds41_moe1=1 refused: the plugin that serves it does not know that value\",\"type\":\"invalid_request_error\",\"param\":\"ds41_moe1\",\"code\":null}}"
+ ],
+ "ds41_sphc": [
+  768,
+  400,
+  "{\"error\":{\"message\":\"ds41_sphc: ds41_sphc=768 refused: the plugin that serves it does not know that value\",\"type\":\"invalid_request_error\",\"param\":\"ds41_sphc\",\"code\":null}}"
+ ],
+ "ds41_sphc_seg": [
+  4,
+  400,
+  "{\"error\":{\"message\":\"ds41_sphc_seg: ds41_sphc_seg=4 refused: the plugin that serves it does not know that value\",\"type\":\"invalid_request_error\",\"param\":\"ds41_sphc_seg\",\"code\":null}}"
+ ],
+ "ds41_sphc_attn": [
+  3,
+  400,
+  "{\"error\":{\"message\":\"ds41_sphc_attn: ds41_sphc_attn=3 refused: the plugin that serves it does not know that value\",\"type\":\"invalid_request_error\",\"param\":\"ds41_sphc_attn\",\"code\":null}}"
+ ]
+}

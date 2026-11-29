@@ -1,0 +1,10 @@
+s3 c16,c32 {"pp_seg_set": 192}
+s4 c16,c32 {"pp_seg_set": 256}
+s2 c16,c32 {"pp_seg_set": 128}
+s3b c16,c32 {"pp_seg_set": 192}
+s4b c16,c32 {"pp_seg_set": 256}
+s2b c16,c32 {"pp_seg_set": 128}
+s4a a1,loadid32 {"pp_seg_set": 256}
+h1 a1,c8,c16,c32 {"pp_seg_set": 128, "aql_hdp": 1}
+h0 c8,c16,c32 {"pp_seg_set": 128, "aql_hdp": 0}
+h1b c8,c16,c32 {"pp_seg_set": 128, "aql_hdp": 1}

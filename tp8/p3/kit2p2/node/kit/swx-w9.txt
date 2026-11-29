@@ -1,0 +1,4 @@
+ck0 a1,c16,c32,cold,cold64 {"aql_cik": 0}
+ck1 a1,c16,c32,cold,cold64,loadid32 {"aql_cik": 1}
+ck0b c16,c32,cold,cold64 {"aql_cik": 0}
+ck1b c16,c32,cold,cold64 {"aql_cik": 1}

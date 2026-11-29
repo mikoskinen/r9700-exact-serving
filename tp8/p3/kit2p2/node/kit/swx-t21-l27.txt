@@ -1,0 +1,2 @@
+arc a1,c16,c32 {"ds41_arcoded": 512}
+arc0 c16,c32 {"ds41_arcoded": 0}

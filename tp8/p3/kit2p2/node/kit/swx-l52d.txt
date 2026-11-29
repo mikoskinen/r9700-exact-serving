@@ -1,0 +1,2 @@
+tb0 c16 {"pp_tband": 0}
+tb1b c16 {"pp_tband": 1}

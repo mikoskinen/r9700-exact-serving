@@ -1,0 +1,1 @@
+# lq232-tp4-pdsplit (21.11.): no kit cell after GO -- the cells run by hand (kit/pds-hand.sh) during TP4HOLD; this file only makes the kit stop the server after GO + END

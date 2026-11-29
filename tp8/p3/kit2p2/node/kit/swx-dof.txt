@@ -1,0 +1,4 @@
+dof0 a1,c16,c32 {"dspark_mhr": 4}
+dof1 a1,c16,c32,loadid32 {"dspark_mhr": 5}
+dof0b c16,c32 {"dspark_mhr": 4}
+dof1b c16,c32 {"dspark_mhr": 5}

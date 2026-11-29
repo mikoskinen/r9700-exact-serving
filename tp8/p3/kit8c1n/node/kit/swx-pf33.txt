@@ -1,0 +1,5 @@
+A cold,cold64,cold130,c16,c32 {"ds41_sphc_attn": 1, "ix_lds": 2}
+B a1,cold,cold64,cold130,c16,c32 {"ds41_sphc_attn": 2, "ix_lds": 6}
+A2 cold,cold64,cold130,c16,c32 {"ds41_sphc_attn": 1, "ix_lds": 2}
+B2 cold,cold64,cold130,c16,c32 {"ds41_sphc_attn": 2, "ix_lds": 6}
+Bl loadid32 {"ds41_sphc_attn": 2, "ix_lds": 6}

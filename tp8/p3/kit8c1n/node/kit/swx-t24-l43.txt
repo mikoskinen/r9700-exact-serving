@@ -1,0 +1,4 @@
+x6p a1,c16,c32 {"exl3_x3d": 5}
+s6w11 a1,c16,c32 {"ds41_shexp_lane": 6, "ds41_wmk": 11}
+xs a1,c16,c32 {"exl3_x3d": 5, "ds41_shexp_lane": 6, "ds41_wmk": 11}
+b0 c16,c32 {"exl3_x3d": 2, "ds41_shexp_lane": 2, "ds41_wmk": 2}

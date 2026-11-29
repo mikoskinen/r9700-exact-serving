@@ -1,0 +1,4 @@
+mt1024 a1,c16,c32 {"sched_mixed_tok": 1024}
+mt512 a1,c16,c32 {"sched_mixed_tok": 512}
+occ17 a1,c16,c32 {"draft_occ": 17}
+dcap2 a1,c16,c32 {"draft_dcap": 2}

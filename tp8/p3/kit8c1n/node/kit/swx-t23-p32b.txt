@@ -1,0 +1,2 @@
+pf cold64,cold130 {"draft_occ": 17}
+lid loadid32 {"draft_occ": 17}

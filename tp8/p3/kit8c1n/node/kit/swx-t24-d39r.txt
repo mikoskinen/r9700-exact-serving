@@ -1,0 +1,6 @@
+tb1 c16,c32 {"pp_tband": 1}
+tb0 a1,c16,c32,cold,cold64,cold130 {"pp_tband": 0}
+tb2 a1,cold,cold64,cold130 {"pp_tband": 2}
+tb1b c16,c32 {"pp_tband": 1}
+tb0b c16,c32,cold {"pp_tband": 0}
+tb2b cold {"pp_tband": 2}

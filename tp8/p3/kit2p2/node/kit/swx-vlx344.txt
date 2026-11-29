@@ -1,0 +1,10 @@
+s0 c16,c32 {"dspark_conf":122006330,"dspark_vl":0}
+vp c16,c32 {"dspark_conf":122006330,"dspark_vl":1}
+vx25 a1,c16 {"dspark_conf":122006325,"dspark_vl":3202}
+vx17 a1,c32 {"dspark_conf":121706330,"dspark_vl":4802}
+vr c16,c32 {"dspark_conf":2122006330,"dspark_vl":0}
+vrb c16,c32 {"dspark_conf":2122006330,"dspark_vl":0}
+vx25b c16 {"dspark_conf":122006325,"dspark_vl":3202}
+vx17b c32 {"dspark_conf":121706330,"dspark_vl":4802}
+vpb c16,c32 {"dspark_conf":122006330,"dspark_vl":1}
+s0b c16,c32 {"dspark_conf":122006330,"dspark_vl":0}

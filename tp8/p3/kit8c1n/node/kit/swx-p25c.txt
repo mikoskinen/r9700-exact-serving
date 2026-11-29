@@ -1,0 +1,9 @@
+p0w c16,c32 {"ds41_sphc": 2048, "ds41_sphc_attn": 0, "ds41_sphc_seg": 0}
+p4w cold {"ds41_sphc_seg": 4}
+p4a cold,cold64,cold130 {"ds41_sphc_seg": 4}
+p3a cold,cold64,cold130 {"ds41_sphc_seg": 3}
+p0a cold,cold64 {"ds41_sphc": 2048, "ds41_sphc_attn": 0, "ds41_sphc_seg": 0}
+p4b cold {"ds41_sphc_seg": 4}
+p3b cold {"ds41_sphc_seg": 3}
+p0b cold {"ds41_sphc": 2048, "ds41_sphc_attn": 0, "ds41_sphc_seg": 0}
+tg256 cold,rep,cold64 {"sched_tail_grid": 256}

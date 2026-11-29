@@ -1,0 +1,4 @@
+g2x19 a1,c16,c32 {"ds41_wmk": 19}
+g2x20 a1,c16,c32,loadid32 {"ds41_wmk": 20}
+g2x20b c16,c32 {"ds41_wmk": 20}
+g2x19b c16,c32 {"ds41_wmk": 19}

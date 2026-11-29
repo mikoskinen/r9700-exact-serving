@@ -1,0 +1,4 @@
+tb1 a1,c16,c32,loadid32 {"pp_tband": 1}
+tb0 a1,c16,c32 {"pp_tband": 0}
+tb1b c16,c32 {"pp_tband": 1}
+tb0b c16,c32 {"pp_tband": 0}

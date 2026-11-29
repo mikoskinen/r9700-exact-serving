@@ -1,0 +1,4 @@
+p4 c8,c16,c32 {"ds41_mix_wv": 4000}
+p3 a1,c8,c16,c32,loadid32 {"ds41_mix_wv": 3000}
+p3b c8,c16,c32 {"ds41_mix_wv": 3000}
+p4b a1,c8,c16,c32 {"ds41_mix_wv": 4000}

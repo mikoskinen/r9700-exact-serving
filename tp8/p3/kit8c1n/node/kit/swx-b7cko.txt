@@ -1,0 +1,5 @@
+ck0 a1,c16,c32,cold {"aql_ika": 2, "aql_cik": 0}
+ck1 a1,c16,c32,cold,loadid32 {"aql_ika": 2, "aql_cik": 1}
+ck1r a1,cold {"aql_ika": 2, "aql_cik": 1}
+ck0b c16,c32 {"aql_ika": 2, "aql_cik": 0}
+ck1b a1,c16,c32 {"aql_ika": 2, "aql_cik": 1}

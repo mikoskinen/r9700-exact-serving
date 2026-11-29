@@ -1,0 +1,11 @@
+9af60f7f  opt/radiance/bin/radiance
+36034efd  opt/radiance/share/radiance-a8/architectures/deepseek41.so
+de20db1f  opt/radiance/share/radiance-a8/kernels/libr4d.so
+b055a557  opt/radiance/share/radiance/kvix-PROVENANCE.txt
+5f8ec828  opt/radiance/share/radiance/r126-PROVENANCE.txt
+12241a3b  opt/radiance/share/radiance/r128-PROVENANCE.txt
+2f15190c  opt/radiance/share/radiance/r142-PROVENANCE.txt
+4c99c4b5  opt/radiance/share/radiance/r143-PROVENANCE.txt
+1095a704  opt/radiance/share/radiance/r144-PROVENANCE.txt
+abb7c49c  opt/radiance/share/radiance/r145-PROVENANCE.txt
+04909325  opt/radiance/share/radiance/small-PROVENANCE.txt

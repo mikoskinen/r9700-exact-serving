@@ -1,0 +1,6 @@
+{"status": 200, "prompt_tokens": 131137, "cached": 0, "ttft": 22.93, "tokens": 64, "finish": "length", "chars": 267, "err": null, "depth": 130000}
+{"status": 200, "prompt_tokens": 137135, "cached": 0, "ttft": 24.02, "tokens": 64, "finish": "length", "chars": 347, "err": null, "depth": 136000}
+{"status": 200, "prompt_tokens": 65650, "cached": 0, "ttft": 12.07, "tokens": 64, "finish": "length", "chars": 297, "err": null, "depth": 64000}
+{"status": 200, "prompt_tokens": 15777, "cached": 0, "ttft": 3.86, "tokens": 64, "finish": "length", "chars": 290, "err": null, "depth": 16000}
+{"status": 200, "prompt_tokens": 15777, "cached": 0, "ttft": 3.9, "tokens": 64, "finish": "length", "chars": 290, "err": null, "depth": 16000, "read": "pre"}
+{"status": 200, "prompt_tokens": 15777, "cached": 0, "ttft": 3.89, "tokens": 64, "finish": "length", "chars": 290, "err": null, "depth": 16000, "read": "post"}

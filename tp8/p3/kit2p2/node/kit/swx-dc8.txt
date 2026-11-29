@@ -1,0 +1,10 @@
+t4 a1,c8,c16,c32,cold {"pp_tband": 4}
+t5 a1,c8,c16,c32,loadid32 {"pp_tband": 5}
+t4bs c8,c16,c32 {"pp_tband": 4, "pp_bg_split": 2}
+t4sp c8,c16,c32 {"pp_tband": 4, "host_spin": 1812}
+t4sl c8,c16,c32 {"pp_tband": 4, "host_slack": 1}
+t5ss a1,c8,c16,c32,cold,loadid32 {"pp_tband": 5, "host_spin": 1812, "host_slack": 1}
+t5all a1,c8,c16,c32 {"pp_tband": 5, "pp_bg_split": 2, "host_spin": 1812, "host_slack": 1}
+t4b c8,c16,c32 {"pp_tband": 4}
+t5b c8,c16,c32 {"pp_tband": 5}
+t5ssb c8,c16,c32 {"pp_tband": 5, "host_spin": 1812, "host_slack": 1}

@@ -1,0 +1,4 @@
+dw0 c16,c32,cold64 {"dspark_mhr": 2033407, "ds41_rr1": 1, "drafter_bf": 120, "aql_waitk": 0}
+dwk a1,loadid32,c16,c32,cold64 {"dspark_mhr": 2033407, "ds41_rr1": 1, "drafter_bf": 120, "aql_waitk": 1}
+dwkb c16,c32,cold64 {"dspark_mhr": 2033407, "ds41_rr1": 1, "drafter_bf": 120, "aql_waitk": 1}
+dw0b c16,c32,cold64 {"dspark_mhr": 2033407, "ds41_rr1": 1, "drafter_bf": 120, "aql_waitk": 0}

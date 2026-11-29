@@ -1,0 +1,3 @@
+ti0 a1,cold,cold64,cold130 {"sched_tail_inner": 0}
+occ17 a1,c16,c32 {"draft_occ": 17}
+dcap2 a1,c16,c32 {"draft_dcap": 2}

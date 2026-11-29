@@ -1,0 +1,12 @@
+b0 a1,cold,cold64,cold130,c16,c32 {"pp_send_ash": 0, "ds41_csplit": 0, "ds41_sphc_attn": 2}
+both a1,cold,cold64,cold130,loadid32 {"pp_send_ash": 0, "ds41_csplit": 1, "ds41_sphc_attn": 3}
+cs cold,cold64,cold130 {"pp_send_ash": 0, "ds41_csplit": 1, "ds41_sphc_attn": 2}
+a3 cold,cold64,cold130 {"pp_send_ash": 0, "ds41_csplit": 0, "ds41_sphc_attn": 3}
+ash a1,cold,cold64,cold130,c16,c32,loadid32 {"pp_send_ash": 1, "ds41_csplit": 0, "ds41_sphc_attn": 2}
+b0b cold,cold64,cold130 {"pp_send_ash": 0, "ds41_csplit": 0, "ds41_sphc_attn": 2}
+bothb cold,cold64,cold130,c16,c32 {"pp_send_ash": 0, "ds41_csplit": 1, "ds41_sphc_attn": 3}
+ashb cold,cold64,cold130 {"pp_send_ash": 1, "ds41_csplit": 0, "ds41_sphc_attn": 2}
+twe a1,cold,cold64,cold130,c16,c32,loadid32 {"pp_send_ash": 0, "ds41_twin": 223, "ds41_engdd": 2, "ds41_csplit": 0, "ds41_sphc_attn": 2}
+tw0 cold,cold64,cold130 {"pp_send_ash": 0, "ds41_twin": 223, "ds41_engdd": 0, "ds41_csplit": 0, "ds41_sphc_attn": 2}
+tweb cold,cold64,cold130,c16,c32 {"pp_send_ash": 0, "ds41_twin": 223, "ds41_engdd": 2, "ds41_csplit": 0, "ds41_sphc_attn": 2}
+allash cold,cold64,cold130 {"pp_send_ash": 1, "ds41_twin": 223, "ds41_engdd": 2, "ds41_csplit": 1, "ds41_sphc_attn": 3}

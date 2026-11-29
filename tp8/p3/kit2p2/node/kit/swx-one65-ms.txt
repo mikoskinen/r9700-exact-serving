@@ -1,0 +1,11 @@
+ag a1,loadid32 {"sched_bi_srpt": 20000, "pp_long_bg": 1026, "pc_keep": 17}
+wl c16,c32 {"pp_wait_steal": 770}
+w2 c16,c32 {"pp_wait_steal": 258}
+w2b c16,c32 {"pp_wait_steal": 258}
+wlb c16,c32 {"pp_wait_steal": 770}
+s0 c1,c4,c8 {"host_spin": 0}
+sa c1,c4,c8 {"host_spin": 4096}
+sl c1,c4,c8 {"host_spin": 53248}
+slb c1,c4,c8 {"host_spin": 53248}
+sab c1,c4,c8 {"host_spin": 4096}
+s0b c1,c4,c8 {"host_spin": 0}

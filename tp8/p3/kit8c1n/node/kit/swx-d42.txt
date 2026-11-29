@@ -1,0 +1,4 @@
+s2 a1,c16,c32 {"ds41_shexp_lane": 2}
+s6 a1,c16,c32 {"ds41_shexp_lane": 6}
+s2b c16,c32 {"ds41_shexp_lane": 2}
+s6b c16,c32,loadid32 {"ds41_shexp_lane": 6}

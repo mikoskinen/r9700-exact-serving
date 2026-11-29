@@ -1,0 +1,4 @@
+x0 a1,c16,c32,cold,cold64 {"exl3_x3d_pf": 0}
+x1 a1,c16,c32,cold,cold64,loadid32 {"exl3_x3d_pf": 1}
+x0b c16,c32,cold {"exl3_x3d_pf": 0}
+x1b c16,c32,cold {"exl3_x3d_pf": 1}

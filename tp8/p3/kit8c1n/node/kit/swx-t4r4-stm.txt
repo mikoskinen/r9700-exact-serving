@@ -1,0 +1,23 @@
+s0 c16,c32 {"dspark_mhr": 5, "dspark_walk": 1, "ds41_e2": 3}
+g23 a1,c16,c32 {"dspark_mhr": 1541, "dspark_walk": 1, "ds41_e2": 23}
+x23 a1,c16,c32 {"dspark_mhr": 1789, "dspark_walk": 1, "ds41_e2": 23}
+x23b c16,c32 {"dspark_mhr": 1789, "dspark_walk": 1, "ds41_e2": 23}
+g23b c16,c32 {"dspark_mhr": 1541, "dspark_walk": 1, "ds41_e2": 23}
+s0b c16,c32 {"dspark_mhr": 5, "dspark_walk": 1, "ds41_e2": 3}
+sl0 c16,c8 {"dspark_mhr": 5}
+sl1 a1,c16,c8 {"dspark_mhr": 4101}
+sl1b c16,c8 {"dspark_mhr": 4101}
+sl0b c16,c8 {"dspark_mhr": 5}
+bf0 c16,c32 {"drafter_bf": 0}
+bf20 a1,c16,c32 {"drafter_bf": 20}
+bf120 a1,c16,c32 {"drafter_bf": 120}
+bf120b a1,c16,c32 {"drafter_bf": 120}
+bf20b c16,c32 {"drafter_bf": 20}
+bf0b c16,c32 {"drafter_bf": 0}
+mx7 c8,c16,c32 {"drafter_mx": 7}
+mx3207 a1,c8,c16,c32 {"drafter_mx": 3207}
+mx3207b c8,c16,c32 {"drafter_mx": 3207}
+mx7b c8,c16,c32 {"drafter_mx": 7}
+mx207 c32 {"drafter_mx": 207}
+w20 a1,c16,c32 {"ds41_wmk": 20}
+w19 c16,c32 {"ds41_wmk": 19}

@@ -1,0 +1,6 @@
+g0 c16,c32 {"pp_seg_set": 0}
+g3 c16,c32 {"pp_seg_set": 192}
+g7 c16,c32 {"pp_seg_set": 448}
+g7b c16,c32 {"pp_seg_set": 448}
+g3b c16,c32 {"pp_seg_set": 192}
+g0b c16,c32 {"pp_seg_set": 0}

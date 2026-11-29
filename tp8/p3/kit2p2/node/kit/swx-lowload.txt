@@ -1,0 +1,14 @@
+f0 a1,c1,c4,c8,c16 {"idx_split": 18449}
+w2 c1,c4,c8 {"pp_wait_steal": 2}
+w0 c1,c4,c8 {"pp_wait_steal": 0}
+w1 c1,c4,c8,c16 {"pp_wait_steal": 257}
+wl c1,c4,c8 {"pp_wait_steal": 770}
+dh c1,c4,c8,c16 {"draft_dcap_n": 308}
+dm c1,c4,c8,c16 {"draft_dcap_n": 508}
+sa c1,c4,c8,c16 {"host_spin": 4096}
+ss c1,c4,c8 {"host_spin": 4884}
+sn0 c1,c4,c8 {"pp_snap_head": 0}
+rb0 c1,c4,c8 {"pp_bg_restore": 0}
+lb0 c1,c4,c8 {"pp_long_bg": 0}
+ds0 a1,c1,c4,c8 {"dspark_mhr": 458757, "drafter_bf": 0}
+f0b c1,c4,c8,c16 {"idx_split": 18449}

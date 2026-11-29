@@ -1,0 +1,4 @@
+g1 a1,c16,c32,cold,cold64,cold130 {"exl3_x3d_pf": 1, "sched_tail_grid": 256, "ds41_sphc_attn": 1}
+g2 a1,c16,c32,cold,cold64,cold130,loadid32 {"exl3_x3d_pf": 1, "sched_tail_grid": 256, "ds41_sphc_attn": 2}
+g1b c16,c32,cold,cold64 {"exl3_x3d_pf": 1, "sched_tail_grid": 256, "ds41_sphc_attn": 1}
+g2b c16,c32,cold,cold64 {"exl3_x3d_pf": 1, "sched_tail_grid": 256, "ds41_sphc_attn": 2}

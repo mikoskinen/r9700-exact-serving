@@ -1,0 +1,16 @@
+s0 c8,c16,c32 {"dspark_mhr": 5, "dspark_walk": 1, "ds41_e2": 3, "drafter_bf": 0, "drafter_mx": 7}
+dk a1,loadid32,c8,c16,c32 {"dspark_mhr": 1791, "dspark_walk": 1, "ds41_e2": 23, "drafter_bf": 120, "drafter_mx": 3207}
+dkb c8,c16,c32 {"dspark_mhr": 1791, "dspark_walk": 1, "ds41_e2": 23, "drafter_bf": 120, "drafter_mx": 3207}
+s0b c8,c16,c32 {"dspark_mhr": 5, "dspark_walk": 1, "ds41_e2": 3, "drafter_bf": 0, "drafter_mx": 7}
+vb3 c32 {"draft_short_blk": 3, "draft_dcap": 2, "dspark_conf": 2, "dspark_conf_rows": 0}
+vb3g c32 {"draft_short_blk": 3, "draft_dcap": 2, "dspark_conf": 2, "dspark_conf_rows": 0}
+v32 a1,c32 {"draft_short_blk": 3, "draft_dcap": 2, "dspark_conf": 320, "dspark_conf_rows": 0}
+v32g c32 {"draft_short_blk": 3, "draft_dcap": 2, "dspark_conf": 320, "dspark_conf_rows": 0}
+v325 c32 {"draft_short_blk": 3, "draft_dcap": 2, "dspark_conf": 325, "dspark_conf_rows": 0}
+v325g c32 {"draft_short_blk": 3, "draft_dcap": 2, "dspark_conf": 325, "dspark_conf_rows": 0}
+v325b c32 {"draft_short_blk": 3, "draft_dcap": 2, "dspark_conf": 325, "dspark_conf_rows": 0}
+v325bg c32 {"draft_short_blk": 3, "draft_dcap": 2, "dspark_conf": 325, "dspark_conf_rows": 0}
+v32b c32 {"draft_short_blk": 3, "draft_dcap": 2, "dspark_conf": 320, "dspark_conf_rows": 0}
+v32bg c32 {"draft_short_blk": 3, "draft_dcap": 2, "dspark_conf": 320, "dspark_conf_rows": 0}
+vb3b c32 {"draft_short_blk": 3, "draft_dcap": 2, "dspark_conf": 2, "dspark_conf_rows": 0}
+vb3bg c32 {"draft_short_blk": 3, "draft_dcap": 2, "dspark_conf": 2, "dspark_conf_rows": 0}

@@ -1,0 +1,3 @@
+x4b c32 {"draft_occ": 17, "draft_dcap": 1}
+x4w a1,c32,loadid32 {"draft_occ": 17, "draft_dcap": 1, "drafter_mx": 2}
+c16w a1,c16 {"drafter_mx": 2}

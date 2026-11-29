@@ -1,0 +1,8 @@
+# swx-mxi-one.txt (DRAFTER round 237; COORD-NOTE 07:54 'MXD: name what the +99.8 ms a MIXED step is'; FINDINGS DRAFTER note + ASK 09:2x): the MIXED
+# step's issue by op under RADIANCE_SLOW_ISSUE_MS=10 (kit/mxi-one.sh), lq348-mxd's c32 cells on the same one-node form; 'LABEL N GENS JSON'.
+# u = undrafted from 17 rows (MIXED decode rows 1 a sequence), b5s2 = lq348's budget arm (MIXED decode rows ~1.6 a sequence), b5s2m = + MXD T 0.15 (~3.5).
+warm 24 1 {"draft_occ":17,"dspark_conf":122006330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":19}
+u 32 1 {"draft_occ":17,"dspark_conf":122006330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":19}
+b5s2 32 1 {"draft_occ":0,"dspark_conf":120506330,"draft_short_blk":2,"dspark_vl":0,"ds41_wmk":19}
+b5s2m 32 1 {"draft_occ":0,"dspark_conf":120506330,"draft_short_blk":2,"dspark_vl":15000000,"ds41_wmk":19}
+b5s2b 32 1 {"draft_occ":0,"dspark_conf":120506330,"draft_short_blk":2,"dspark_vl":0,"ds41_wmk":19}

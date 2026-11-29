@@ -1,0 +1,4 @@
+dwr a1,c1,c4,c8,c16,c32 {"dspark_mhr": 8382207, "ds41_rr1": 1, "drafter_bf": 120}
+dm2 a1,loadid32,c1,c4,c8,c16,c32 {"dspark_mhr": 16770815, "ds41_rr1": 1, "drafter_bf": 120}
+dm2b c1,c4,c8,c16,c32 {"dspark_mhr": 16770815, "ds41_rr1": 1, "drafter_bf": 120}
+dwrb c1,c4,c8,c16,c32 {"dspark_mhr": 8382207, "ds41_rr1": 1, "drafter_bf": 120}

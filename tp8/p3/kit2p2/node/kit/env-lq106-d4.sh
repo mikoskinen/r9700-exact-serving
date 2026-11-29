@@ -1,0 +1,11 @@
+export CUT=10\,32
+export PFREP=1
+export SET_SWITCHES=\{\"stage_short\":\ 1025\,\ \"stage_pick\":\ 1\,\ \"ds41_shexp_lane\":\ 2\,\ \"sched_tail_inner\":\ 1\,\ \"stage_lone\":\ 1\}
+export XFLAGS=--pp-lanes\ 1
+export ALLOWDIFF=env\ RADIANCE_WEIGHT_SIDECAR\,image
+export CELLS=pf
+export DROP_SWITCHES=exl3_xr
+export IMG=radiance-local:ds41-devpf-db39bc2f
+export LINK=verbs
+export IMGID=0f4f16cfc32e
+export PPENV=RADIANCE_PP_KV_CHECK=64\ RADIANCE_PP_STAGE_MS=600000\ RADIANCE_PP_NODE_IDLE=1\ RADIANCE_AQL_PRELOAD=1\ RADIANCE_PP_SPAN_SHORT=24576\ RADIANCE_PP_SPAN_TAIL=8192\ RADIANCE_DS41_SPHC=2048\ RADIANCE_DS41_SPHC_X1=1\ RADIANCE_PP_PF_TIMELINE=1

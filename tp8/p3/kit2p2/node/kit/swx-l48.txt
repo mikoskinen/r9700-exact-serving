@@ -1,0 +1,7 @@
+tb2 cold,cold64,cold130 {"pp_tband": 2}
+tb0 cold,cold64,cold130 {"pp_tband": 0}
+tb1 c32 {"pp_tband": 1}
+tb0b c32 {"pp_tband": 0}
+tb1b c32 {"pp_tband": 1}
+A16 c16 {"ds41_shexp_lane": 2, "ds41_wmk": 2, "ds41_e2": 1, "drafter_mx": 5, "exl3_x3d": 2, "exl3_x3d_pf": 0}
+S16 c16 {"ds41_shexp_lane": 6, "ds41_wmk": 11, "ds41_e2": 1, "drafter_mx": 7, "exl3_x3d": 2, "exl3_x3d_pf": 1}

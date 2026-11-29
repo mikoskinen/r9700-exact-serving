@@ -1,0 +1,6 @@
+s0 c1,c4,c8 {"host_spin": 0}
+sa c1,c4,c8 {"host_spin": 4096}
+sl c1,c4,c8 {"host_spin": 53248}
+slb c1,c4,c8 {"host_spin": 53248}
+sab c1,c4,c8 {"host_spin": 4096}
+s0b c1,c4,c8 {"host_spin": 0}

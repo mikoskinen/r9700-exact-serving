@@ -1,0 +1,8 @@
+tw0 a1,c16,c32,cold,cold64 {"ds41_twin": 215}
+tw8 a1,loadid32,c16,c32,cold,cold64 {"ds41_twin": 223, "ds41_engdd": 1}
+twe a1,loadid32,c16,c32 {"ds41_twin": 223, "ds41_engdd": 2}
+tw0b c16,c32,cold {"ds41_twin": 215, "ds41_engdd": 1}
+sn0 c16,c32 {"ds41_twin": 215, "sample_narrow": 0}
+sn1 a1,c16,c32 {"ds41_twin": 215, "sample_narrow": 1}
+sn1b c16,c32 {"ds41_twin": 215, "sample_narrow": 1}
+sn0b c16,c32 {"ds41_twin": 215, "sample_narrow": 0}

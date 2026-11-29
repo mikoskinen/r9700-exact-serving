@@ -1,0 +1,19 @@
+mc a1,cold,cold64,cold130,loadid32 {"ds41_sphc_attn": 3}
+pf0 cold,cold64,cold130 {"pp_send_ash": 0, "ds41_csplit": 0, "ds41_sphc_attn": 2, "pp_rband": 0}
+nash cold,cold64,cold130 {"pp_send_ash": 0}
+ncs cold,cold64,cold130 {"ds41_csplit": 0}
+na3 cold,cold64,cold130 {"ds41_sphc_attn": 2}
+nrb cold,cold64,cold130 {"pp_rband": 0}
+pf0b cold,cold64,cold130 {"pp_send_ash": 0, "ds41_csplit": 0, "ds41_sphc_attn": 2, "pp_rband": 0}
+mcb cold,cold64,cold130 {"ds41_sphc_attn": 3}
+dc0 c16,c32 {"ds41_wmk": 14, "ds41_tsk": 2, "ds41_f32dec": 1, "dspark_mhr": 4, "aql_hdp": 0}
+nwmk c32 {"ds41_wmk": 14}
+ntdd c32 {"ds41_tsk": 2}
+nrgk c32 {"ds41_f32dec": 1}
+ndof c32 {"dspark_mhr": 4}
+nhdp c16,c32 {"aql_hdp": 0}
+mcd c16,c32 {"ds41_sphc_attn": 3}
+dc0b c16,c32 {"ds41_wmk": 14, "ds41_tsk": 2, "ds41_f32dec": 1, "dspark_mhr": 4, "aql_hdp": 0}
+rb a1,cold,cold64,cold130,c16,c32,loadid32 {"ds41_f32dec": 12, "ds41_twin": 223, "ds41_engdd": 2}
+rbt cold,cold64,cold130 {"ds41_twin": 223, "ds41_engdd": 2}
+rbr c16,c32 {"ds41_f32dec": 12}

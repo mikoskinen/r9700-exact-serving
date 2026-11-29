@@ -1,0 +1,4 @@
+hs0 c16,c32 {"dspark_hs": 0}
+hs1 a1,c16,c32,loadid32 {"dspark_hs": 1}
+hs1b c16 {"dspark_hs": 1}
+hs0b c16 {"dspark_hs": 0}

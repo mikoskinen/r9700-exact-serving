@@ -1,0 +1,3 @@
+ctxs0 c16 {"draft_ctxskip": 0}
+adp0 c16 {"draft_adaptive": 0}
+occ17 c16,c32 {"draft_occ": 17}

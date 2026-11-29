@@ -1,0 +1,2 @@
+bgr a1,c16,c32,loadid32 {"pp_bg_room": 2600, "ds41_bi": 7}
+bgj c32 {"pp_bg_room": 2600, "pp_bg_join_ms": 250, "ds41_bi": 7}

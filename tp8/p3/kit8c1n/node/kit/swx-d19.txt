@@ -1,0 +1,2 @@
+x4os a1,c32,loadid32 {"draft_occ": 17}
+x4ws c32 {"draft_occ": 17, "drafter_mx": 2}

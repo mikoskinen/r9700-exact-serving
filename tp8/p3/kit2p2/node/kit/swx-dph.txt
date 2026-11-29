@@ -1,0 +1,4 @@
+dph0 a1,c16,c32 {"dspark_mhr": 12}
+dph1 a1,c16,c32,loadid32 {"dspark_mhr": 28}
+dph1b c16,c32 {"dspark_mhr": 28}
+dph0b c16,c32 {"dspark_mhr": 12}

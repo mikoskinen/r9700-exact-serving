@@ -1,0 +1,9 @@
+h0 c16,loadid32 {"pp_long_bg": 2, "pp_wait_steal": 2, "sched_short_bypass": 0, "sched_interleave": -1}
+h1 c16,loadid32 {"pp_long_bg": 2, "pp_wait_steal": 2, "sched_short_bypass": 2048, "sched_interleave": -1}
+h1b c16,loadid32 {"pp_long_bg": 2, "pp_wait_steal": 2, "sched_short_bypass": 2048, "sched_interleave": -1}
+h0b c16,loadid32 {"pp_long_bg": 2, "pp_wait_steal": 2, "sched_short_bypass": 0, "sched_interleave": -1}
+hi c16,loadid32 {"pp_long_bg": 2, "pp_wait_steal": 2, "sched_short_bypass": 0, "sched_interleave": 0}
+g0 c16,c32 {"pp_seg_set": 0}
+g3 c16,c32 {"pp_seg_set": 192}
+g3b c16,c32 {"pp_seg_set": 192}
+g0b c16,c32 {"pp_seg_set": 0}

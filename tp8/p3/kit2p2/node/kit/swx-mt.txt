@@ -1,0 +1,2 @@
+mt1024 a1,c16,c32 {"sched_mixed_tok": 1024}
+mt512 a1,c16,c32 {"sched_mixed_tok": 512}

@@ -1,0 +1,2 @@
+xk0 a1,loadid32 {"pc_keep":17,"pp_long_bg":1026,"sched_bi_srpt":20000,"ix_lds":94,"pc_unrest":3,"tape_cap":256,"pc_entry":16,"pp_merge":64,"pp_lbp":0,"pp_kvf":0}
+xk a1,loadid32 {"pc_keep":17,"pp_long_bg":1026,"sched_bi_srpt":20000,"ix_lds":94,"pc_unrest":3,"tape_cap":256,"pc_entry":16,"pp_merge":64,"pp_lbp":0,"pp_kvf":8}

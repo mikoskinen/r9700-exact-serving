@@ -1,0 +1,8 @@
+s0 c8,c16,c32 {"dspark_mhr": 5, "dspark_walk": 1, "ds41_e2": 3, "drafter_bf": 0, "drafter_mx": 7}
+s0pc c16,c32 {"dspark_mhr": 196613, "dspark_walk": 1, "ds41_e2": 3, "drafter_bf": 0, "drafter_mx": 7}
+s0w c16,c32 {"dspark_mhr": 262149, "dspark_walk": 1, "ds41_e2": 3, "drafter_bf": 0, "drafter_mx": 7}
+s0pcw a1,c8,c16,c32,loadid32 {"dspark_mhr": 458757, "dspark_walk": 1, "ds41_e2": 3, "drafter_bf": 0, "drafter_mx": 7}
+s0pcwb c16,c32 {"dspark_mhr": 458757, "dspark_walk": 1, "ds41_e2": 3, "drafter_bf": 0, "drafter_mx": 7}
+s0wb c16,c32 {"dspark_mhr": 262149, "dspark_walk": 1, "ds41_e2": 3, "drafter_bf": 0, "drafter_mx": 7}
+s0pcb c16,c32 {"dspark_mhr": 196613, "dspark_walk": 1, "ds41_e2": 3, "drafter_bf": 0, "drafter_mx": 7}
+s0b c16,c32 {"dspark_mhr": 5, "dspark_walk": 1, "ds41_e2": 3, "drafter_bf": 0, "drafter_mx": 7}

@@ -1,0 +1,9 @@
+pr c8,c16,c32,cold,cold64 {"exl3_x6w": 4}
+hss a1,c16,c32 {"host_spin": 1812, "host_slack": 1}
+hssb c16,c32 {"host_spin": 1812, "host_slack": 1}
+prb c16,c32 {"exl3_x6w": 4}
+cf2 c16,c32 {"dspark_conf": 2}
+d2 c32 {"draft_short_blk": 2, "sched_row_cap": 48, "ds41_argather": 48}
+d3 a1,c32,loadid32 {"draft_short_blk": 3, "sched_row_cap": 64, "ds41_argather": 64}
+d3b c32 {"draft_short_blk": 3, "sched_row_cap": 64, "ds41_argather": 64}
+d2b c32 {"draft_short_blk": 2, "sched_row_cap": 48, "ds41_argather": 48}

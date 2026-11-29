@@ -1,0 +1,6 @@
+s0 c16,c32 {"dspark_mhr": 5, "dspark_walk": 1, "ds41_e2": 3, "drafter_bf": 0, "drafter_mx": 7}
+s0c c16,c32 {"dspark_mhr": 131077, "dspark_walk": 1, "ds41_e2": 3, "drafter_bf": 0, "drafter_mx": 7}
+s0pc a1,loadid32,c16,c32 {"dspark_mhr": 196613, "dspark_walk": 1, "ds41_e2": 3, "drafter_bf": 0, "drafter_mx": 7}
+s0pcb c16,c32 {"dspark_mhr": 196613, "dspark_walk": 1, "ds41_e2": 3, "drafter_bf": 0, "drafter_mx": 7}
+s0cb c16,c32 {"dspark_mhr": 131077, "dspark_walk": 1, "ds41_e2": 3, "drafter_bf": 0, "drafter_mx": 7}
+s0b c16,c32 {"dspark_mhr": 5, "dspark_walk": 1, "ds41_e2": 3, "drafter_bf": 0, "drafter_mx": 7}

@@ -1,0 +1,2 @@
+ag a1,c32,loadid32 {"ds41_shexp_lane": 6, "ds41_e2": 1, "drafter_mx": 7, "exl3_x3d": 2, "exl3_x3d_pf": 1, "ix_lds": 6, "ds41_wmk": 11, "pp_fol_reserve": 22, "pp_lead_seg": 34, "pp_merge": 65, "pp_bg_room": 4160, "pp_bg_join_ms": 250}
+an a1,loadid32 {"ds41_shexp_lane": 6, "ds41_e2": 1, "drafter_mx": 7, "exl3_x3d": 2, "exl3_x3d_pf": 1, "ix_lds": 6, "ds41_wmk": 11, "pp_fol_reserve": 22, "pp_lead_seg": 65570, "pp_merge": 65, "pp_bg_room": 4160, "pp_bg_join_ms": 250}

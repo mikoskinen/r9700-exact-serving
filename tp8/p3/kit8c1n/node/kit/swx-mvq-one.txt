@@ -1,0 +1,23 @@
+# swx-mvq-one.txt (DRAFTER round 234; kit/r234/mvq-one.sh): in-process arms, lines 'LABEL N GENS JSON'; every arm sets the five varied keys +
+# heat_min_gain_x100 (75 = the start's value, lq347's fn dump; 10000 = the mover nearly quiet). u / b7s2 / b5s2 / b5s2b = lq348-mxd's cells
+# (the same-image cross-start control); h / hb = the mover-quiet twins, A B B A against b7s2 / b7s2b and b5s2 / b5s2b.
+warm 24 1 {"draft_occ":17,"dspark_conf":122006330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":19,"heat_min_gain_x100":75,"host_spin":0}
+u 24 1 {"draft_occ":17,"dspark_conf":122006330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":19,"heat_min_gain_x100":75,"host_spin":0}
+b7s2 24 1 {"draft_occ":0,"dspark_conf":120706330,"draft_short_blk":2,"dspark_vl":0,"ds41_wmk":19,"heat_min_gain_x100":75,"host_spin":0}
+b7s2h 24 1 {"draft_occ":0,"dspark_conf":120706330,"draft_short_blk":2,"dspark_vl":0,"ds41_wmk":19,"heat_min_gain_x100":10000,"host_spin":0}
+b7s2hb 24 1 {"draft_occ":0,"dspark_conf":120706330,"draft_short_blk":2,"dspark_vl":0,"ds41_wmk":19,"heat_min_gain_x100":10000,"host_spin":0}
+b7s2b 24 1 {"draft_occ":0,"dspark_conf":120706330,"draft_short_blk":2,"dspark_vl":0,"ds41_wmk":19,"heat_min_gain_x100":75,"host_spin":0}
+b7s2sp 24 1 {"draft_occ":0,"dspark_conf":120706330,"draft_short_blk":2,"dspark_vl":0,"ds41_wmk":19,"heat_min_gain_x100":75,"host_spin":60}
+u 32 1 {"draft_occ":17,"dspark_conf":122006330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":19,"heat_min_gain_x100":75,"host_spin":0}
+b5s2 32 1 {"draft_occ":0,"dspark_conf":120506330,"draft_short_blk":2,"dspark_vl":0,"ds41_wmk":19,"heat_min_gain_x100":75,"host_spin":0}
+b5s2h 32 1 {"draft_occ":0,"dspark_conf":120506330,"draft_short_blk":2,"dspark_vl":0,"ds41_wmk":19,"heat_min_gain_x100":10000,"host_spin":0}
+b5s2hb 32 1 {"draft_occ":0,"dspark_conf":120506330,"draft_short_blk":2,"dspark_vl":0,"ds41_wmk":19,"heat_min_gain_x100":10000,"host_spin":0}
+b5s2b 32 1 {"draft_occ":0,"dspark_conf":120506330,"draft_short_blk":2,"dspark_vl":0,"ds41_wmk":19,"heat_min_gain_x100":75,"host_spin":0}
+b5s2sp 32 1 {"draft_occ":0,"dspark_conf":120506330,"draft_short_blk":2,"dspark_vl":0,"ds41_wmk":19,"heat_min_gain_x100":75,"host_spin":60}
+# + (UPDATE 07:22) host_spin cells sp = fn4 host_spin 60 (every covered host wait spins up to 6 ms before it blocks; on one node the
+# rank barrier of the step thread <-> the 4 rank threads, rank_barrier.cpp): lq347 card 0 idles 1,521 / 1,574 us from the drafter pass end to
+# the next verify pass at c24 / c32 (the conf gate syncs, then plans and issues; engine.cpp issue_ahead); lq349 c1 / c8 the same-shape step
+# is 0.85 / 0.67 ms shorter without the cut (o vs s). c1 cells s1 / s1sp / s1b = the release form at one sequence (u JSON: drafted at 1 row).
+s1 1 3 {"draft_occ":17,"dspark_conf":122006330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":19,"heat_min_gain_x100":75,"host_spin":0}
+s1sp 1 3 {"draft_occ":17,"dspark_conf":122006330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":19,"heat_min_gain_x100":75,"host_spin":60}
+s1b 1 3 {"draft_occ":17,"dspark_conf":122006330,"draft_short_blk":3,"dspark_vl":0,"ds41_wmk":19,"heat_min_gain_x100":75,"host_spin":0}

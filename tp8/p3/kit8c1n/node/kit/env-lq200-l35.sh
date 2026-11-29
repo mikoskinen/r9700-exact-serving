@@ -1,0 +1,20 @@
+export CUT=10\,32
+export VG16=3
+export LXFLAGS=--draft-short-from\ 12
+export SWX=/home/mikoskinen/gpu/ds41/tp8-s4/kit/swx-t21-l35.txt
+export SELFREF=1
+export SIDECAR=p30t-i8-twin.rad
+export G32=3
+export FXFLAGS=''
+export G16=3
+export NOCOLD=0
+export SET_SWITCHES=\{\"stage_short\":\ 1025\,\ \"stage_pick\":\ 1\,\ \"ds41_shexp_lane\":\ 2\,\ \"sched_tail_inner\":\ 1\,\ \"stage_lone\":\ 1\,\ \"draft_occ\":\ 17\,\ \"drafter_mx\":\ 2\,\ \"draft_dcap_n\":\ 108\,\ \"draft_cost_age\":\ 256\,\ \"sched_tail_grid\":\ 256\,\ \"ds41_tsk\":\ 1\,\ \"ds41_f32dec\":\ 1\,\ \"ds41_twin\":\ 0\,\ \"draft_head_cut\":\ 0\,\ \"exl3_x3d\":\ 2\,\ \"ds41_sphc\":\ 1024\,\ \"ds41_sphc_seg\":\ 4\}
+export XFLAGS=--pp-lanes\ 4
+export ALLOWDIFF=env\ RADIANCE_WEIGHT_SIDECAR\,env\ file\ RADIANCE_WEIGHT_SIDECAR\,image
+export CELLS=vq
+export DROP_SWITCHES=exl3_xr
+export IMG=radiance-local:ds41-devpf-20aa8e62
+export LINK=verbs
+export VG32=3
+export IMGID=4ef7b0598f73
+export PPENV=RADIANCE_PP_KV_CHECK=64\ RADIANCE_PP_STAGE_MS=600000\ RADIANCE_PP_CTXSKIP_LANES=1\ RADIANCE_PP_BG_LANE=2\ RADIANCE_PP_SEG_LAYERS=1\ RADIANCE_PP_SEG_AHEAD=0\ RADIANCE_PP_READY_FIRST=1\ RADIANCE_PP_NODE_IDLE=1\ RADIANCE_AQL_PRELOAD=1\ RADIANCE_PP_WIN_STEPS=3\ RADIANCE_PP_SPAN_SHORT=24576\ RADIANCE_PP_SPAN_TAIL=8192\ RADIANCE_DS41_SPHC=768\ RADIANCE_DS41_SPHC_X1=1\ RADIANCE_DS41_SPHC_ATTN=1\ RADIANCE_DS41_SPHC_SEG=4\ RADIANCE_DS41_TWIN=215\ RADIANCE_PP_PF_TIMELINE=1\ RADIANCE_DS41_WALK_WM=1\ RADIANCE_DS41_DSPARK_AWM=1\ RADIANCE_DS41_DSPARK_DEP=1\ RADIANCE_DS41_DSPARK_MHR=3\ RADIANCE_KV_PLACED=1\ RADIANCE_DS41_TSK=0\ RADIANCE_LOG_STEPS=1\ RADIANCE_PP_BGRATE_LINE_S=10\ RADIANCE_DS41_DSPARK_SHORT=2\ RADIANCE_DRAFT_HEAD_CUT=1

@@ -1,0 +1,7 @@
+sp0 a1,c8,c32 {"host_spin": 0}
+sp20 a1,c8,c32,loadid32 {"host_spin": 20}
+sp100 c8,c32 {"host_spin": 100}
+sp20b c8,c32 {"host_spin": 20}
+sp0b c8,c32 {"host_spin": 0}
+spB c8 {"host_spin": 356}
+spF c8 {"host_spin": 1124}

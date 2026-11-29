@@ -1,0 +1,5 @@
+i0 c8,c16 {"aql_ika": 0}
+i1 a1,c8,c16 {"aql_ika": 1}
+i2 c8,c16 {"aql_ika": 2}
+i1b c8,c16 {"aql_ika": 1}
+i0b c8,c16 {"aql_ika": 0}

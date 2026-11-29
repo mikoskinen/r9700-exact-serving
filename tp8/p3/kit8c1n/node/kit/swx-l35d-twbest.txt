@@ -1,0 +1,5 @@
+A a1,c16,c32 {"draft_occ": 17, "drafter_mx": 2, "draft_dcap_n": 108, "draft_head_cut": 0, "exl3_x3d": 2, "ds41_sphc": 1024, "ds41_sphc_seg": 4, "ds41_tsk": 1, "ix_lds": 0, "ds41_twin": 0}
+Ad a1,c16,c32 {"draft_occ": 17, "drafter_mx": 5, "draft_dcap_n": 108, "draft_head_cut": 1, "exl3_x3d": 2, "ds41_sphc": 1024, "ds41_sphc_seg": 4, "ds41_tsk": 2, "ix_lds": 2, "ds41_twin": 0}
+B a1,c16,c32 {"draft_occ": 17, "drafter_mx": 2, "draft_dcap_n": 108, "draft_head_cut": 0, "exl3_x3d": 2, "ds41_sphc": 1024, "ds41_sphc_seg": 4, "ds41_tsk": 1, "ix_lds": 0, "ds41_twin": 215}
+Bd a1,loadid32,c16,c32 {"draft_occ": 17, "drafter_mx": 5, "draft_dcap_n": 108, "draft_head_cut": 1, "exl3_x3d": 2, "ds41_sphc": 1024, "ds41_sphc_seg": 4, "ds41_tsk": 2, "ix_lds": 2, "ds41_twin": 215}
+A2 c16,c32 {"draft_occ": 17, "drafter_mx": 2, "draft_dcap_n": 108, "draft_head_cut": 0, "exl3_x3d": 2, "ds41_sphc": 1024, "ds41_sphc_seg": 4, "ds41_tsk": 1, "ix_lds": 0, "ds41_twin": 0}

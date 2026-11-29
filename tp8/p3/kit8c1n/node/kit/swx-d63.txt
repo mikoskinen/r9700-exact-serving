@@ -1,0 +1,5 @@
+sl1 a1,c8,c16,c32,loadid32 {"host_slack": 1}
+sl0 c8,c16,c32 {"host_slack": 0}
+sl1b c8,c16,c32,cold {"host_slack": 1}
+sl0b c8,c16,c32,cold {"host_slack": 0}
+ssp c8,c16,c32 {"host_slack": 1, "host_spin": 20}
