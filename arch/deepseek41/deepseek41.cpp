@@ -2010,6 +2010,10 @@ static rad_op fused(RadBuilder* b, const char* name, std::vector<RadParam> ps,
  * resolves it. Reads d.q, d.apos, m.cs_a (+ the rows' positions, raw), writes d.o. */
 static rad_op dqr_decl(RadBuilder* b, const Model& m, const std::vector<RadParam>& dap, rad_weight sinks) {
     const auto& d = m.dsp;
+    /* track small (29.11.2026, TP8 on one node): the op takes heads % 16 == 0 only (libr4d attn_dqr_body: its epilogue's loop
+     * runs whole waves; the row does not say it, the launch refuses); TP8 gives 64 / 8 = 8 heads a rank -> not declared, the
+     * stage keeps its own q_rope + attn_sparse_sink (the form DQR folds; rule A: DQR's bytes are that chain's) */
+    if (m.g.n_head % 16) return 0;
     std::vector<RadParam> ps = dap;
     ps.push_back(RAD_INT("rot", m.c.rope));
     ps.push_back(RAD_INT("off", m.c.head_dim - m.c.rope));
@@ -3084,6 +3088,7 @@ static bool wsp_env() {
     return q && !std::strcmp(q, "1") && w && !std::strcmp(w, "1");
 }
 static std::atomic<int> g_sw_walk3_ok{0};
+static std::atomic<int> g_dhd_cut_bad{0};   /* track small: a real declare took RADIANCE_DRAFT_HEAD_CUT without a complete cut walk */
 static std::atomic<long long> g_wsp_passes{0};   /* the first-pass line */
 /* Lever W8S (DRAFTER track round 112): the W1 walk's succ (markov_w2, [vocab, 256] bf16: a TP4 rank's 16.5-MB shard read at every
  * step) as int8 codes + one bf16 scale a row, from a weight sidecar's twin 'dspark.markov_w2.weight#pf' (the quantiser chooses the
@@ -4078,11 +4083,46 @@ static bool csplit_env();
 static int csplit_on();
 static void csplit_set(int v);
 
+/* track small (29.11.2026, handover 5.7: "the switch values written for the pipeline ranks are refused in a one-engine run"):
+ * RADIANCE_DS41_FN4_TAKE_UNDECLARED=1 TAKES a value that names a lever this engine's declare does not hold at all, instead of
+ * refusing it, so the pair's / TP4's switch files POST whole on one engine or at TP8; the issue reads what the declare holds,
+ * which is nothing for these (every one is gated at issue by its own declared ops: MoeFP8::op_gar, g_sw_p1_ok, Model::sphc /
+ * sp_seg / sp_ag_*, rsa_now / rsap_now's env), and rad_fn4_value reports that. Taken: ds41_argather with no fused gather
+ * declared (TP8: world == 4), ds41_moe1 1 with lever P not declared, ds41_sphc / ds41_sphc_seg with no SP route declared
+ * (TP8: the rows collectives are four-rank), ds41_sphc_attn's level with no SP route, its RSA bits (64 / 128) without
+ * RADIANCE_DS41_RSA=1 and its RSAP bits (16 / 32) without RADIANCE_DS41_RSAP=1 (a one-engine run without the all-layer sliced
+ * sidecar: 195 -> 3). Still refused: a level above a DECLARED one, RSA / RSAP bits where the env is set but the route is not
+ * declared, malformed values. Unset: every refusal as before. */
+static bool fn4_take_env() {
+    static const int v = [] { const char* e = std::getenv("RADIANCE_DS41_FN4_TAKE_UNDECLARED"); return e && !std::strcmp(e, "1") ? 1 : 0; }();
+    return v != 0;
+}
+static int fn4_take_undeclared(const char* name, int value) {
+    const bool sp = g_sw_sphc_decl.load(std::memory_order_relaxed) > 0;
+    if (!std::strcmp(name, "ds41_argather"))
+        return value >= 0 && g_sw_gar_decl.load(std::memory_order_relaxed) == 0 ? 1 : 0;
+    if (!std::strcmp(name, "ds41_moe1"))
+        return value == 1 && !g_sw_p1_ok.load(std::memory_order_relaxed) ? 1 : 0;
+    if (!std::strcmp(name, "ds41_sphc")) return !sp && value > 0 && value <= (1 << 24) ? 1 : 0;
+    if (!std::strcmp(name, "ds41_sphc_seg"))
+        return value > 0 && value <= 15 && g_sw_spseg_decl.load(std::memory_order_relaxed) == 0 ? 1 : 0;
+    if (!std::strcmp(name, "ds41_sphc_attn")) {
+        if (value < 0 || (value & ~255) || (value & 48) * (value & 192) != 0) return 0;
+        const int d = g_sw_spattn_decl.load(std::memory_order_relaxed);
+        const bool lv = (value & 15) <= d || !sp;                        /* a level: only where no SP route is declared */
+        const bool pb = !(value & 48) || (rsap_env() && sp) || !rsap_env();   /* RSAP bits: taken without the env */
+        const bool rb = !(value & 192) || (rsa_env() && sp) || !rsa_env();    /* RSA bits: taken without the env */
+        return lv && pb && rb ? 1 : 0;
+    }
+    return 0;
+}
+
 extern "C" int rad_fn4_accepts(const char* name, int value) {
     if (!name) return 0;
     /* tp8 S6: a two-node pipeline node runs BI segments and PSK passes (step_bi crosses at the cut, per node; S4 refused
      * them here) */
     if (const int r = idx_fn4_accepts(name, value)) return r;
+    if (fn4_take_env() && fn4_take_undeclared(name, value)) return 1;   /* track small: RADIANCE_DS41_FN4_TAKE_UNDECLARED=1 */
     if (!std::strcmp(name, "ds41_argather"))
         return value >= 0 && value <= g_sw_gar_decl.load(std::memory_order_relaxed) ? 1 : -1;
     if (!std::strcmp(name, "ds41_shexp_lane")) {   /* 2: lever F4P (ds41-pf2), prefill-height passes only */
@@ -8136,6 +8176,28 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
         }
     }
 
+    /* track small (29.11.2026, the owner's gs-t1Z2): lever DHD's capability from what this declare took. A cut query pass
+     * (n_out = sequences x H) is served only by the W1 walk's cut steps (Dsp::wcut at every H < block, with d.wfill: the
+     * issue's predicate cutw); without them the pass falls to the top-K walk, whose dflash_select reads block x sequences
+     * candidate rows and refuses the cut's fewer ('shape this kernel does not serve': TP1, where W1 is the one-rank
+     * dflash_markov_greedy_f32 and no cut walk is declared, stopped at its first cut step, 162). Where the declare holds
+     * no complete cut walk, rad_draft_head_cut_ok answers 0 and the engine runs whole blocks (its W line); TP2 .. TP8 with
+     * the walk declared answer 1 as before. */
+    if (!ctx->shape_probe) {
+        if (const char* hc = std::getenv("RADIANCE_DRAFT_HEAD_CUT"); hc && *hc && std::strcmp(hc, "0")) {
+            bool full = d.wfill && d.wcut.size() == (size_t)d.block;
+            for (int64_t H = 1; full && H < d.block; ++H) full = !d.wcut[(size_t)H].empty();
+            if (!full) {
+                g_dhd_cut_bad.store(1, std::memory_order_relaxed);
+                if (ctx->rank == 0)
+                    fprintf(stderr, "radiance: deepseek41: lever DHD (RADIANCE_DRAFT_HEAD_CUT): no cut walk declared here (%s): "
+                                    "rad_draft_head_cut_ok answers 0, the query pass runs whole blocks\n",
+                            !d.wfill ? (g.world > 1 ? "the W1 walk is not declared" : "one rank: the walk is dflash_markov_greedy_f32")
+                                     : "a head depth's walk did not resolve");
+            }
+        }
+    }
+
     /* Lever SD (11.11.2026, the user's GO: distribution-exact, not byte-identical at temperature > 0): under
      * --draft-coupling on (RadBuildCtx::draft_coupling) the W1 walk again, SAMPLED -- at each position the eight best
      * keys of the whole vocabulary, Q their FP64 softmax at the request's temperature, x ~ Q at the request's seed
@@ -8145,7 +8207,13 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
      * head's, which is how the engine finds them; every rank declares them (the engine stages the draws on all). */
     if (ctx->draft_coupling) {
         const char* why = nullptr;
-        if (g.world < 2 || g.world > 4) why = "it runs over 2 .. 4 vocabulary shards (TP2 .. TP4)";
+        /* track small (29.11.2026): libr4d's step takes world <= 8 from ds41-small-lib 89b44461 (two gathered keys a lane at 5 .. 8);
+         * an older library refuses world > 4 at its row, so the steps do not resolve and SD is not declared (as before) */
+        /* track small (29.11.2026, handover 5.7: TP1 needed --draft-coupling off): one rank runs the step over the whole
+         * vocabulary with no gather -- its keys plane is the next step's gathered plane (dspark_wsamp_keys_all = the keys
+         * plane: [rows, 16 x 1] is [rows, 16]; step l reads rows of l - 1 and writes rows of l), the step's world-1 form
+         * r4d_emu ds41wsamp holds to the plain walk (W 1) */
+        if (g.world < 1 || g.world > 8) why = "it runs over 1 .. 8 vocabulary shards (TP1 .. TP8)";
         else if (d.block > RAD_MTP_COUPLE_MAX_ROUNDS) why = "the block is longer than the coupling's rounds";
         else if (!rad_op_declared(b, "dspark_walk_sample_step")) why = "no loaded kernel plugin serves dspark_walk_sample_step";
         if (!why) {
@@ -8173,17 +8241,17 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                 d.sstate = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
                                   { d.block, g.max_seqs, (int64_t)RAD_MTP_COUPLE_STATE_WORDS }, RAD_BUF_PERSIST);
                 d.skeys = decl_b(b, nm.f("dspark_wsamp_keys"), RAD_F32, { KR, SR });
-                d.sgath = decl_b(b, nm.f("dspark_wsamp_keys_all"), RAD_F32, { KR, SR * g.world });
+                d.sgath = g.world > 1 ? decl_b(b, nm.f("dspark_wsamp_keys_all"), RAD_F32, { KR, SR * g.world }) : d.skeys;
                 d.sscr = decl_b(b, nm.f("dspark_wsamp_scratch"), RAD_F32, { d.sseqs * d.snblk, SR });
                 d.scnt = decl_b(b, nm.f("dspark_wsamp_count"), RAD_F32, { d.block, 4 });
                 if (!d.sdraw || !d.sqt || !d.sstate || !d.skeys || !d.sgath || !d.sscr || !d.scnt) return RAD_E_INVAL;
                 d.sfill = op(b, "fill", { RAD_RANGE("M", 1, d.block), RAD_INT("n", 4), RAD_STR("dtype", "f32"),
                                           RAD_F64("value", 0.0) },
                              {}, {}, { d.scnt });
-                d.sag = op(b, "all_gather", { RAD_INT("world_size", g.world), RAD_INT("numel", d.sseqs * SR),
+                d.sag = g.world == 1 ? 0 : op(b, "all_gather", { RAD_INT("world_size", g.world), RAD_INT("numel", d.sseqs * SR),
                                               RAD_STR("dtype", "f32"), RAD_INT("row", SR) },
                            {}, { d.skeys }, { d.sgath });
-                if (!d.sfill || !d.sag || !rad_op_resolved(b, d.sfill) || !rad_op_resolved(b, d.sag))
+                if (!d.sfill || (g.world > 1 && !d.sag) || !rad_op_resolved(b, d.sfill) || (d.sag && !rad_op_resolved(b, d.sag)))
                     return RAD_E_UNSUPPORTED;   /* the stock fill / gather: every device that runs the walk has them */
                 for (const rad_op w : d.sstep)
                     rw(b, w, { d.logits, d.sgath, d.skeys, d.sscr, d.scnt, d.sdraw, d.sqt, d.sstate },
@@ -8204,11 +8272,12 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                         "fn4 draft_sample (the engine's) issues it", g.world, (long long)d.sseqs, (long long)d.snblk);
             if (ctx->rank == 0 && !ctx->shape_probe)
                 fprintf(stderr, "radiance: deepseek41: DSpark lever SD: the sampled full-vocabulary walk declared "
-                                "(dspark_walk_sample_step a step over %d rank(s) + all_gather of the eight best keys, %lld "
+                                "(dspark_walk_sample_step a step over %d rank(s)%s, %lld "
                                 "sequences a pass); x ~ Q = softmax(score / (temperature x scale)) over the eight best, "
                                 "the maximal coupling at the verify; issued while fn4 draft_sample >= 1 "
                                 "(RADIANCE_DRAFT_SAMPLE at start)\n",
-                        g.world, (long long)d.sseqs);
+                        g.world, g.world > 1 ? " + all_gather of the eight best keys" : ", no gather: the keys plane is the next step's",
+                        (long long)d.sseqs);
         }
     }
 
@@ -8497,6 +8566,8 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
             for (rad_op a : z.attn_q) { ++nz; nzq += a != 0; }
         const char* why = dsp_awm_env() <= 0 ? "lever DAW (RADIANCE_DS41_DSPARK_AWM) is off: the op takes the WMMA form only"
                           : m.w8d ? "the drafter's window is fp8 (RADIANCE_DS41_KVWIN_FP8): the op takes the bf16 window only"
+                          : g.n_head % 16 ? "a rank's heads are not a multiple of 16 (the op's epilogue takes whole waves; TP8: 8 heads a "
+                                            "rank): each stage keeps its q_rope + attn_sparse_sink"
                           : !rad_op_declared(b, "attn_sparse_sink_dqr") ? "no kernel library here declares attn_sparse_sink_dqr (libr4d before round 69)"
                           : nq != d.st.size() ? "attn_sparse_sink_dqr does not resolve at every stage" : nullptr;
         if (why) {   /* all stages or none: a pass issues one form */
@@ -12139,7 +12210,7 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
                         last ? RAD_NONE : brow_slice(d.skeys, l * SS, S, SR), brows(d.tokens, S),
                         last ? RAD_NONE : brows(d.sscr, S * d.snblk), last ? RAD_NONE : brow_slice(d.scnt, l, 1, 4),
                         praw(batch->seq_ids, RAD_I32, S), brows(d.sdraw, S), brows(d.sqt, S), RAD_B(d.sstate));
-            if (!last) RAD_ISSUE(x, d.sag, brow_slice(d.skeys, l * SS, S, SR), brow_slice(d.sgath, l * SS, S, GW));
+            if (!last && d.sag) RAD_ISSUE(x, d.sag, brow_slice(d.skeys, l * SS, S, SR), brow_slice(d.sgath, l * SS, S, GW));
         }
     } else if (walked && (lo ? lo->wmarkov : d.wmarkov)) {
         const RadOperand anchor = praw(batch->token_ids, RAD_I32, T);
@@ -16855,7 +16926,8 @@ extern "C" int rad_psk_cr_reach(void) {
  * the issue's predicate cutw), so it answers 1 whatever its declare took: the engine cuts on deepseek41 exactly as before
  * the export (no op, buffer or switch moves). */
 extern "C" int rad_draft_head_cut_ok(void) {
-    return 1;
+    /* track small (29.11.2026): 0 where a declare of this process holds no complete cut walk (dsp_declare's line) */
+    return deepseek41::g_dhd_cut_bad.load(std::memory_order_relaxed) ? 0 : 1;
 }
 
 /* Lever PSK-DS's live counters for /stats "dspark_pfctx" (ds41-pskl20), rank 0's, cumulative: out[0] the switch
