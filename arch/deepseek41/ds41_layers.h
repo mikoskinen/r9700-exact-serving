@@ -47,6 +47,8 @@ namespace rad {
 namespace arch {
 namespace ds41layers {
 
+constexpr int RAD_PP_MAX_NODES_DS = 4;   /* P3: a chain's nodes (abi/rad_pp.h RAD_PP_MAX_NODES) */
+
 /* The model's per-layer facts the ranges are checked against (deepseek41's Cfg, derived in read_cfg). */
 struct Geo {
     int n_layer = 0;
@@ -635,6 +637,197 @@ inline Binds binds(const Geo& g, const Spec& s, const Crossing* into /* the cros
         b.comp_zero_r[(size_t)g.ratio[(size_t)l]] = 0;
         /* read by a held index layer, or written by a held source's index-key store */
         if (g.is_idx[(size_t)l] || g.is_src[(size_t)l]) b.index_zero_r[(size_t)g.ratio[(size_t)l]] = 0;
+    }
+    return b;
+}
+
+/* ---------------------------------------------------------------- P3 (twelve cards, 26.11.2026): a CHAIN of hops (--pp-stages)
+ *
+ * A lane step's layers run as hops in layer order: hop 0 the leader's head [0, h), the last hop its tail [t, n), every hop
+ * between a range of a follower stage (rank >= 1); a stage may hold several ranges (a "looped" stage, visited more than once
+ * a step). Crossing j (1 .. hops - 1) enters hop j's first layer `at` from hop j - 1's node. Between two of a node's hops the
+ * node runs other lanes' passes, which rewrite every activation plane (the residual, the selection / keep planes, the latent /
+ * index-key / page planes of the last kv source the node computed): so what a later hop reads of an earlier one travels WITH
+ * the step, crossing after crossing, until the last hop that reads it -- whichever node computed it:
+ *   - the residual (the boundary op's inputs), always;
+ *   - the selections of the last index layer x < at, while a non-index compressing layer >= at reads x's (idx_of);
+ *   - the candidate layer's keep words (cand < at), while an index layer >= at of cand's ratio reads them;
+ *   - a kv source s's new entries (latent and / or index keys, ratio > 1 its pages), from the crossing after s's hop up to
+ *     the one into the last node that holds a COPY of s and has not had them (a node whose layers read s and that does not
+ *     own it; its copy store runs at its first receipt after s; a crossing into s's owner, or into a node that stored them
+ *     already, carries them on without a store).
+ * Refused: a crossing that would carry two sources' entries, or a source whose entries a hop between would overwrite (the
+ * planes hold the LAST source a node computed); the DSpark taps outside the leader's tail; a leader hop between the others; a
+ * first / last crossing other than W(h, t)'s X1 / X2 (the leader runs the two-node leader's program). */
+struct Hop { int node = 0, lo = 0, hi = 0; };
+struct ChainX {
+    int j = 0, at = 0, from = 0, to = 0;   /* crossing j: hop j - 1 (node `from`) -> hop j (node `to`), into layer `at` */
+    Crossing cx;                           /* what it carries; cx.ring 1 into the leader's tail, 0 into a follower stage */
+    bool store_lat = false, store_idx = false;   /* the receiver stores cx.src's entries into its copy (its first receipt) */
+};
+inline int chain_crossings(const Geo& g, const std::vector<Hop>& hops, std::vector<ChainX>* out, std::string* err) {
+    const int n = g.n_layer, k = (int)hops.size();
+    out->clear();
+    if (k < 3 || hops.front().node != 0 || hops.back().node != 0 || hops.front().lo != 0 || hops.back().hi != n) {
+        *err = "a chain is the leader's head (from layer 0), follower ranges, the leader's tail (to the last layer " +
+               std::to_string(n - 1) + ")";
+        return -1;
+    }
+    std::vector<int> owner((size_t)n, -1), hop_of((size_t)n, -1);
+    for (int j = 0; j < k; ++j) {
+        const Hop& h = hops[(size_t)j];
+        if (h.lo >= h.hi || (j > 0 && h.lo != hops[(size_t)j - 1].hi) || (j > 0 && h.node == hops[(size_t)j - 1].node) ||
+            (j > 0 && j + 1 < k && h.node == 0)) {
+            *err = "hop " + std::to_string(j) + " [" + std::to_string(h.lo) + ", " + std::to_string(h.hi) + ") of node " +
+                   std::to_string(h.node) + " does not follow the hop before it (contiguous ranges, another node, the leader only first "
+                   "and last)";
+            return -1;
+        }
+        for (int l = h.lo; l < h.hi; ++l) {
+            owner[(size_t)l] = h.node;
+            hop_of[(size_t)l] = j;
+        }
+    }
+    for (int tp : g.taps)
+        if (tp >= 0 && tp < n && tp < hops.back().lo) {
+            *err = "the DSpark drafter reads layer " + std::to_string(tp) + "'s input, which is not in the leader's tail [" +
+                   std::to_string(hops.back().lo) + ", " + std::to_string(n) + ") (the drafter is the leader's)";
+            return -1;
+        }
+    std::vector<ChainX> v((size_t)k - 1);
+    for (int j = 1; j < k; ++j) {
+        ChainX& c = v[(size_t)j - 1];
+        c.j = j;
+        c.at = hops[(size_t)j].lo;
+        c.from = hops[(size_t)j - 1].node;
+        c.to = hops[(size_t)j].node;
+        c.cx = Crossing{};
+        c.cx.ring = c.to == 0 ? 1 : 0;
+        c.cx.at = c.at;
+        c.cx.residual = true;
+        int x = -1;
+        for (int l = 0; l < c.at; ++l)
+            if (g.is_idx[(size_t)l]) x = l;
+        for (int l = c.at; l < n && x >= 0; ++l)
+            if (g.ratio[(size_t)l] > 0 && !g.is_idx[(size_t)l] && g.idx_of[(size_t)l] == x) { c.cx.sel = x; break; }
+        const int cd = g.cand;
+        if (cd >= 0 && cd < c.at)
+            for (int l = std::max(c.at, cd + 1); l < n; ++l)
+                if (g.is_idx[(size_t)l] && g.ratio[(size_t)l] > 0 && g.ratio[(size_t)l] == g.ratio[(size_t)cd]) { c.cx.keep = cd; break; }
+    }
+    /* each source's entries, from its hop to the last copy-holder's first receipt */
+    for (int s = 0; s < n; ++s) {
+        if (!g.is_src[(size_t)s] || g.ratio[(size_t)s] <= 0) continue;
+        std::vector<char> lat((size_t)RAD_PP_MAX_NODES_DS + 1, 0), idx((size_t)RAD_PP_MAX_NODES_DS + 1, 0);
+        int far = -1;
+        std::vector<std::pair<int, int>> recv;   /* (node, crossing j of its first receipt) */
+        for (int l = s; l < n; ++l) {
+            if (g.ratio[(size_t)l] <= 0 || g.src_of[(size_t)l] != s) continue;
+            const int r = owner[(size_t)l];
+            if (r == owner[(size_t)s] || r < 0 || r > RAD_PP_MAX_NODES_DS) continue;
+            lat[(size_t)r] = 1;
+            if (g.is_idx[(size_t)l]) idx[(size_t)r] = 1;
+        }
+        for (int r = 0; r <= RAD_PP_MAX_NODES_DS; ++r) {
+            if (!lat[(size_t)r]) continue;
+            int jr = -1;
+            for (int j = hop_of[(size_t)s] + 1; j < k && jr < 0; ++j)
+                if (hops[(size_t)j].node == r) jr = j;
+            if (jr < 0) {
+                *err = "node " + std::to_string(r) + " reads kv source " + std::to_string(s) + " but no hop of it follows the source's";
+                return -1;
+            }
+            recv.emplace_back(r, jr);
+            far = std::max(far, jr);
+        }
+        for (int j = hop_of[(size_t)s] + 1; j <= far; ++j) {
+            Crossing& cx = v[(size_t)j - 1].cx;
+            if (cx.src >= 0 && cx.src != s) {
+                *err = "crossing " + std::to_string(j) + " (into layer " + std::to_string(v[(size_t)j - 1].at) + ") would carry kv sources " +
+                       std::to_string(cx.src) + " and " + std::to_string(s) + "'s entries";
+                return -1;
+            }
+            /* the sender's hop must not compute another source after s (its planes would hold that one) */
+            const Hop& sh = hops[(size_t)j - 1];
+            for (int l = std::max(sh.lo, s + 1); l < sh.hi; ++l)
+                if (g.is_src[(size_t)l] && g.ratio[(size_t)l] > 0) {
+                    *err = "kv source " + std::to_string(s) + "'s entries would cross into layer " + std::to_string(v[(size_t)j - 1].at) +
+                           ", but node " + std::to_string(sh.node) + " computes kv source " + std::to_string(l) + " in [" +
+                           std::to_string(sh.lo) + ", " + std::to_string(sh.hi) + ") first (its planes then hold " + std::to_string(l) + "'s)";
+                    return -1;
+                }
+            cx.src = s;
+            for (const auto& [r, jr] : recv)
+                if (jr >= j) {
+                    cx.latent = cx.latent || lat[(size_t)r];
+                    cx.index = cx.index || idx[(size_t)r];
+                }
+        }
+        for (const auto& [r, jr] : recv) {
+            ChainX& c = v[(size_t)jr - 1];
+            c.store_lat = lat[(size_t)r] != 0;
+            c.store_idx = idx[(size_t)r] != 0;
+        }
+    }
+    /* the leader's two crossings are W(h, t)'s X1 / X2 (it runs the two-node leader's program) */
+    Crossing w[2];
+    const int h = hops.front().hi, t = hops.back().lo;
+    if (crossings(g, h, t, w, err) < 0) return -1;
+    const auto same = [](const Crossing& a, const Crossing& b) {
+        return a.residual == b.residual && a.sel == b.sel && a.keep == b.keep && a.src == b.src && a.latent == b.latent && a.index == b.index;
+    };
+    if (!same(v.front().cx, w[0]) || !same(v.back().cx, w[1])) {
+        *err = "the chain's " + std::string(!same(v.front().cx, w[0]) ? "first crossing (into layer " + std::to_string(h) + ")"
+                                                                       : "last crossing (into layer " + std::to_string(t) + ")") +
+               " carries other parts than W(" + std::to_string(h) + "," + std::to_string(t) + ")'s " +
+               (!same(v.front().cx, w[0]) ? "X1" : "X2") + " (the leader's tail would read what its head computed, or a source "
+               "it does not copy)";
+        return -1;
+    }
+    *out = std::move(v);
+    return 0;
+}
+
+/* P3: a segment boundary s inside a follower stage's hop [lo, hi) whose crossing out is `out`: the save before s / restore from
+ * s carry what [s, hi) reads of the layers below s (X1 of W(s, hi) without a source: this node holds its copies) and what `out`
+ * ships that is there before s (its source's entries, selections, keep words) -- segment_crossing's rule with the chain's out. */
+inline int chain_segment_crossing(const Geo& g, int lo, int s, int hi, const Crossing& out, Crossing* res, std::string* err) {
+    if (s <= lo || s >= hi) {
+        *err = "a segment boundary " + std::to_string(s) + " outside (" + std::to_string(lo) + ", " + std::to_string(hi) + ")";
+        return -1;
+    }
+    Crossing at_s[2];
+    if (crossings(g, s, hi, at_s, err) < 0) return -1;
+    Crossing c = at_s[0];
+    c.src = -1;
+    c.latent = c.index = false;
+    if (out.src >= 0 && out.src < s) {
+        c.src = out.src;
+        c.latent = out.latent;
+        c.index = out.index;
+    }
+    for (const auto& [mine, theirs, what] : { std::tuple<int*, int, const char*>{ &c.sel, out.sel, "selections" },
+                                              std::tuple<int*, int, const char*>{ &c.keep, out.keep, "keep words" } }) {
+        if (theirs < 0 || theirs >= s) continue;
+        if (*mine >= 0 && *mine != theirs) {
+            *err = "segment boundary " + std::to_string(s) + " of [" + std::to_string(lo) + ", " + std::to_string(hi) +
+                   ") would save the " + what + " of layers " + std::to_string(*mine) + " and " + std::to_string(theirs);
+            return -1;
+        }
+        *mine = theirs;
+    }
+    *res = c;
+    return 0;
+}
+
+/* P3: which source layers a stage binds (binds() over every crossing into it that STORES a copy) */
+inline Binds chain_binds(const Geo& g, const Spec& s, const std::vector<ChainX>& into) {
+    Binds b = binds(g, s, nullptr);
+    for (const ChainX& c : into) {
+        const int l = c.cx.src;
+        if (l < 0 || (!c.store_lat && !c.store_idx)) continue;
+        if (c.store_lat) b.comp[(size_t)l] = 1;
+        if (c.store_idx) b.index[(size_t)l] = 1;
     }
     return b;
 }
