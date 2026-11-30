@@ -54,8 +54,11 @@
     { "zero", RAD_P_STR, nullptr, "an integer zero point a block (asymmetric): u8, u4, ..." },  \
     { "transform", RAD_P_STR, nullptr, "fwhtN: rotate each row by the unnormalised Hadamard" }, \
     { "rule", RAD_P_STR, "absmax",                                                             \
-      "absmax | mx (OCP shared exponent) | fixed | search (least squared error, imatrix-"        \
-      "weighted when the converter has one)" },                                                 \
+      "absmax | mx (OCP shared exponent) | mx_even | pow2 (a codebook's least-error power of "  \
+      "two, scale=e8m0) | fixed | search (least squared error, imatrix-weighted when the "       \
+      "converter has one)" },                                                                   \
+    { "span", RAD_P_INT, "0",                                                                  \
+      "rule=pow2: a row's block exponents held within this many of its largest (0: free)" },     \
     { "scale_value", RAD_P_F64, nullptr, "the scale every block takes under rule=fixed" },     \
     { "clamp", RAD_P_STR, "full", "a signed code's range: full or sym" }
 

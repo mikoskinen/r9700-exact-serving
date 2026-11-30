@@ -34,7 +34,10 @@
  *   zero=DT         an integer zero point a block, making the grid asymmetric: u8, u4 ...
  *   transform=fwhtN rotate each row by the unnormalised Hadamard before quantising
  *   rule=R          how a block's scale is chosen: absmax (the default), mx (the OCP shared
- *                   exponent, the default for an e8m0 scale), fixed (scale_value=, every block),
+ *                   exponent, the default for an e8m0 scale), pow2 (a codebook under an e8m0
+ *                   scale: the power of two of least squared error of the three around
+ *                   amax / |peak|; span=N holds a row's exponents within N of its largest),
+ *                   fixed (scale_value=, every block),
  *                   search (the scale, or the asymmetric range, of least squared error over a
  *                   sweep of candidates and their least-squares refits, weighted by the imatrix's
  *                   column importances when the converter has them)
@@ -67,7 +70,13 @@ struct Grid {
     int      qmin = 0, qmax = 0;   /* an integer code's range */
     float    fmax = 0.0f;          /* a float code's largest magnitude */
     int      emax = 0;             /* a float code's largest normal exponent, for rule=mx */
-    enum Rule { ABSMAX, MX, FIXED, SEARCH } rule = ABSMAX;
+    int      mbits = 1;            /* its mantissa bits (rule=mx_even rounds amax at half an ulp of them, as AMD Quark's "even") */
+    bool     mx_even = false;      /* rule=mx_even: Quark's scale_calculation_mode "even" (qwen-amd 28.11.) */
+    /* rule=pow2 (qwen-amd 28.11., route a'): a codebook's block scale is a power of two (scale=e8m0), the one of least squared
+     * error among the three around amax / |peak| (ties to the smaller), so libr4d's MXF2 folds it into the E4M3 exponent exactly.
+     * span=N (pow2 only): no block's exponent more than N below its row's largest (raised to it), the fold's exact range. */
+    enum Rule { ABSMAX, MX, FIXED, SEARCH, POW2 } rule = ABSMAX;
+    int      span = 0;
     double   fixed = 0.0;
 
     /* A scalar codebook: the value of each code, in code order. */

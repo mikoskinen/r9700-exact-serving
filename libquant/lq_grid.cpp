@@ -8,6 +8,7 @@
 #include "lq_common.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -322,6 +323,20 @@ void store_first_level(const Grid& g, float resid, BlockScale* b) {
     if (g.asym) b->zero = clampi((int)(-b->lo / b->s + 0.5f), 0, g.qmax);
 }
 
+/* rule=pow2: the block whose codes see 2^e, stored as the E8M0 code of 2^e / N (N the transform's order), clamped to 1..254;
+ * e follows the clamp, so s = N x stored exactly. */
+BlockScale grid_pow2_block(const Grid& g, int e) {
+    int sh = 0;
+    while (g.fwht && ((int64_t)1 << sh) < g.fwht) ++sh;
+    BlockScale b;
+    b.e8 = clampi(e - sh + 127, 1, 254);
+    b.stored = rad_e8m0_to_f32((uint8_t)b.e8);
+    b.s = (float)std::ldexp(1.0, b.e8 - 127 + sh);
+    b.inv = (float)std::ldexp(1.0, -(b.e8 - 127 + sh));
+    b.inv_d = b.inv;
+    return b;
+}
+
 }  /* namespace */
 
 int grid_parse(const RadParam* o, int n_o, Grid* g, std::string* why) {
@@ -585,11 +600,11 @@ int grid_parse(const RadParam* o, int n_o, Grid* g, std::string* why) {
             return RAD_E_INVAL;
         }
         switch (g->codes) {
-            case RAD_F8E4M3:  g->fmax = 448.0f;   g->emax = 8;  break;
-            case RAD_F8E5M2:  g->fmax = 57344.0f; g->emax = 15; break;
-            case RAD_FP6E2M3: g->fmax = 7.5f;     g->emax = 2;  break;
-            case RAD_FP6E3M2: g->fmax = 28.0f;    g->emax = 4;  break;
-            default:          g->fmax = 6.0f;     g->emax = 2;  break;   /* fp4 e2m1 */
+            case RAD_F8E4M3:  g->fmax = 448.0f;   g->emax = 8;  g->mbits = 3; break;
+            case RAD_F8E5M2:  g->fmax = 57344.0f; g->emax = 15; g->mbits = 2; break;
+            case RAD_FP6E2M3: g->fmax = 7.5f;     g->emax = 2;  g->mbits = 3; break;
+            case RAD_FP6E3M2: g->fmax = 28.0f;    g->emax = 4;  g->mbits = 2; break;
+            default:          g->fmax = 6.0f;     g->emax = 2;  g->mbits = 1; break;   /* fp4 e2m1 */
         }
     }
 
@@ -700,14 +715,27 @@ int grid_parse(const RadParam* o, int n_o, Grid* g, std::string* why) {
     const char* rule = rad_param_gets(o, n_o, "rule", g->scale_dt == RAD_E8M0 ? "mx" : "absmax");
     if (!std::strcmp(rule, "absmax")) g->rule = Grid::ABSMAX;
     else if (!std::strcmp(rule, "mx")) g->rule = Grid::MX;
+    else if (!std::strcmp(rule, "mx_even")) { g->rule = Grid::MX; g->mx_even = true; }
     else if (!std::strcmp(rule, "fixed")) g->rule = Grid::FIXED;
     else if (!std::strcmp(rule, "search")) g->rule = Grid::SEARCH;
+    else if (!std::strcmp(rule, "pow2")) g->rule = Grid::POW2;
     else {
-        if (why) *why = fmt("rule=%s is not absmax, mx, fixed or search", rule);
+        if (why) *why = fmt("rule=%s is not absmax, mx, mx_even, pow2, fixed or search", rule);
         return RAD_E_INVAL;
     }
-    if ((g->rule == Grid::MX) != (g->scale_dt == RAD_E8M0)) {
-        if (why) *why = "rule=mx and scale=e8m0 go together: a shared exponent is a power of two";
+    if ((g->rule == Grid::MX || g->rule == Grid::POW2) != (g->scale_dt == RAD_E8M0)) {
+        if (why) *why = "rule=mx / pow2 and scale=e8m0 go together: a shared exponent is a power of two";
+        return RAD_E_INVAL;
+    }
+    if (g->rule == Grid::POW2 && (g->table.empty() || g->tsigned || g->asym || g->lv2 || !g->vq.empty() || g->tcq_L)) {
+        if (why) *why = "rule=pow2 is a power-of-two scale a block over a scalar codebook with ends of equal magnitude "
+                        "(table=, no zero=, scale2=, vq= or tcq=)";
+        return RAD_E_INVAL;
+    }
+    g->span = (int)rad_param_geti(o, n_o, "span", 0);
+    if (g->span < 0 || (g->span > 0 && (g->rule != Grid::POW2 || g->br != 1))) {
+        if (why) *why = "span=N holds a row's power-of-two block scales within N binades of its largest: rule=pow2, one "
+                        "block row a weight row (group= or block=1xC)";
         return RAD_E_INVAL;
     }
     if (g->rule == Grid::MX && (!g->is_float || g->asym)) {
@@ -811,6 +839,30 @@ BlockScale grid_block_scale(const Grid& g, const float* w, int64_t cols, int64_t
         return b;
     }
 
+    if (g.rule == Grid::POW2) {
+        /* rule=pow2 (qwen-amd 28.11., route a'): the power of two 2^e of least squared error among e0 - 1, e0, e0 + 1, e0 =
+         * ceil(log2(amax / |peak|)) (frexp: exact), ties to the smaller (the first tried); stored as E8M0 with a transform's
+         * order folded in (the reader multiplies by N times it), as rule=mx stores it. An all-zero block takes the smallest
+         * code (its codes decode to the table's least magnitude times it; grid_scales' span pass may raise it). */
+        float amax = 0.0f;
+        for (int64_t r = r0; r < r1; ++r)
+            for (int64_t c = c0; c < c1; ++c) amax = std::max(amax, std::fabs(w[r * cols + c]));
+        int sh = 0;
+        while (g.fwht && ((int64_t)1 << sh) < g.fwht) ++sh;
+        int e = -126 + sh;
+        if (amax > 0.0f) {
+            int ex = 0;
+            const double m = std::frexp((double)amax / std::fabs((double)g.tpeak), &ex);   /* = m 2^ex, m in [0.5, 1) */
+            const int e0 = m == 0.5 ? ex - 1 : ex;
+            double best = -1.0;
+            for (int d = -1; d <= 1; ++d) {
+                const double err = block_fit(g, w, cols, r0, r1, c0, c1, imp, std::ldexp(1.0, e0 + d), 0).err;
+                if (best < 0.0 || err < best) { best = err; e = e0 + d; }
+            }
+        }
+        return grid_pow2_block(g, e);
+    }
+
     if (g.general()) {
         /* General path: the block's ideal scale for its code (signed for a codebook with unequal
          * ends), searched under rule=search, then rounded to the scale dtype, never to zero.
@@ -900,6 +952,10 @@ BlockScale grid_block_scale(const Grid& g, const float* w, int64_t cols, int64_t
         if (amax > 0.0f) {
             uint32_t u;
             std::memcpy(&u, &amax, 4);
+            /* rule=mx_even (AMD Quark's scale_calculation_mode "even"): amax rounded at half an ulp of the element's mantissa,
+             * then the floor -- an amax within that half ulp of the next binade takes the next exponent (qwen-amd 28.11.:
+             * reproduces amd/Qwen3.8-Flash-Next-Quark-MXFP4's E8M0 bytes, 108 / 108 sampled matrices). */
+            if (g.mx_even) u = (u + (1u << (22 - g.mbits))) & 0xFF800000u;
             exp = (int)((u >> 23) & 0xFFu) - 127 - g.emax;
         }
         b.e8 = clampi(exp + 127, 0, 254);
@@ -1350,6 +1406,29 @@ Scales grid_scales(const Grid& g, const float* w, int64_t rows, int64_t cols, co
         const int64_t r0 = i * s.br, c0 = j * s.bc;
         s.b[(size_t)k] = grid_block_scale(g, w, cols, r0, std::min(r0 + s.br, rows), c0,
                                           std::min(c0 + s.bc, cols), im);
+    }
+    if (g.rule == Grid::POW2 && g.span > 0) {
+        /* span=N: a block more than N binades below its row's largest is raised to that floor (libr4d's MXF2 folds a row's
+         * exponents into the E4M3 bytes of its decode table, exact over a bounded span); reported once. */
+        int64_t raised = 0;
+        for (int64_t i = 0; i < s.nr; ++i) {
+            int mx = 0;
+            for (int64_t j = 0; j < s.nc; ++j) mx = std::max(mx, s.b[(size_t)(i * s.nc + j)].e8);
+            for (int64_t j = 0; j < s.nc; ++j) {
+                BlockScale& b = s.b[(size_t)(i * s.nc + j)];
+                if (b.e8 >= mx - g.span) continue;
+                int sh = 0;
+                while (g.fwht && ((int64_t)1 << sh) < g.fwht) ++sh;
+                b = grid_pow2_block(g, mx - g.span - 127 + sh);
+                ++raised;
+            }
+        }
+        if (raised) {
+            static std::atomic<int> said{0};
+            if (!said.exchange(1))
+                std::fprintf(stderr, "libquant: rule=pow2 span=%d raised %lld of %lld block scales to their row's floor (said once)\n",
+                             g.span, (long long)raised, (long long)(s.nr * s.nc));
+        }
     }
     if (!g.lv2) return s;
 

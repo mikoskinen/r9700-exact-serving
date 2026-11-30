@@ -249,6 +249,8 @@ set(R4D_UNITS
   # ds41-drk: the drafter's kernels -- the MXFP4 grouped GEMM's multi-row forms (drafter_mx) and the skinny bf16
   # GEMM's prefetching decode form (drafter_bf); both off unless switched on, both the stock kernels' bits.
   "r4d_ds41_mxfp4_mr|"
+  # qwen-amd 28.11.: MXF2, the DS kernel team's routed-expert GEMM for OCP MXFP4 (mxfi-lib 343397fd), for Qwen's MXFP4 experts.
+  "r4d_moe_mxf|"
   "r4d_gemm_bf16_nt_pf|"
   # Lever W1: the DSpark Markov walk over the whole vocabulary, a step on a vocabulary shard (dspark_walk_step).
   "r4d_ds41_walk|"

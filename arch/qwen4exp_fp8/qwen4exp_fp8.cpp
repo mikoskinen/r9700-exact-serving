@@ -1393,6 +1393,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * calibration with nowhere to write would be a 1.34 GB allocation and two launches per
          * layer for nothing). A separate run from serving; see MoeFP8::Config::calib. */
         mc.calib       = calib_dir() != nullptr ? 1 : 0;
+        /* qwen-amd 28.11. (AMD-MXFP4-SURVEY.md): RADIANCE_FN4_MXF=1 at start serves OCP-MXFP4 routed experts (Quark's / AMD's
+         * release planes, fp4_e2m1*e8m0[1x32]) at MoeFP8 format 8 through libr4d's MXF2 ops (moe_mxf_quant_items / moe_mxf_gate_up
+         * with SwiGLU + E4M3 quant fused / moe_mxf_down), the block quantising its own E4M3 input from the bf16 normed activation
+         * (the int8 trunk's codes are not the experts' operand), whole experts a rank at TP >= 2 (as EXL3). Unset: today's declares. */
+        if (fn4_env_on("RADIANCE_FN4_MXF")) { mc.expert_mx_a8 = 1; mc.expert_mxf = 1; mc.mx_any_trunk = 1; }
         /* Tokens per pass. 2048 is the linear-state checkpoint interval the scheduler clamps the
          * prefill chunk to, so the shipped configuration is one pass. It also sizes four buffers at
          * `rows * top_k`, so a smaller max_tok lowers it. */
@@ -1432,7 +1437,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * (Geom::w_bf16). Each linear refuses a quantised encoding then. The converse is allowed:
          * a quantised container may keep a linear plain (the QSA indexer's projection), which
          * LinearFP8 reads as bf16. */
-        g.w_bf16 = mc.expert_bf16 != 0;
+        /* qwen-amd 28.11. (KL harness switch RADIANCE_QAMD_BF16X=1): bf16 experts beside a quantised trunk -- a released quant's
+         * experts dequantised exactly to bf16, everything else as the production container holds it. The trunk and connections
+         * keep their quantised forms (the trunk probe below decides int8 / fp8) and the experts read the bf16 plane (act_bf16),
+         * as EXL3 experts do. Unset: bf16 experts mean an all-plain container (today). */
+        g.w_bf16 = mc.expert_bf16 != 0 && !fn4_env_on("RADIANCE_QAMD_BF16X");
         /* The connections in front of the blocks then emit no codes, since nothing reads them. */
         m.hccfg.quant = g.w_bf16 ? 0 : 1;
         /* ============================== EVERY RANK HOLDS A SLICE OF EVERY EXPERT ==============================
@@ -1473,7 +1482,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * geometry, so at two or more ranks each rank serves its own experts (expert parallel)
          * and the block's all-reduce sums the ranks' outputs -- with the routing imbalance the
          * note above prices (about a millisecond a step at one sequence). */
-        if (g.world > 1 && (mc.calib || mc.expert_bf16 || mc.expert_exl3)) {
+        if (g.world > 1 && (mc.calib || mc.expert_bf16 || mc.expert_exl3 || (mc.expert_mxf && mc.expert_mx))) {
             int s;
             int64_t per = 0;
             if ((s = divide_or_fail(mc.n_expert_all, g.world, "expert_count", &per)) < 0) return s;
@@ -1482,7 +1491,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             mc.expert_base = (int64_t)g.rank * per;
             rad_note(b, "%s: rank %d owns experts [%lld, %lld) of %lld whole.",
                      mc.calib ? "calibration (each expert's Hessian is over its whole width)"
-                              : mc.expert_exl3 ? "EXL3 experts (expert parallel)" : "bf16 experts", g.rank,
+                              : mc.expert_exl3 ? "EXL3 experts (expert parallel)"
+                              : mc.expert_mx ? "MXFP4 experts at MXF2 (expert parallel)" : "bf16 experts", g.rank,
                      (long long)mc.expert_base, (long long)(mc.expert_base + mc.n_expert),
                      (long long)mc.n_expert_all);
         } else if (g.world > 1) {
