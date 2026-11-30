@@ -15497,8 +15497,8 @@ struct TiSwitch {
  * round 23: 3 = 2 and lever TIF, the fine tail inside a pipelined last chunk's last piece) */
 TEST(lever_ti_the_switch_takes_0_and_1_and_starts_off) {
     std::string err;
-    for (int v : { 0, 1, 2, 3, 4 }) CHECK(fn4::check("sched_tail_inner", v, &err));   /* 4: F71 (Qwen loop round 26) */
-    for (int v : { -1, 5, 512 }) {
+    for (int v : { 0, 1, 2, 3, 4, 5 }) CHECK(fn4::check("sched_tail_inner", v, &err));   /* 4: F71 (Qwen loop round 26); 5: lever TMG (qnewc) */
+    for (int v : { -1, 6, 512 }) {
         CHECK(!fn4::check("sched_tail_inner", v, &err));
         CHECK(err.find("sched_tail_inner takes 0") != std::string::npos);
     }
