@@ -862,7 +862,10 @@ void Engine::rank_loop(int index) {
             /* Only a fresh prefill step of one sequence: a step issued ahead (Scheduler::step_next, always decode) is built in
              * plan_next_ while plan() is still the previous step's (test tip4: the TIP step's row named to the decode step
              * issued ahead behind it); the plan must be this batch's (rows and phase agree). */
-            const StepPlan* tpl = tip_on_ ? &issue_sched_.load(std::memory_order_acquire)->plan() : nullptr;
+            /* lever NCA: a newcomer's piece issued ahead is plan_next()'s (plan() is still the step in flight's) */
+            const StepPlan* tpl = !tip_on_ ? nullptr
+                                : nca_issue_.load(std::memory_order_acquire) ? &issue_sched_.load(std::memory_order_acquire)->plan_next()
+                                                                             : &issue_sched_.load(std::memory_order_acquire)->plan();
             if (tpl && what != kIssueSampler && b->draft_pass == 0 && b->enc == 0 && (size_t)index < tip_.size() &&
                 b->phase == RAD_PHASE_PREFILL && b->n_seq == 1 && tpl->e.size() == 1 && tpl->n_tok == b->n_tok &&
                 tpl->e[0].is_prefill) {
@@ -1303,19 +1306,32 @@ int Engine::issue_ahead(const RadBatch** out) {
     }
     const RadBatch* nb = sched_.step_next();
     if (!nb) return RAD_OK;
+    /* lever NCA (Scheduler::nca_ahead_locked): a newcomer's first lone piece -- host rows, no device row to advance; its fresh
+     * states cleared and its prefix hit's recurrent half restored before its release, as the loop top does for a step it plans
+     * (the loop top then skips the restore: nca_restored_) */
+    const bool nca = sched_.next_is_newcomer();
 #ifdef RAD_ENABLE_KV_ROLLBACK_TEST_HOOK
-    kv_test_prepare(sched_.plan(), nb->step, ranks_);
+    kv_test_prepare(nca ? sched_.plan_next() : sched_.plan(), nb->step, ranks_);
 #endif
+    if (nca) {
+        clear_fresh_states();
+        RAD_TRY(restore_checkpoints(&sched_.plan_next()));
+        nca_restored_ = true;
+        ++nca_issued_;
+    } else {
     /* Its rows' tokens, positions and slots, advanced on the card behind this step's acceptance
      * and drafts. */
     RAD_TRY(advance_all(ADV_TRUNK, 0, false));
+    }
     RAD_TRY(prepare_release(nb));
     issue_what_.store(kIssueModel, std::memory_order_release);
     step_batch_.store(nb, std::memory_order_release);
-    const int pf1_ci = pf1_mark_a(nb);   /* qfn-on-ds RADIANCE_PF_TIMELINE (the plan is nb's; the ranks are parked) */
+    const int pf1_ci = pf1_mark_a(nb, nca ? &sched_.plan_next() : nullptr);   /* qfn-on-ds RADIANCE_PF_TIMELINE (the ranks are parked) */
     const uint64_t pf1_t = pf1_ci >= 0 ? rad_mono_ns() : 0;
+    if (nca) nca_issue_.store(true, std::memory_order_release);   /* lever TIP reads plan_next() for this issue */
     barrier_->arrive_and_wait();
     barrier_->arrive_and_wait();
+    if (nca) nca_issue_.store(false, std::memory_order_release);
     pf1_mark_b(nb, pf1_ci, pf1_t);
     const int st = step_status_.load(std::memory_order_acquire);
     if (st < 0) {
@@ -1429,6 +1445,9 @@ int Engine::step_loop() {
     if (bgl_ahead_ && pipelining_)
         RAD_INFO("lever BGL stage 2b ahead (RADIANCE_BGL_AHEAD=1): lane 0 issues its decode steps ahead beside lane 1's steps on the "
                  "second Ctx; none while a finished lane-1 step or a lent newcomer waits at the loop top");
+    /* lever NCA (fn4 sched_ahead_all bit 2): this loop can issue a newcomer's first lone piece ahead (issue_ahead) -- one lane, no
+     * pipeline node, no block drafter (its context pass mirrors the trunk step on the host's plan), no tree */
+    sched_.set_newcomer_ahead_capable(pipelining_ && !pp_on() && !bgl1m_ && !block_drafting() && !tree_ && lane_sched_.empty());
     if (oracle_head)
         RAD_WARN("--debug-draft-oracle beside the draft head '%s': no step is issued ahead of its "
                  "commit, so the harness's ids replace the head's proposals before each verify is "
@@ -1666,8 +1685,12 @@ int Engine::step_loop() {
             RAD_INFO("%s", s.c_str());
         }
 
-        /* Restore the recurrent half of a prefix hit before the step that reads it (restore_checkpoints). */
-        if (const int rs = restore_checkpoints(); rs < 0) return fail_loop(rs);
+        /* Restore the recurrent half of a prefix hit before the step that reads it (restore_checkpoints) -- lever NCA: a
+         * newcomer's piece issued ahead had it before its release (issue_ahead) */
+        const bool nca_restored = issued && nca_restored_;
+        nca_restored_ = false;
+        if (!nca_restored)
+            if (const int rs = restore_checkpoints(); rs < 0) return fail_loop(rs);
 
         /* Host time before the release, with the device idle; time between the two arrivals is
          * the ranks enqueueing. The split separates host-bound from device-bound steps. */
@@ -1795,6 +1818,19 @@ int Engine::step_loop() {
         if (const int fs = finish_step(b, so, plan, pf1_tok, t_on); fs < 0) return fail_loop(fs);
     }
     if (fal_.on) fal_note(true);   /* RADIANCE_DRAFT_FORCE_AL: the realized AL by depth at the stop */
+    {   /* lever NCA (fn4 sched_ahead_all bit 2): what it issued and declined, at the stop (once it was asked) */
+        int64_t asked = 0;
+        for (int i = 0; i <= 9; ++i) asked += sched_.newcomer_ahead_count(i);
+        if (asked > 0)
+            RAD_INFO("lever NCA at the stop: %lld newcomers' first pieces issued ahead (%lld released by the step loop); declined: "
+                     "form %lld, turn %lld, no-token step %lld, prefill %lld, room %lld, queue %lld, admit %lld, evict %lld, build %lld",
+                     (long long)sched_.newcomer_ahead_count(0), (long long)nca_issued_,
+                     (long long)sched_.newcomer_ahead_count(1), (long long)sched_.newcomer_ahead_count(2),
+                     (long long)sched_.newcomer_ahead_count(3), (long long)sched_.newcomer_ahead_count(4),
+                     (long long)sched_.newcomer_ahead_count(5), (long long)sched_.newcomer_ahead_count(6),
+                     (long long)sched_.newcomer_ahead_count(7), (long long)sched_.newcomer_ahead_count(8),
+                     (long long)sched_.newcomer_ahead_count(9));
+    }
     if (bgl1m_) {   /* qfn-on-ds lever BGL: what the BG lane took (the test side reads this line at the stop) */
         const LaneSet::Counts c = lanes_.counts();
         RAD_INFO("lever BGL: %lld newcomer(s) lent whole to the BG lane (%lld rows), %lld BG step(s); kept home: a prefix restore "
@@ -2181,14 +2217,14 @@ int Engine::collect_pooled(const RadBatch* b, StepOut& so) {
 
 /* Restore the recurrent half of a prefix hit before the step that reads it (Engine::step_loop; tp8 S5 + S6: a lane step's
  * head, lsched() its lane): enqueued on each rank's stream before the release. */
-int Engine::restore_checkpoints() {
+int Engine::restore_checkpoints(const StepPlan* of) {
     /* Restore the recurrent half of a prefix hit before the step that reads it (the adopted
      * blocks carry the attention layers), copying from the snapshot's host slot. Enqueued on
      * each rank's stream before the release, so no synchronisation is needed.
      *
      * Under the scheduler's lock, because an HTTP thread's cancel mutates the sequence table.
-     * Taken only when the step has a restore. */
-    const StepPlan& plan = lsched().plan();
+     * Taken only when the step has a restore. `of` (lever NCA): the step issued ahead's plan, else the step's own. */
+    const StepPlan& plan = of ? *of : lsched().plan();
     bool any_restore = false;
     for (const StepEntry& e : plan.e) if (e.ckpt_restore >= 0) { any_restore = true; break; }
     if (!any_restore) return RAD_OK;

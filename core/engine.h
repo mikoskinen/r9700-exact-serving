@@ -671,7 +671,7 @@ private:
      * (engine_lanes.cpp). Owned by step_loop. */
     void pf1_open();
     void pf1_close();
-    int  pf1_mark_a(const RadBatch* b);
+    int  pf1_mark_a(const RadBatch* b, const StepPlan* of = nullptr);   /* lever NCA: `of` = the step issued ahead's plan */
     void pf1_mark_b(const RadBatch* b, int ci, uint64_t t_release);
     void pf1_mark_c(const RadBatch* b);
     void pf1_finish(const RadBatch* b, uint64_t t_collect, bool tok);
@@ -929,7 +929,8 @@ private:
      * the checkpoint save waits for its context pass (save_checkpoints). */
     bool drafter_snap_ = false;
     int  save_checkpoints();
-    int  restore_checkpoints();   /* a prefix hit's snapshot restores, before the release (lsched()'s plan) */
+    int  restore_checkpoints(const StepPlan* of = nullptr);   /* a prefix hit's snapshot restores, before the release (lsched()'s
+                                                               * plan; lever NCA: the step issued ahead's) */
     /* A tree drafter (rad_drafter_tree), driven on the card only: ADV_BTAKE takes its parents,
      * ADV_COMPACT moves the accepted path's K and V after the acceptance, and ADV_CTXTREE stages
      * the context pass by that path. */
@@ -1116,6 +1117,11 @@ private:
         uint64_t rows = 0;                         /* rows staged, this rank's (read for the engine's line) */
     };
     bool     tip_on_ = false;
+    /* lever NCA (fn4 sched_ahead_all bit 2): the step issue_ahead is releasing is a newcomer's lone piece (rank threads: lever
+     * TIP's plan is plan_next()); its restore ran there (the loop top skips it); pieces issued so far */
+    std::atomic<bool> nca_issue_{false};
+    bool     nca_restored_ = false;
+    int64_t  nca_issued_ = 0;
     std::vector<TipRank> tip_;
     uint64_t tip_saves_ = 0;
     static int tip_stage(void* u, int group, int layer, void* stream);

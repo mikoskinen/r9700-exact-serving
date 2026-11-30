@@ -264,9 +264,9 @@ void Engine::pf1_close() {
         pf_tl_ = nullptr;
     }
 }
-int Engine::pf1_mark_a(const RadBatch* b) {
+int Engine::pf1_mark_a(const RadBatch* b, const StepPlan* of) {
     if (!pf_tl_ || !pf_tl_->one) return -1;
-    const StepEntry* pfe = pf_entry(b, lsched().plan());
+    const StepEntry* pfe = pf_entry(b, of ? *of : lsched().plan());   /* lever NCA: the step issued ahead's plan */
     if (!pfe) return -1;
     if (pf_tl_->by_seq.size() > 64) pf_tl_->by_seq.erase(pf_tl_->by_seq.begin());   /* prompts never finished */
     if (pf_tl_->by_step.size() > 256) pf_tl_->by_step.erase(pf_tl_->by_step.begin());

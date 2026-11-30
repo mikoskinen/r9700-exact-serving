@@ -1472,6 +1472,7 @@ void Scheduler::shutdown(const char* reason, int status) {
     /* Nothing will commit again, so no entry of the last step still owns its slot. */
     step_open_ = false;
     next_open_ = false;
+    nca_next_ = false;
     for (auto& up : reqs_) if (up) { up->entry = -1; up->entry_next = -1; }
     block_.clear();
     serial_.clear();
@@ -2368,7 +2369,14 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
                           * chunk's LAST piece of a pipelined chunk (the plugin stages there: TIP's split launches at a 64-aligned
                           * row; lever HCP keeps a row's bytes off its piece shape) */
                          ((fine & kTifBit) != 0 && I > 0 && n_target - n_computed > I &&
-                          tail >= n_computed + (n_target - n_computed - 1) / I * I));
+                          tail >= n_computed + (n_target - n_computed - 1) / I * I) ||
+                         /* lever TMG (sched_tail_inner 5; qwen-port/prefill-1130 qnewc): a follow-up resumed inside its cold
+                          * run's last chunk's LAST piece [g + I, n_target) -- at the previous turn's TIP / TIF snapshot -- runs
+                          * the rest of that piece as ONE lone step (no more than I rows: one pass) with its own TIF tail inside,
+                          * staged at the 64-aligned row (the plugin's one-pass TIP), instead of cut there into a lone piece and a
+                          * rider: the rows of the cold run's own last piece, as resume_cold 2 / TIF read a hit there exact. BI
+                          * chunking 5's lone step only (its admission and running-prompt steps; a decode turn never takes it). */
+                         tmg_inside(n_computed, n_target, tail, fine));
         /* (sched_tail_inner 2, Qwen loop round 22: any piece start again, R48e's rule -- for lever GPF's read: a tail one piece
          * before a last piece under kTailMinPiece rows is taken inside, and its hit runs two pieces) */
         if (ti) {
@@ -2567,6 +2575,16 @@ int64_t Scheduler::tail_grid_now() const {
         return 0;
     }
     return F;
+}
+
+/* lever TMG (fn4 sched_tail_inner 5): plan_chunk's one-pass inside tail (see there) */
+bool Scheduler::tmg_inside(int64_t n_computed, int64_t n_target, int64_t tail, int64_t fine) const {
+    const int64_t I = geo_.checkpoint_interval;
+    if (tail_inner_sw_ < 5 || (fine & kTifBit) == 0 || bi_chunk_ != 5 || lanes_ || bypass_now_ > 0 || I <= 0 || !geo_.exact)
+        return false;
+    if (n_target - n_computed > I || tail <= n_computed || tail >= n_target || (tail - n_computed) % 64 != 0) return false;
+    const int64_t g = geo_.grid_floor(n_target - 1);
+    return g > 0 && n_target - g > I && n_computed >= g + I && !geo_.on_grid(n_computed);
 }
 
 int64_t Scheduler::tail_checkpoint(int64_t target, int64_t fine) const {
@@ -3847,6 +3865,7 @@ bool Scheduler::fresh_prefill_room_early(const SchedReq& s) const {
 
 /* qfn-on-ds Q92: every pc_->evict the scheduler makes, counted by call site into the step-host note when it is on */
 int64_t Scheduler::pc_evict(int site, int64_t n) {
+    if (nca_noevict_) { ++nca_evict_blocked_; return 0; }   /* lever NCA: an admission ahead evicts nothing (bit 4 unset) */
     if (!hn_on_) return pc_->evict(n);
     const uint64_t t0 = hn_ns();
     const int64_t got = pc_->evict(n);
@@ -3982,7 +4001,7 @@ void Scheduler::srf_choose(bool after_finish) {
  * arrival, or since the rule first saw it under a test clock) reaches v ms goes first, the longest-waiting first. A preempted / kept / media / embedding request at the queue's
  * head keeps today's plan (FIFO), as does a lane scheduler. Only WHEN pieces run changes: each piece is planned from its own
  * request's n_computed as today (its position, rows and snapshot row), and the step stays alone (BI5). */
-void Scheduler::srb_choose(bool admit_possible, int v, int32_t& lone_slot) {
+void Scheduler::srb_choose(bool admit_possible, int v, int32_t& lone_slot, bool ahead) {
     static constexpr int kSrbProbes = 2;
     static constexpr int64_t kSrbRefuseUs = 200000;
     const int64_t now = srb_clock_ ? srb_clock_() : mono_us();
@@ -4006,6 +4025,10 @@ void Scheduler::srb_choose(bool admit_possible, int v, int32_t& lone_slot) {
         if (!q.req || !q.running) continue;
         const Request& rr = *q.req;
         if (!(rr.n_computed < (int64_t)rr.prompt.size() || rr.n_computed + 1 < q.seq_len())) continue;
+        /* lever NCA: a prompt whose last piece the step in flight carries decodes once it commits */
+        if (ahead && q.entry >= 0 && (size_t)q.entry < plan_.e.size() && plan_.e[(size_t)q.entry].slot == sl &&
+            plan_.e[(size_t)q.entry].produces_token)
+            continue;
         const int64_t goal = std::max<int64_t>((int64_t)rr.prompt.size(), q.seq_len() - 1);
         if (q.srb_since_us == 0) q.srb_since_us = now;
         consider(sl, false, std::max<int64_t>(1, goal - rr.n_computed), q.srb_since_us, rr.id);
@@ -4557,8 +4580,11 @@ const RadBatch* Scheduler::step() {
                                                     (r.n_computed + full + cbs - 1) / cbs) + cslack;
                     cst_fit = kvcst_fits(cst_blocks);
                 }
-                if (!cst_fit && full <= tlr_rows) ++kvcst().cut;
-                if (full <= tlr_rows && full + dec_rows <= budget && kv_->can_grow(r.id, r.n_computed + full + dec_rows) &&
+                /* lever TMG (sched_tail_inner 5): a last piece with its tail inside is a lone step (TIP stages its rows only
+                 * in a pure prefill step of one sequence) */
+                const bool tmg_in = tail_inner_sw_ >= 5 && ck > r.n_computed && ck < r.n_computed + full;
+                if (!cst_fit && !tmg_in && full <= tlr_rows) ++kvcst().cut;
+                if (!tmg_in && full <= tlr_rows && full + dec_rows <= budget && kv_->can_grow(r.id, r.n_computed + full + dec_rows) &&
                     cst_fit) {
                     want = full;
                     ckpt = ck;
@@ -5515,6 +5541,213 @@ bool Scheduler::ahead_leaves_out() const {
     return false;
 }
 
+/* ------------------------------------------------------------------ lever NCA: a newcomer's first piece ahead */
+/* Why a newcomer's first piece was not issued ahead (nca_n_[1 + why]; scheduler.h nca_ahead_locked). */
+static constexpr int kNcaNoForm = 0;     /* not BI chunking 5 alone: lanes, srf, KPC, the interleave, PSK, the co-batch hold */
+static constexpr int kNcaNoTurn = 1;     /* the next step is the decode rows' turn (a lone step ran last) */
+static constexpr int kNcaNoStep = 2;     /* the step in flight carries a piece that produces no token */
+static constexpr int kNcaNoPrefill = 3;  /* a running prompt is mid-prefill after the step in flight (its piece goes first) */
+static constexpr int kNcaNoRoom = 4;     /* no free card or max_seqs running: only the commit can make room */
+static constexpr int kNcaNoQueue = 5;    /* a preempted / kept / media / embedding / held / over-long request in front */
+static constexpr int kNcaNoAdmit = 6;    /* admit_one refused it before the commit (the walk after it asks again) */
+static constexpr int kNcaNoEvict = 7;    /* ... where it would have evicted from the prefix cache (bit 4 unset) */
+static constexpr int kNcaNoBuild = 8;    /* a restore slot lost, or the batch could not be staged: given back */
+
+const RadBatch* Scheduler::nca_no(int why) {
+    ++nca_n_[1 + why];
+    return nullptr;
+}
+
+const RadBatch* Scheduler::nca_ahead_locked() {
+    const int sw = fn4::sched_ahead_all();
+    /* The step step() plans after the commit is BI chunking 5's lone admission only on one lane, with today's queue rules. */
+    if (lanes_ || bi_chunk_ != 5 || fn4::sched_bi_chunk() != 5 || srf_on_ || fn4::sched_srf() > 0 ||
+        fn4::sched_bi_kpiece() > 1 || il_now_ != 0 || interleave_left_ > 0 || psk_mode_ > 0 || cbh_on_)
+        return nca_no(kNcaNoForm);   /* (a held chunk is a running prompt mid-prefill: kNcaNoPrefill below) */
+    if (bi_lone_last_) return nca_no(kNcaNoTurn);
+    for (const StepEntry& e : plan_.e)
+        if (!e.produces_token || e.home >= 0) return nca_no(kNcaNoStep);
+    /* After the commit: a running prompt mid-prefill takes BI5's lone step first (or SRB weighs it); one whose LAST piece the
+     * step in flight carries decodes by then. any_dec: what step() reads as decoding there. */
+    bool any_dec = false;
+    for (int32_t sl : running_) {
+        const SchedReq& q = *reqs_[(size_t)sl];
+        if (!q.req || !q.running) continue;
+        const Request& rr = *q.req;
+        const bool pf = rr.n_computed < (int64_t)rr.prompt.size() || rr.n_computed + 1 < q.seq_len();
+        const bool last_in_flight = pf && q.entry >= 0 && (size_t)q.entry < plan_.e.size() &&
+                                    plan_.e[(size_t)q.entry].slot == sl && plan_.e[(size_t)q.entry].produces_token;
+        if (pf && !last_in_flight) return nca_no(kNcaNoPrefill);
+        any_dec = true;
+    }
+    /* The commit only ever adds room (a request that finishes); with none now, step() decides after it. */
+    if (free_cards_.empty() || (int64_t)running_.size() >= cfg_.max_seqs) return nca_no(kNcaNoRoom);
+    /* step()'s walk treats these otherwise (the overdue reclaim, media first, a keep's rejoin): its own plan after the commit */
+    for (int32_t w : waiting_) {
+        const SchedReq& ws = *reqs_[(size_t)w];
+        if (!ws.req || ws.req->media || (ws.req->state == ReqState::Preempted && preempt_wait_overdue(ws)))
+            return nca_no(kNcaNoQueue);
+    }
+    {
+        const SchedReq& h = *reqs_[(size_t)waiting_[0]];
+        if (h.req->embed || h.keep_whole >= 0 || h.req->state == ReqState::Preempted || h.req->token_scores || h.req->score)
+            return nca_no(kNcaNoQueue);
+    }
+
+    /* The switches step() reads at its top, as it reads them (a POST lands at a step release). */
+    tail_grid_sw_ = fn4::sched_tail_grid();
+    tail_inner_sw_ = tail_inner_ok_ ? fn4::sched_tail_inner() : 0;
+    noa_mode_ = fn4::sched_noa();
+    /* BI5's choice (step() with no running prefill left, an admission possible, not the turn): SRB's, else the queue's head */
+    srb_wslot_ = -1;
+    int32_t lone_slot = -1;
+    if (const int srb = fn4::sched_bi_srpt(); srb > 0) srb_choose(true, srb, lone_slot, /*ahead=*/true);
+    if (lone_slot >= 0) return nca_no(kNcaNoPrefill);
+    const int32_t slot = srb_wslot_ >= 0 ? srb_wslot_ : waiting_[0];
+    size_t at = 0;
+    while (at < waiting_.size() && waiting_[at] != slot) ++at;
+    if (at >= waiting_.size()) return nca_no(kNcaNoQueue);
+    SchedReq& s = *reqs_[(size_t)slot];
+    if (!s.req || s.req->embed || s.keep_whole >= 0 || s.req->state == ReqState::Preempted || s.req->token_scores ||
+        s.req->score || (pub_hold_us_ > 0 && pub_holds(s)) ||
+        (ctx_limit_ > 0 && (s.seq_len() > ctx_limit_ || s.seq_len() == ctx_limit_)))
+        return nca_no(kNcaNoQueue);
+    Request& r = *s.req;
+    const int64_t plen = (int64_t)r.prompt.size();
+    const bool keep_span = span_now_;
+    span_now_ = cfg_.prefill_span > 1 && (span_min_ == 0 || plen >= span_min_);
+    int64_t budget = span_now_ ? cfg_.max_tok : geo_.shared_tok;
+    /* the walk's share for the next queued request (busy_cap), as step() computes it on an empty plan */
+    const bool share_step = cfg_.busy_prefill_chunk != 0;
+    const int64_t Q = std::max<int64_t>(geo_.quantum, 1);
+    const int64_t share_tok = std::max<int64_t>(Q, budget / 8 / Q * Q);
+    const int64_t areserve = share_step && at + 1 < waiting_.size() && 1 < cfg_.max_seqs && free_cards_.size() > 1
+                                 ? share_tok : 0;
+    admit_full_ = 0;
+    admit_next_step_ = false;
+    const bool restore_waited = s.restore_waited;
+    const int64_t blocked0 = nca_evict_blocked_;
+    nca_noevict_ = (sw & 4) == 0;
+    const int as = admit_one(s, budget, areserve, 0);
+    nca_noevict_ = false;
+    if (as == RAD_OK) s.srf_kv = false;   /* as the walk's (tp8 loop P44's valve) */
+    if (as != RAD_OK) {
+        /* step() asks it again after the commit, as if this attempt had not been made (a restore declined for the releases
+         * the commit makes waits there as it would have) */
+        s.restore_waited = restore_waited;
+        admit_next_step_ = false;
+        span_now_ = keep_span;
+        return nca_no(nca_evict_blocked_ > blocked0 ? kNcaNoEvict : kNcaNoAdmit);
+    }
+
+    /* The entry step()'s walk pushes for it. */
+    plan_next_.reset();
+    plan_next_.spec_is_tree = tree_;
+    StepEntry e;
+    e.req = &r;
+    e.seq = r.id;
+    e.slot = slot;
+    e.card = s.card;
+    e.n_tokens = s.sched_tokens;
+    e.ctx_len = (int32_t)r.n_computed;
+    e.n_spec = 0;
+    r.n_draft = 0;
+    r.draft = nullptr;
+    r.draft_parent = nullptr;
+    e.n_accepted = 1;
+    e.conv_cursor = s.conv_cursor;
+    e.draft = s.draft;
+    e.n_draft = 0;
+    e.is_prefill = true;
+    e.cr_replay = r.cr_end > r.n_computed;
+    e.produces_token = (r.n_computed + s.sched_tokens >= s.seq_len());
+    e.ckpt_restore = s.ckpt_src;
+    s.ckpt_src = -1;
+    if (s.pending_ckpt > 0) reserve_ckpt(e, r, s.pending_ckpt, (int32_t)(s.pending_ckpt - r.n_computed - 1));
+    budget -= s.sched_tokens;
+    /* the capped chunk grows back into the budget nothing else took, as step()'s hand-back does */
+    if (admit_full_ > s.sched_tokens) {
+        const int64_t had = e.n_tokens;
+        int64_t limit = std::min(admit_full_, had + budget);
+        if (cfg_.busy_prefill_chunk > 0) limit = std::min(limit, std::max(had, cfg_.busy_prefill_chunk));
+        int64_t ckpt = -1;
+        const int64_t grown = e.ckpt_slot < 0 && limit > had
+            ? plan_chunk(r.n_computed, chunk_end(r, s.seq_len()), limit, &ckpt, r.checkpoint_at, &r)
+            : had;
+        psk_ckpt(s, s.seq_len(), &ckpt);
+        if (grown > had && kv_->ensure_from(r.id, r.n_computed + grown, r.n_computed) >= 0) {
+            e.n_tokens = (int32_t)grown;
+            e.produces_token = (r.n_computed + grown >= s.seq_len());
+            if (ckpt > 0) reserve_ckpt(e, r, ckpt, (int32_t)(ckpt - r.n_computed - 1));
+            s.sched_tokens = (int32_t)grown;
+        }
+        if (e.n_tokens < admit_full_) ++m_.prefill_chunks_capped;
+    }
+    span_now_ = keep_span;
+    plan_next_.e.push_back(e);
+    plan_next_.n_tok = e.n_tokens;
+    plan_next_.phase = RAD_PHASE_PREFILL;
+    plan_next_.n_seq_decode = 0;
+    plan_next_.n_tok_decode = 0;
+    {
+        StepEntry& pe = plan_next_.e[0];
+        pe.dev_tok = (int32_t)(pe.n_tokens - 1);
+        pe.dev_out = pe.produces_token ? 0 : -1;
+        pe.dev_aux = fal_eos_bit && pe.req && pe.req->ignore_eos ? (int32_t)kAdvAuxKeepEos : 0;
+    }
+    /* Into running_ (BI5's lone admission: it is the step's only entry), out of the queue in its order. */
+    queue_insert(running_, slot);
+    waiting_.erase(waiting_.begin() + (ptrdiff_t)at);
+    /* What step() would leave after planning this lone step: BI5's alternation, its step counts. */
+    bi_lone_run_ = 1;
+    bi_lone_last_ = any_dec;
+    ++cbh_n_[9];
+    ++m_.steps_prefill;
+    ++noa_n_[6];
+    /* step()'s restore check (a slot the store gave back) and its build, given back the same way on a failure */
+    const StepEntry& pe = plan_next_.e[0];
+    const bool lost = pe.ckpt_restore >= 0 && !kv_->checkpoint_held(pe.ckpt_restore);
+    if (lost)
+        RAD_ERR("sequence %llu was to resume from checkpoint slot %d, which the store no longer holds; its hit is given back "
+                "and its prompt prefilled again (lever NCA)", (unsigned long long)pe.seq, (int)pe.ckpt_restore);
+    const RadBatch* b = lost ? nullptr : builder_.build(plan_next_, *kv_, step_);
+    if (!b) {
+        /* as step()'s failed staging: nothing ran; a restore's hit is given back and the request queued again, any other
+         * stays running and the next step() plans the same chunk on the KV it holds */
+        s.entry_next = -1;
+        if (pe.ckpt_restore >= 0) {
+            undo_hit(s);
+            s.running = false;
+            r.state = ReqState::Waiting;
+            queue_erase(running_, slot);
+            queue_insert(waiting_, slot);
+        }
+        plan_next_.reset();
+        return nca_no(kNcaNoBuild);
+    }
+    s.entry_next = 0;
+    /* the decode rows are not carried ahead: their reservations go as on a step_next that declines */
+    for (const StepEntry& de : plan_.e)
+        if (de.slot >= 0 && (size_t)de.slot < reqs_.size() && reqs_[(size_t)de.slot]) {
+            reqs_[(size_t)de.slot]->draft_next = 0;
+            reqs_[(size_t)de.slot]->cap_cut_next = false;
+        }
+    next_open_ = true;
+    nca_next_ = true;
+    next_numbered_ = n_lanes_ > 1;
+    if (next_numbered_) ++step_;
+    ++nca_n_[0];
+    if (nca_n_[0] == 1 || nca_n_[0] - nca_logged_ >= 1000) {
+        nca_logged_ = nca_n_[0];
+        RAD_INFO("fn4 sched_ahead_all %d (lever NCA): %lld newcomers' first pieces issued ahead behind the step in flight; "
+                 "declined: form %lld, turn %lld, no-token step %lld, prefill %lld, room %lld, queue %lld, admit %lld, evict "
+                 "%lld, build %lld", sw, (long long)nca_n_[0], (long long)nca_n_[1], (long long)nca_n_[2],
+                 (long long)nca_n_[3], (long long)nca_n_[4], (long long)nca_n_[5], (long long)nca_n_[6], (long long)nca_n_[7],
+                 (long long)nca_n_[8], (long long)nca_n_[9]);
+    }
+    return b;
+}
+
 const RadBatch* Scheduler::step_next_locked() {
     if (!step_open_ || next_open_ || plan_.e.empty()) return nullptr;
     /* An admission is a decision about the pool and the queue that the full step makes -- unless lever CBH holds every
@@ -5523,6 +5756,9 @@ const RadBatch* Scheduler::step_next_locked() {
     bool cbh_ahead = false;
     int64_t cbh_t = 0;
     if (!waiting_.empty()) {
+        /* lever NCA (fn4 sched_ahead_all bit 2): the step step() would plan after the commit -- a newcomer's first lone
+         * piece -- planned now and issued behind this one; unset (or declined) = today's rule */
+        if (cbh_ms_ <= 0 && nca_capable_ && (fn4::sched_ahead_all() & 2)) return nca_ahead_locked();
         if (cbh_ms_ <= 0) return nullptr;
         cbh_t = cbh_now();
         if (cbh_decide(cbh_t) != kCbhHold) return nullptr;
@@ -5543,7 +5779,7 @@ const RadBatch* Scheduler::step_next_locked() {
      * step after step, while every other decoder waits (agx21: 105 runs after the same slot's lone piece, 6,804 one-sequence
      * steps, 82 s of 1,730; agx20 166 runs, 150 s; the longest 1,487 steps). With the switch such a step is planned in full
      * (the decode rows' turn takes every decoder). */
-    if (fn4::sched_ahead_all() > 0 && ahead_leaves_out()) {
+    if ((fn4::sched_ahead_all() & 1) && ahead_leaves_out()) {   /* bit 1 (lever NCA took bits 2 / 4) */
         if (aha_n_++ % 4096 == 0)
             RAD_INFO("fn4 sched_ahead_all: the step in flight leaves a decoding sequence out -- the next one planned in full "
                      "instead of issued ahead (%lld so far)", (long long)aha_n_);
@@ -5658,6 +5894,26 @@ void Scheduler::promote_next() {
     draft_cycle();
     std::swap(plan_, plan_next_);
     plan_next_.reset();
+    /* lever NCA: a newcomer's lone piece, planned as step() plans it (its entry, counts and request state were set then):
+     * open it as step() leaves its step -- no decode-step counts, no draft window */
+    if (nca_next_) {
+        nca_next_ = false;
+        bi6_plan_lone_ = false;
+        step_prefill_tok_ = 0;
+        step_decode_tok_  = 0;
+        for (size_t i = 0; i < plan_.e.size(); ++i) {
+            SchedReq& s = *reqs_[(size_t)plan_.e[i].slot];
+            s.entry      = (int32_t)i;
+            s.entry_next = -1;
+            s.sched_tokens = plan_.e[i].n_tokens;
+        }
+        step_start_ = std::chrono::steady_clock::now();
+        if (!next_numbered_) ++step_;
+        next_numbered_ = false;
+        step_open_ = true;
+        next_open_ = false;
+        return;
+    }
     bi6_plan_lone_ = false;   /* a step issued ahead is never a lone step */
     step_prefill_tok_ = 0;
     step_decode_tok_  = 0;

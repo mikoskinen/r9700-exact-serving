@@ -1028,7 +1028,12 @@
  *                   in-flight step's sequences only; where that step left a DECODING sequence out (BI chunking 5's lone step
  *                   for another request's last piece: that request then decoded ALONE step after step while every other decoder
  *                   waited -- agx21 105 runs, 6,804 one-sequence steps, 82 s), 1 plans the next step in full instead of issuing
- *                   it ahead. Which steps carry which rows changes, never a row's arithmetic. 0 today, 1 on
+ *                   it ahead. Which steps carry which rows changes, never a row's arithmetic. 0 today, 1 on. Bit 2 (lever NCA,
+ *                   qwen-port/prefill-1130 qnewc): under BI chunking 5 a waiting newcomer's first lone piece -- the step step()
+ *                   plans once the step in flight commits -- planned during that step and issued right behind it (the cards
+ *                   no longer wait for the commit, the drafter's tail and the admission walk: q5m1s 14.4 ms p50 a new prompt);
+ *                   declined where the commit could change that plan; bit 4 lets its admission evict from the prefix cache
+ *                   (unset: an admission that would evict waits for the commit, as today). 3 = AHA + NCA
  *                                                                                                  RADIANCE_SCHED_AHEAD_ALL
  *   sched_bi_ride   scheduler (qfn-on-ds lever TLR, Qwen loop round 60, QUEUE Q120): under BI chunking 5 every prefill piece takes
  *                   a lone step and the decode rows the step after it; with N > 0 a running prompt whose alone piece (the piece
@@ -1193,7 +1198,8 @@ int  draft_dmask();                           /* lever DLM: the scheduler's mask
 int  aql_chi();                               /* lever CHI: chained records play without the packet fences under IKA */
 int  draft_uni();                             /* Q33: one draft depth a step (cap_rows' cut at every start) */
 int  sched_bi_srpt();                         /* lever SRB (round 58): 0 off, 1 fewest rows left first, N >= 2 + an N-ms age bound */
-int  sched_ahead_all();                       /* lever AHA (round 59): 1 = a step that would leave a decoder out is planned in full */
+int  sched_ahead_all();                       /* lever AHA (round 59): bit 1 = a step that would leave a decoder out is planned in
+                                               * full; lever NCA (qnewc): bit 2 = a newcomer's first piece issued ahead, bit 4 = + evict */
 int  sched_bi_ride();                         /* lever TLR (round 60): N > 0 = a prompt's last piece of at most N rows rides BI5's decode turn */
 int  aql_waitk();                             /* lever WAITK in process (round 64): 0 off, 1 event waits, 2 + ride waits; start = RADIANCE_AQL_WAITK */
 int  core_form();                             /* qwen-amd decode-fusion lane: the core's decode-step forms (bit 1 fix TC-a); 0 = today */

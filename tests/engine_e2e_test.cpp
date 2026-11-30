@@ -2042,6 +2042,63 @@ TEST(concurrent_requests_return_what_each_returns_alone) {
     }
 }
 
+/* qwen-port/prefill-1130 qnewc lever NCA (fn4 sched_ahead_all bit 2) end to end on the hybrid model, the step loop issuing ahead
+ * (no speculation: the container has no draft head): under BI chunking 5, requests that arrive while others decode get their first lone piece planned during the
+ * step in flight and issued behind it (Engine::issue_ahead: no device row advanced, fresh states cleared and the hit restored
+ * before its release, its sampler after the commit) -- each returns what it returns alone, prefix cache on (a repeated head
+ * resumes at its snapshot) and off; the log names the lever's count. Control: sched_ahead_all 1 (AHA alone) prints no NCA line. */
+TEST(qnewc_nca_newcomers_issued_ahead_return_what_each_returns_alone) {
+    REQUIRE(world().ok);
+    std::vector<std::vector<int32_t>> prompts;
+    for (uint64_t i = 0; i < 6; ++i) prompts.push_back(prompt_ids(900 + i, 90 + 53 * i));
+    /* the last two repeat the first's head (a prefix hit with the cache on) */
+    for (int i = 4; i < 6; ++i)
+        for (size_t k = 0; k < 64 && k < prompts[0].size() && k < prompts[(size_t)i].size(); ++k)
+            prompts[(size_t)i][k] = prompts[0][k];
+    std::vector<std::vector<int32_t>> alone;
+    {
+        Server s;
+        REQUIRE(s.start(world().qwen35, kPlain));
+        for (const auto& p : prompts) alone.push_back(tokens_of(post(s.port, "/completion", completion(p, 40))));
+        CHECK_EQ(s.stop(), 0);
+    }
+    for (const char* sw : { "1", "3" })
+        for (const bool pc : { false, true }) {
+            Server s;
+            /* no draft head in this container: speculation would be prompt lookup, under which nothing is issued ahead */
+            std::vector<std::string> args = { "--num-speculative-tokens", "0", "--max-num-seqs", "6",
+                                              "--checkpoint-interval", "64", "--prefill-span", "2",
+                                              "--max-num-batched-tokens", "128", "--prefill-interleave", "0" };   /* as served */
+            if (!pc) args.push_back("--no-prefix-cache");
+            REQUIRE(s.start(world().qwen35, args,
+                            { "RADIANCE_SCHED_BI_CHUNK=5", std::string("RADIANCE_SCHED_AHEAD_ALL=") + sw, "RADIANCE_LOG=info" }));
+            Call calls[6];
+            REQUIRE(calls[0].send(s.port, "POST", "/completion", completion(prompts[0], 40).dump()));
+            for (int i = 1; i < 6; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                REQUIRE(calls[i].send(s.port, "POST", "/completion", completion(prompts[(size_t)i], 40).dump()));
+            }
+            for (int i = 0; i < 6; ++i) {
+                std::string body;
+                CHECK_EQ(calls[i].read(&body), 200);
+                const std::vector<int32_t> t = tokens_of(json::parse(body, nullptr, false));
+                CHECK_EQ(t.size(), (size_t)40);
+                if (t != alone[(size_t)i])
+                    fprintf(stderr, "    sched_ahead_all %s prefix cache %d prompt %d\n    alone    %s\n    together %s\n", sw,
+                            (int)pc, i, show(alone[(size_t)i]).c_str(), show(t).c_str());
+                CHECK(t == alone[(size_t)i]);
+            }
+            CHECK_EQ(s.stop(), 0);
+            const std::string log = s.output();
+            const size_t a = log.find("(lever NCA)"), z = log.find("lever NCA at the stop");
+            fprintf(stderr, "    sched_ahead_all %s prefix cache %d: %s\n      %s\n", sw, (int)pc,
+                    a == std::string::npos ? "no NCA line" : log.substr(a, log.find('\n', a) - a).c_str(),
+                    z == std::string::npos ? "-" : log.substr(z, log.find('\n', z) - z).c_str());
+            if (std::string(sw) == "3") CHECK(a != std::string::npos);
+            else                        CHECK(a == std::string::npos);
+        }
+}
+
 /* qfn-on-ds Q92 (FINDINGS F78): lever AGR (RADIANCE_SCHED_ADMIT_GATE=3) and the step-host timer (RADIANCE_LOG_STEP_HOST=0, a line every
  * step) on a hybrid model with the prefix cache on: four prompts at once return what each returns alone (admission order only, no byte),
  * the start line names the switch, and every planned step prints its host split with the scheduler's part and AGR's counters. */

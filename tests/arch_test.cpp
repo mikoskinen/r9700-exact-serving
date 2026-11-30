@@ -14220,6 +14220,117 @@ TEST(flashnext_tip_stages_every_state_row_between_its_ops_two_launches) {
     unsetenv("RADIANCE_FN4_TIP");
 }
 
+/* qwen-port/prefill-1130 qnewc lever TMG (sched_tail_inner 5): lever TIP's inside snapshot in a ONE-PASS prefill step (T <= the
+ * pass rows: step_serial, or step_serial_sp's SP-serial parts) at a 64-aligned row -- a follow-up resumed in its cold last
+ * piece runs the rest of it as one step with its tail inside. Every state op -- each delta-net layer's convolution, solve and
+ * scan, the PLE's ids and convolution -- runs [0, row) and [row, T) in two launches with its state rows staged exactly once
+ * BETWEEN them; every other issue is the control's (no row). 402 rows at 102,400 (row 256: the served shape, 146 rows after
+ * it) and 1,024 rows (row 512), serial and SP-serial. Negative control: a row off the 64-row grid fails the step (lever TIP). */
+TEST(flashnext_tmg_one_pass_step_stages_every_state_row_between_its_ops_two_launches) {
+    setenv("RADIANCE_FN4_TIP", "1", 1);
+    setenv("RADIANCE_FN4_SPHC", "1", 1);
+    setenv("RADIANCE_FN4_P2X", "1", 1);
+    setenv("RADIANCE_FN4_GATHER_INV", "1", 1);
+    setenv("RADIANCE_FN4_SPSERIAL", "1", 1);
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    int n_cases = 0;
+    for (const auto& tr : std::vector<std::pair<int64_t, int64_t>>{ { 402, 256 }, { 1024, 512 } }) {
+        std::map<std::pair<std::string, int64_t>, int64_t> ctl_sps[2];
+        for (int sps : { 0, 1 }) {
+            const int64_t T = tr.first, row = tr.second;
+            std::map<std::pair<std::string, int64_t>, int64_t>& ctl = ctl_sps[sps];
+            for (int arm : { 0, 1, 2 }) {   /* 0: no row; 1: the 64-aligned row; 2: a row off the 64 grid (refused) */
+                const int rank = 1;
+                RadBuilder b;
+                b.encs = { { "draft_head", u2_head() } };
+                RadBuildCtx ctx = q4_ctx(rank, 4);
+                ctx.max_tok = 8192;
+                ctx.max_mixed_tok = 2048;
+                REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, &meta, &ctx); }), RAD_OK);
+                qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[rank];
+                REQUIRE(m.pipe_on);
+                REQUIRE(T <= m.pass_rows);   /* one pass: not pipelined */
+                qwen4exp_fp8::fn4_sp_flag().store(2);
+                qwen4exp_fp8::fn4_pair_flag().store(1);
+                qwen4exp_fp8::fn4_hcbi_flag().store(5);
+                qwen4exp_fp8::fn4_spser_flag().store(sps);
+                qwen4exp_fp8::fn4_sproute_flag().store(512 | 8192);
+                tipt::st.clear();
+                if (arm) CHECK_EQ(qwen4exp_fp8::tip_set(rank, arm == 1 ? row : row + 44, &tipt::cb, nullptr), 1);
+                const auto pf = kit(b, {}, { (int)T }, 102400);
+                pf->b.positions_h = pf->pos.data();
+                const auto v = run_passes(b, qwen4exp_fp8::step, { pf.get() }, rank, 4);
+                CHECK_EQ(qwen4exp_fp8::tip_set(rank, 0, nullptr, nullptr), 1);
+                qwen4exp_fp8::fn4_sproute_flag().store(0);
+                qwen4exp_fp8::fn4_spser_flag().store(0);
+                qwen4exp_fp8::fn4_hcbi_flag().store(0);
+                qwen4exp_fp8::fn4_pair_flag().store(0);
+                qwen4exp_fp8::fn4_sp_flag().store(0);
+                rad_dev_free(m.pipe_cu_h, RAD_MEM_HOST_PINNED);
+                m.pipe_cu_h = nullptr;
+                m.pipe_cu_tried = false;
+                const RadCtx& c = *v[0];
+                if (arm == 2) {                               /* the negative control */
+                    CHECK(!c.step_fail.empty());
+                    CHECK(c.step_fail.find("lever TIP") != std::string::npos);
+                    CHECK(tipt::st.empty());
+                    continue;
+                }
+                CHECK_PASSES(b, v);
+                CHECK(c.step_fail.empty());
+                int64_t n_gdn = 0;
+                for (const auto& l : m.layers) n_gdn += l.full ? 0 : 1;
+                REQUIRE(n_gdn > 0);
+                auto opname = [&](size_t i) { const RecOp* o = b.op_of(c.issues[i].op); return o ? o->op : std::string("?"); };
+                static const char* kState[] = { "gdn_conv_prep", "gdn_kkt_solve", "gdn_chunk_scan", "ngram_ids", "ple_conv" };
+                auto state_op = [&](const std::string& o) { for (const char* k : kState) if (o == k) return true; return false; };
+                std::map<std::pair<std::string, int64_t>, int64_t> other;
+                int64_t at_row = 0, at_rest = 0;
+                for (size_t i = 0; i < c.issues.size(); ++i) {
+                    const std::string o = opname(i);
+                    if (state_op(o)) { at_row += c.issues[i].n == row; at_rest += c.issues[i].n == T - row; continue; }
+                    ++other[{ o, c.issues[i].n }];
+                }
+                if (arm == 0) {
+                    CHECK(tipt::st.empty());
+                    ctl = other;
+                    continue;
+                }
+                CHECK(other == ctl);                           /* nothing but the state ops changed */
+                const int64_t want = 2 * n_gdn + (m.ple_layer >= 0 ? 2 : 0);
+                CHECK_EQ((int64_t)tipt::st.size(), want);
+                std::map<std::pair<int, int>, int> seen;
+                for (const tipt::St& s : tipt::st) {
+                    ++seen[{ s.group, s.layer }];
+                    REQUIRE(s.at > 0 && s.at < c.issues.size());
+                    const std::string before = opname(s.at - 1);
+                    const bool gdn = s.group == (int)m.kv_state || s.group == (int)m.kv_conv;
+                    if (gdn) CHECK_EQ(before, std::string("gdn_chunk_scan"));
+                    else CHECK(before == "ngram_ids" || before == "ple_conv");
+                    CHECK_EQ(c.issues[s.at - 1].n, row);       /* the first launch, [0, row) */
+                    size_t j = s.at;
+                    while (j < c.issues.size() && opname(j) != (gdn ? std::string("gdn_conv_prep") : before)) ++j;
+                    REQUIRE(j < c.issues.size());
+                    CHECK_EQ(c.issues[j].n, T - row);          /* the next of its kind: the second launch, [row, T) */
+                }
+                for (const auto& kv : seen) CHECK_EQ(kv.second, 1);
+                CHECK(at_row >= 3 * n_gdn);
+                CHECK(at_rest >= 3 * n_gdn);
+                ++n_cases;
+            }
+        }
+        CHECK(!ctl_sps[0].empty());
+        CHECK(ctl_sps[0] != ctl_sps[1]);   /* the SP-serial form ran at sp_serial 1 (its own issue list) */
+    }
+    CHECK_EQ(n_cases, 4);
+    unsetenv("RADIANCE_FN4_SPSERIAL");
+    unsetenv("RADIANCE_FN4_SPHC");
+    unsetenv("RADIANCE_FN4_P2X");
+    unsetenv("RADIANCE_FN4_GATHER_INV");
+    unsetenv("RADIANCE_FN4_TIP");
+}
+
 /* QUEUE Q167 (Qwen loop round 86; FINDINGS DEV note 17:51: M7 arm B stopped at its first snapshot row, 'lever TIP: no pinned /
  * device memory for the snapshot row's bounds'): under RADIANCE_FN4_TIP_DECL=1 the bounds live in the declared b_pipe_cu (16
  * words, theirs [8, 13)), so a TIP step runs on a card that refuses every device allocation after bring-up, and it issues

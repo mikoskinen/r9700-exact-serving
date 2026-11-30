@@ -105,6 +105,9 @@ int qwen_hi(int i) {
          : i == kHcRf ? 4096   /* lever HRF (Qwen loop round 44): the row floor of the HXS read's one-launch form, 0 off */
          : i == kSchedBiSrpt ? 600000   /* lever SRB (Qwen loop round 58): 1 on, N >= 2 on with an N-ms age bound */
          : i == kSchedBiRide ? 65536    /* lever TLR (Qwen loop round 60): the most rows a prompt's last piece rides BI5's decode turn with */
+         : i == kSchedAheadAll ? 7      /* bit 1 lever AHA (round 59); bit 2 lever NCA (prefill-1130 qnewc): a newcomer's first lone
+                                         * piece planned during the step in flight and issued behind it; bit 4: NCA's admission may
+                                         * evict from the prefix cache as the walk after the commit may */
          : i == kAqlWaitk ? 2           /* lever WAITK in process (Qwen loop round 64): 0 off, 1 event waits, 2 + ride waits */
          : i == kMoeSdf ? 7             /* lever SDF 1 (Qwen loop round 64); + 2 lever SXL, + 4 lever SAF (round 101: the shared arm on lane 1 / first) */
          : i == kPfHide ? 255           /* lever PFH (Qwen loop rounds 69 / 70): bit 1 WLR, bit 2 RSE, bit 4 RFP, bit 8 MXA; bit 16 OMS (round 93); bit 32 GTO (round 94); bits 64 / 128 DECODE probe DLA (round 97) */
@@ -1681,14 +1684,17 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         return true;
     }
     if (i == kSchedTailInner) {    /* lever TI (ds41-pf2): the scheduler's, read at every step it plans */
-        if (v < 0 || v > 4) {
+        if (v < 0 || v > 5) {
             if (err) *err = "sched_tail_inner takes 0 (off: lever G's fine tail snapshot cuts the prompt's last chunk there), 1 "
                             "(the snapshot is taken inside the last chunk, which runs whole; needs a plugin serving "
                             "rad_ckpt_conv_src where the model keeps a CONV window), 2 (1, and under lever TIP at any piece "
                             "start of the chunk, not only its last) or 3 (2, and under lever TIP lever TIF: the fine tail inside the "
                             "LAST piece of a pipelined last chunk at any row of the grid; a short last piece cuts there; a last chunk "
                             "of one piece keeps the resume grid's own tail) or 4 (3, and every TIF point and off-grid resume point "
-                            "leaves MORE than 128 rows: the Qwen line's BI-wide forms run up to and including 128 rows; F71)";
+                            "leaves MORE than 128 rows: the Qwen line's BI-wide forms run up to and including 128 rows; F71) or "
+                            "5 (4, and lever TMG: under BI chunking 5 a follow-up resumed inside its cold last chunk's last piece "
+                            "runs the rest of it as one lone step with its TIF tail inside, staged by the plugin's one-pass TIP, "
+                            "instead of a lone piece cut at the tail and a rider)";
             return false;
         }
         return true;

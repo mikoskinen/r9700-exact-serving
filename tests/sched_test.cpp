@@ -900,6 +900,349 @@ TEST(qwen_round59_aha_no_step_issued_ahead_leaves_a_decoder_out_after_a_lone_ste
  * one ride a turn. Arms: 0 = today (every piece lone, nothing mixed); N = the last piece's rows (it rides beside d's row, the
  * others stay lone); N - 1 (NEGATIVE CONTROL: over N -> its lone step, counted as left); the same under arm TG256's grid 256 /
  * inner 4; chunking 6 with the switch on = 6's own plan (the switch acts only in BI5's turn). */
+/* qwen-port/prefill-1130 qnewc lever NCA (fn4 sched_ahead_all bit 2; HOST-CUTS-1130 item 3): under BI chunking 5 a waiting
+ * newcomer's FIRST lone piece is planned during the step in flight (step_next) and issued behind it -- the step step() plans
+ * for it once that step has committed. Loop as the engine's: step (or promote), a newcomer arrives while the step is in
+ * flight, step_next, commit, promote or step. Arms 1 (AHA, today) and 3 (AHA + NCA), SRB off and on (served 20000): the
+ * steps' plans -- every entry's sequence, kind, position, rows and snapshot row -- are the SAME list in both arms (only WHEN
+ * the piece is planned moves), NCA issued both newcomers' first pieces ahead, and none in arm 1. */
+TEST(qnewc_nca_a_newcomers_first_piece_issued_ahead_is_the_piece_step_plans_after_the_commit) {
+    std::string err;
+    int da[rad::fn4::kSwitches];
+    struct Rec {
+        uint64_t seq; bool pf; int32_t ctx, n, ck;
+        bool operator==(const Rec& o) const { return seq == o.seq && pf == o.pf && ctx == o.ctx && n == o.n && ck == o.ck; }
+    };
+    /* served: the served form's scheduler switches (q7b0 fn4-start.json: --prefix-resume exact, resume_cold 2, sched_tail_grid
+     * 256 / sched_tail_inner 4 at interval 256 -> tail grid 128 here, sched_bi_ride 1536) and a newcomer resuming at a hit */
+    auto run = [&](int sw, int srb, int served, int64_t* issued, int* via_next) {
+        CHECK(rad::fn4::request("sched_bi_chunk", 5, &err));
+        CHECK(rad::fn4::request("sched_ahead_all", sw, &err));
+        CHECK(rad::fn4::request("sched_bi_srpt", srb, &err));
+        CHECK(rad::fn4::request("sched_bi_ride", served ? 1536 : 0, &err));
+        CHECK(rad::fn4::request("resume_cold", served ? 2 : 0, &err));
+        CHECK(rad::fn4::request("sched_tail_grid", served ? 128 : 0, &err));
+        CHECK(rad::fn4::request("sched_tail_inner", served, &err));   /* 4 served; 5 with lever TMG */
+        rad::fn4::apply_pending(0, da);
+        std::vector<std::vector<Rec>> steps;
+        Fixture f;
+        f.build();                        /* interval 256, budget 512 */
+        f.cfg.prefill_span = 2;
+        f.cfg.prefix_exact = served > 0;
+        CHECK_OK(f.start());
+        f.sch.set_newcomer_ahead_capable(true);
+        if (served) {
+            f.sch.set_tail_inner_capable(true);
+            f.sch.set_tail_inner_pieces(true);
+        }
+        std::vector<uint64_t> no_hit;
+        auto mk = [&](int n, int mt, int base, bool hit = false) {
+            auto r = f.request(n, mt);
+            for (int i = 0; i < n; ++i) r->prompt[(size_t)i] = base + i;
+            r->ignore_eos = true;
+            r->speculation_fixed = true;
+            if (!hit) f.pc.attn_by[r->id] = 0;
+            return f.add(std::move(r));
+        };
+        mk(100, 400, 30000);
+        for (int k = 0; k < 3 && f.sch.step(); ++k) f.commit_plain();   /* d decodes */
+        if (served) {                     /* a cached conversation: a hit with a snapshot at 1,280 for the one that asks */
+            f.pc.seed(1600);
+            f.pc.lin = 1280;
+            f.pc.src = 3;
+        }
+        *via_next = 0;
+        if (!f.sch.step()) return steps;
+        for (int k = 0; k < 48; ++k) {
+            std::vector<Rec> rs;
+            for (const StepEntry& e : f.sch.plan().e) rs.push_back({ e.seq, e.is_prefill, e.ctx_len, e.n_tokens, e.ckpt_tok });
+            steps.push_back(rs);
+            if (k == 2) mk(700, 3, 40000);     /* arrive while the step is in flight */
+            if (k == 14) mk(300, 3, 50000);
+            if (k == 15) mk(200, 3, 60000);
+            if (served && k == 24) mk(1500, 3, 1000, true);   /* resumes at 1,280 */
+            const RadBatch* nb = f.sch.step_next();
+            const bool nca = nb && f.sch.next_is_newcomer();
+            if (nca) {
+                ++*via_next;
+                CHECK_EQ((int)f.sch.plan_next().e.size(), 1);
+                CHECK(f.sch.plan_next().e[0].is_prefill);
+                CHECK_EQ((int)nb->n_seq, 1);
+            }
+            f.commit_plain();
+            if (nb) f.sch.promote_next();
+            else if (!f.sch.step()) break;
+        }
+        *issued = f.sch.newcomer_ahead_count(0);
+        CHECK(rad::fn4::request("sched_ahead_all", 0, &err));
+        CHECK(rad::fn4::request("sched_bi_srpt", 0, &err));
+        CHECK(rad::fn4::request("sched_bi_chunk", 0, &err));
+        CHECK(rad::fn4::request("sched_bi_ride", 0, &err));
+        CHECK(rad::fn4::request("resume_cold", 0, &err));
+        CHECK(rad::fn4::request("sched_tail_grid", 0, &err));
+        CHECK(rad::fn4::request("sched_tail_inner", 0, &err));
+        rad::fn4::apply_pending(1, da);
+        return steps;
+    };
+    for (const int served : { 0, 4, 5 })
+        for (const int srb : { 0, 20000 }) {
+            int64_t i1 = -1, i3 = -1;
+            int n1 = -1, n3 = -1;
+            const auto a1 = run(1, srb, served, &i1, &n1);
+            const auto a3 = run(3, srb, served, &i3, &n3);
+            REQUIRE(a1.size() >= 40);
+            CHECK(a1 == a3);                   /* the same steps, the same rows and snapshot rows: issue order only */
+            CHECK_EQ(i1, (int64_t)0);
+            CHECK_EQ(n1, 0);
+            CHECK(i3 >= 2);                    /* newcomers' first pieces went ahead */
+            CHECK_EQ((int64_t)n3, i3);
+            int resumed = 0;
+            for (const auto& st : a3)
+                for (const Rec& r : st) resumed += r.pf && r.ctx > 0 && r.ctx == 1280;
+            if (served) CHECK(resumed >= 1);   /* the hit's newcomer resumed at its snapshot */
+            fprintf(stderr, "qnewc NCA: served %d srb %d: %zu steps, %lld newcomers' first pieces ahead\n", (int)served, srb,
+                    a3.size(), (long long)i3);
+        }
+    CHECK(rad::fn4::request("sched_ahead_all", 8, &err) == false);   /* range 0..7 */
+    CHECK(rad::fn4::request("sched_ahead_all", 7, &err));
+    CHECK(rad::fn4::request("sched_ahead_all", 0, &err));
+    rad::fn4::apply_pending(1, da);
+}
+
+/* Lever NCA's declines: a step after which step() would plan otherwise is not anticipated (counted by reason, nothing changed):
+ * a running prompt mid-prefill (its piece goes first), the step in flight a lone piece with no token, the decode rows' turn
+ * next, no room before the commit, an admission that would evict from the prefix cache (bit 4 unset; with bit 4 it evicts
+ * and goes ahead), and an engine that cannot issue a prefill ahead (set_newcomer_ahead_capable false: no count at all). */
+TEST(qnewc_nca_declines_where_the_commit_could_change_the_plan) {
+    std::string err;
+    int da[rad::fn4::kSwitches];
+    auto setup = [&](int sw) {
+        CHECK(rad::fn4::request("sched_bi_chunk", 5, &err));
+        CHECK(rad::fn4::request("sched_ahead_all", sw, &err));
+        rad::fn4::apply_pending(0, da);
+    };
+    auto teardown = [&] {
+        CHECK(rad::fn4::request("sched_ahead_all", 0, &err));
+        CHECK(rad::fn4::request("sched_bi_chunk", 0, &err));
+        rad::fn4::apply_pending(1, da);
+    };
+    auto mk = [](Fixture& f, int n, int mt, int base) {
+        auto r = f.request(n, mt);
+        for (int i = 0; i < n; ++i) r->prompt[(size_t)i] = base + i;
+        r->ignore_eos = true;
+        r->speculation_fixed = true;
+        return f.add(std::move(r));
+    };
+    {   /* a running prompt mid-prefill: its next lone piece goes first (kNcaNoPrefill); a lone piece in flight (kNcaNoStep) */
+        setup(3);
+        Fixture f;
+        f.build();
+        f.cfg.prefill_span = 2;
+        CHECK_OK(f.start());
+        f.sch.set_newcomer_ahead_capable(true);
+        mk(f, 100, 400, 30000);
+        for (int k = 0; k < 3 && f.sch.step(); ++k) f.commit_plain();
+        const uint64_t c = mk(f, 1500, 3, 40000);
+        int64_t no_pf = 0, no_step = 0, no_turn = 0, ahead_mid = 0, ahead_after = 0;
+        REQUIRE(f.sch.step() != nullptr);     /* c's first lone piece (nothing in flight: step() plans it) */
+        for (int k = 0; k < 24; ++k) {
+            bool c_piece = false, c_last = false;
+            for (const StepEntry& e : f.sch.plan().e)
+                if (e.seq == c && e.is_prefill) { c_piece = !e.produces_token; c_last = e.produces_token; }
+            const Request* rc = f.sch.find(c);
+            const bool c_pf = rc && rc->n_computed < (int64_t)rc->prompt.size();
+            if (k == 0) mk(f, 300, 3, 50000);
+            int64_t b[10];
+            for (int i = 0; i < 10; ++i) b[i] = f.sch.newcomer_ahead_count(i);
+            const RadBatch* nb = f.sch.step_next();
+            const bool nca = nb && f.sch.next_is_newcomer();
+            /* a lone piece beside d is followed by the decode rows' turn: that reason is counted first */
+            if (c_piece) no_step += f.sch.newcomer_ahead_count(1 + 1) - b[2] + f.sch.newcomer_ahead_count(1 + 2) - b[3];
+            else if (c_last) no_turn += f.sch.newcomer_ahead_count(1 + 1) - b[2];
+            else if (c_pf) no_pf += f.sch.newcomer_ahead_count(1 + 3) - b[4];
+            if (nca) ++(c_pf && !c_last ? ahead_mid : ahead_after);
+            f.commit_plain();
+            if (nb) f.sch.promote_next();
+            else if (!f.sch.step()) break;
+        }
+        CHECK(no_pf > 0);                     /* a decode turn in flight, c's next piece waits: declined */
+        CHECK(no_step > 0);                   /* c's lone piece in flight (no token; the turn next): declined */
+        CHECK(no_turn > 0);                   /* c's last lone piece in flight beside d: the turn is next, declined */
+        CHECK_EQ(ahead_mid, (int64_t)0);      /* never while c is mid-prefill */
+        CHECK_EQ(ahead_after, (int64_t)1);    /* the newcomer's first piece goes ahead once c decodes */
+        teardown();
+    }
+    {   /* no room: max_seqs 1 with a decoder running (kNcaNoRoom) */
+        setup(3);
+        Fixture f;
+        f.build();
+        f.cfg.prefill_span = 2;
+        f.cfg.max_seqs = 1;
+        CHECK_OK(f.start());
+        f.sch.set_newcomer_ahead_capable(true);
+        mk(f, 100, 400, 30000);
+        for (int k = 0; k < 3 && f.sch.step(); ++k) f.commit_plain();
+        REQUIRE(f.sch.step() != nullptr);
+        mk(f, 300, 3, 50000);
+        CHECK(f.sch.step_next() == nullptr);
+        CHECK_EQ(f.sch.newcomer_ahead_count(1 + 4), (int64_t)1);
+        CHECK_EQ(f.sch.newcomer_ahead_count(0), (int64_t)0);
+        f.commit_plain();
+        teardown();
+    }
+    {   /* not capable: bit 2 acts as unset (no decline counted) */
+        setup(3);
+        Fixture f;
+        f.build();
+        f.cfg.prefill_span = 2;
+        CHECK_OK(f.start());
+        mk(f, 100, 400, 30000);
+        for (int k = 0; k < 3 && f.sch.step(); ++k) f.commit_plain();
+        REQUIRE(f.sch.step() != nullptr);
+        mk(f, 300, 3, 50000);
+        CHECK(f.sch.step_next() == nullptr);
+        int64_t any = 0;
+        for (int i = 0; i <= 9; ++i) any += f.sch.newcomer_ahead_count(i);
+        CHECK_EQ(any, (int64_t)0);
+        f.commit_plain();
+        teardown();
+    }
+    /* the room gate short by the cache's entries: bit 4 unset -> declined with no eviction (kNcaNoEvict), the full step after
+     * the commit evicts and admits; bit 4 -> evicted and issued ahead */
+    for (const int sw : { 3, 7 }) {
+        setup(sw);
+        Fixture f;
+        f.build(64, 64);                  /* 64 blocks of 16 = 1,024 tokens */
+        f.cfg.prefill_span = 2;
+        f.cfg.prefill_room_gate = true;
+        CHECK_OK(f.start());
+        f.sch.set_newcomer_ahead_capable(true);
+        const uint64_t d = mk(f, 100, 400, 30000);
+        for (int k = 0; k < 3 && f.sch.step(); ++k) f.commit_plain();
+        f.pc.seed(560);                   /* the cache holds 35 blocks */
+        f.pc.evict_grant = 100;
+        f.pc.evict_frees = true;
+        REQUIRE(f.sch.step() != nullptr);
+        auto rn = f.request(500, 3);
+        for (int i = 0; i < 500; ++i) rn->prompt[(size_t)i] = 50000 + i;
+        f.pc.attn_by[rn->id] = 0;         /* no hit: a fresh prompt */
+        f.pc.attn_by[d] = 0;
+        const uint64_t n = f.add(std::move(rn));
+        const int64_t ev0 = f.pc.evict_calls;
+        const RadBatch* nb = f.sch.step_next();
+        if (sw == 3) {
+            CHECK(nb == nullptr);
+            CHECK_EQ(f.sch.newcomer_ahead_count(1 + 7), (int64_t)1);
+            CHECK_EQ(f.pc.evict_calls, ev0);
+            f.commit_plain();
+            REQUIRE(f.sch.step() != nullptr);  /* today's full step: evicts, admits */
+            CHECK(f.pc.evict_calls > ev0);
+        } else {
+            CHECK(nb != nullptr);
+            CHECK(f.pc.evict_calls > ev0);
+            CHECK_EQ(f.sch.newcomer_ahead_count(0), (int64_t)1);
+            f.commit_plain();
+            f.sch.promote_next();
+        }
+        bool n_in = false;
+        for (const StepEntry& e : f.sch.plan().e) n_in = n_in || (e.seq == n && e.is_prefill && e.ctx_len == 0);
+        CHECK(n_in);
+        teardown();
+    }
+}
+
+/* qwen-port/prefill-1130 qnewc lever TMG (fn4 sched_tail_inner 5; HOST-CUTS-1130 item 5): a follow-up resumed inside its cold
+ * run's last chunk's LAST piece -- at the previous turn's TIP snapshot -- runs the rest of that piece as ONE lone step with its
+ * own TIF tail inside (the plugin's one-pass TIP stages it), not a lone piece cut at the tail plus a rider. Interval 512, grid
+ * 1,024 from 512 (1,536 / 2,560), tail grid 128, BI chunking 5. 2,450 tokens resumed at 2,048: under 4 (2,048 +256) (2,304 +146),
+ * under 5 (2,048 +402, snapshot at 2,304 inside); the cold run and a hit on the grid point (1,536: the pipelined last chunk,
+ * TIF's own inside tail) are the same under 4 and 5; beside a decoder with sched_bi_ride the 146-row last piece rides under 4
+ * and the merged piece takes its lone step under 5 (a piece with a snapshot inside never rides); without BI chunking 5 the
+ * switch acts as 4. */
+TEST(qnewc_tmg_a_follow_up_runs_the_rest_of_its_cold_last_piece_in_one_step_with_its_tail_inside) {
+    std::string err;
+    int da[rad::fn4::kSwitches];
+    struct Run { std::vector<std::pair<int64_t, int32_t>> pc; int64_t resumed = -1, inner = -1; int mixed = 0; };
+    auto go = [&](int ti, int bic, int64_t lin, int n, bool dec) {
+        CHECK(rad::fn4::request("resume_cold", 2, &err));
+        CHECK(rad::fn4::request("sched_tail_grid", 128, &err));
+        CHECK(rad::fn4::request("sched_tail_inner", ti, &err));
+        CHECK(rad::fn4::request("sched_bi_chunk", bic, &err));
+        CHECK(rad::fn4::request("sched_bi_ride", dec ? 1536 : 0, &err));
+        rad::fn4::apply_pending(0, da);
+        Fixture f;
+        f.build(8192, 64, 1024, 8192);    /* budget 1,024 */
+        f.cfg.checkpoint_interval = 512;
+        f.cfg.prefill_span = 2;
+        f.cfg.prefix_exact = true;
+        CHECK_OK(f.start());
+        f.sch.set_tail_inner_capable(true);
+        f.sch.set_tail_inner_pieces(true);
+        f.pc.interval = 512;
+        uint64_t d = 0;
+        if (dec) {
+            auto rd = f.request(100, 300);
+            for (int i = 0; i < 100; ++i) rd->prompt[(size_t)i] = 30000 + i;
+            rd->ignore_eos = true;
+            d = f.add(std::move(rd));
+            for (int k = 0; k < 3 && f.sch.step(); ++k) f.commit_plain();
+        }
+        if (lin > 0) {
+            f.pc.seed(n);
+            f.pc.lin = (int32_t)lin;
+            f.pc.src = 3;
+        }
+        const uint64_t a = f.submit(n, 2);
+        Run o;
+        for (int k = 0; k < 40 && f.sch.step(); ++k) {
+            bool has_d = false;
+            for (const StepEntry& e : f.sch.plan().e) has_d = has_d || (e.seq == d && !e.is_prefill);
+            for (const StepEntry& e : f.sch.plan().e)
+                if (e.seq == a && e.is_prefill) {
+                    if (o.resumed < 0) o.resumed = e.ctx_len;
+                    o.pc.push_back({ (int64_t)e.ctx_len, e.n_tokens });
+                    if (e.ckpt_tok >= 0 && e.ckpt_tok < e.n_tokens - 1) o.inner = e.ctx_len + e.ckpt_tok + 1;
+                    if (has_d) ++o.mixed;
+                }
+            f.commit_plain();
+        }
+        CHECK(rad::fn4::request("sched_bi_ride", 0, &err));
+        CHECK(rad::fn4::request("sched_bi_chunk", 0, &err));
+        CHECK(rad::fn4::request("sched_tail_inner", 0, &err));
+        CHECK(rad::fn4::request("sched_tail_grid", 0, &err));
+        CHECK(rad::fn4::request("resume_cold", 0, &err));
+        rad::fn4::apply_pending(1, da);
+        return o;
+    };
+    using PC = std::vector<std::pair<int64_t, int32_t>>;
+    const Run h4 = go(4, 5, 2048, 2450, false);
+    CHECK_EQ(h4.resumed, (int64_t)2048);
+    CHECK(h4.pc == (PC{ { 2048, 256 }, { 2304, 146 } }));   /* today: cut at the tail */
+    CHECK_EQ(h4.inner, (int64_t)-1);
+    const Run h5 = go(5, 5, 2048, 2450, false);
+    CHECK_EQ(h5.resumed, (int64_t)2048);
+    CHECK(h5.pc == (PC{ { 2048, 402 } }));                  /* one step, the tail inside */
+    CHECK_EQ(h5.inner, (int64_t)2304);
+    const Run c4 = go(4, 5, 0, 2450, false), c5 = go(5, 5, 0, 2450, false);
+    CHECK(!c4.pc.empty());
+    CHECK(c4.pc == c5.pc);                                  /* the cold run: unchanged */
+    CHECK_EQ(c4.inner, c5.inner);
+    const Run g4 = go(4, 5, 1536, 2450, false), g5 = go(5, 5, 1536, 2450, false);
+    CHECK_EQ(g4.resumed, (int64_t)1536);
+    CHECK(g4.pc == g5.pc);                                  /* a hit on the grid: TIF's own pipelined chunk */
+    CHECK_EQ(g5.inner, (int64_t)2304);
+    const Run d4 = go(4, 5, 2048, 2450, true), d5 = go(5, 5, 2048, 2450, true);
+    CHECK(d4.pc == h4.pc);
+    CHECK_EQ(d4.mixed, 1);                                  /* the 146-row last piece rode the decode turn */
+    CHECK(d5.pc == h5.pc);
+    CHECK_EQ(d5.mixed, 0);                                  /* the merged piece is a lone step */
+    CHECK_EQ(d5.inner, (int64_t)2304);
+    const Run x5 = go(5, 0, 2048, 2450, false), x4 = go(4, 0, 2048, 2450, false);
+    CHECK(x5.pc == x4.pc);                                  /* not BI chunking 5: as 4 */
+    CHECK_EQ(x5.inner, x4.inner);
+    CHECK(rad::fn4::request("sched_tail_inner", 6, &err) == false);   /* range 0..5 */
+}
+
 TEST(qwen_round60_tlr_a_prompts_last_piece_rides_bi5s_decode_turn) {
     std::string err;
     int da[rad::fn4::kSwitches];
@@ -1727,7 +2070,8 @@ TEST(lever_gpf_tail_inner_2_and_resume_cold_3_take_any_piece_start) {
     CHECK_EQ(h3m.resumed, (int64_t)1024);
     const Run s1 = go(2, 3, 0, 1556);                      /* tail on the chunk start: nothing inside */
     CHECK_EQ(s1.inner, (int64_t)-1);
-    CHECK(rad::fn4::request("sched_tail_inner", 5, &err) == false);   /* range 0..4 (3: lever TIF, round 23; 4: F71, round 26) */
+    CHECK(rad::fn4::request("sched_tail_inner", 6, &err) == false);   /* range 0..5 (3: lever TIF, round 23; 4: F71, round 26;
+                                                                       * 5: lever TMG, prefill-1130 qnewc) */
     CHECK(rad::fn4::request("sched_tail_inner", 0, &err));
     CHECK(rad::fn4::request("sched_tail_grid", 0, &err));
     CHECK(rad::fn4::request("resume_cold", 0, &err));

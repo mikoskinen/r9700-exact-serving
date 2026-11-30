@@ -1001,6 +1001,8 @@ private:
      * room of the step being planned, set around bi_chunk_plan / bypass_piece's plan_chunk; unbounded elsewhere, where
      * plan_chunk's own budget is the room). */
     int           tail_inner_sw_ = 0;
+    /* lever TMG (sched_tail_inner 5): a resumed follow-up's one-pass rest of its cold last piece takes its tail inside */
+    bool          tmg_inside(int64_t n_computed, int64_t n_target, int64_t tail, int64_t fine) const;
     bool          tail_inner_ok_ = false;
     bool          tail_inner_pieces_ = false;   /* lever TIP: inside snapshots only at a piece start */
     int64_t       ti_limit_ = INT64_MAX;
@@ -1080,7 +1082,27 @@ private:
     std::function<int64_t()> srb_clock_;
     int64_t       srb_logged_ = 0;
     int           pcr_sel_ = 0;   /* qfn-on-ds lever PCR: RADIANCE_PC_KEEP / 4 (the publish trim's reserve; 0 = a quarter, today) */
-    void          srb_choose(bool admit_possible, int v, int32_t& lone_slot);
+    /* `ahead` (lever NCA): the choice step() makes once the step in flight has committed -- a running prompt whose LAST piece
+     * that step carries decodes by then and is no candidate (false = today's call, unchanged) */
+    void          srb_choose(bool admit_possible, int v, int32_t& lone_slot, bool ahead = false);
+    /* qfn-on-ds lever NCA (fn4 sched_ahead_all bit 2; qwen-port/prefill-1130 qnewc, HOST-CUTS-1130 item 3): under BI chunking 5
+     * a waiting newcomer's FIRST lone piece -- exactly the step step() plans for it once the step in flight has committed:
+     * the same SRB choice, the same admit_one, the same piece -- planned while that step runs and issued right behind it
+     * (step_next), so the cards do not wait for the commit, the drafter's tail and the admission walk (q5m1s: 14.4 ms p50 /
+     * 19.8 mean a new prompt, 887 a 20-min window). Declined (step() plans it after the commit, as today) wherever that
+     * step could plan otherwise or differently: a running prompt mid-prefill, the decode rows' turn next, a full engine, a
+     * preempted / kept / media / embedding request in front, another chunking or lane set, the co-batch hold, and -- unless
+     * bit 4 -- an admission that would evict from the prefix cache (the walk after the commit may not need to). Only WHEN
+     * the piece is issued changes. nca_ahead_locked() returns the batch (nullptr: declined, counted by reason). */
+    const RadBatch* nca_ahead_locked();
+    const RadBatch* nca_no(int why);
+    bool          nca_capable_ = false;   /* set by the engine: a step loop that can issue a prefill step ahead */
+    bool          nca_next_ = false;      /* plan_next_ is a newcomer's lone piece (promote_next / the engine read it) */
+    bool          nca_noevict_ = false;   /* pc_evict gives nothing back while a newcomer is admitted ahead (bit 4 unset) */
+    static constexpr int kNcaWhy = 9;
+    int64_t       nca_n_[kNcaWhy + 1] = {};   /* [0] issued, [1 + why] declined by reason (nca_no) */
+    int64_t       nca_evict_blocked_ = 0;     /* pc_evict calls nca_noevict_ refused (all time) */
+    int64_t       nca_logged_ = 0;
 public:
     void          set_srb_clock(std::function<int64_t()> now_us) { srb_clock_ = std::move(now_us); }
 private:
@@ -1132,6 +1154,15 @@ public:
     const int64_t* preempt_keep_counts() const { return pk_n_; }
     const int64_t* keep_reclaim_counts() const { return kr_n_; }
     int64_t ahead_all_count() const { return aha_n_; }
+    /* lever NCA: [0] newcomers' first pieces issued ahead, [1 + why] declined (scheduler.cpp kNca*) */
+    int64_t newcomer_ahead_count(int i) const { return i >= 0 && i <= kNcaWhy ? nca_n_[i] : 0; }
+    /* lever NCA: the engine's step loop issues a prefill step ahead (no pipeline link, lane set, block drafter, embedding
+     * program, scored-row harness); without it sched_ahead_all bit 2 acts as unset */
+    void    set_newcomer_ahead_capable(bool ok) { std::lock_guard<std::mutex> lk(mu_); nca_capable_ = ok; }
+    /* lever NCA: the step issued ahead (open until promote_next) is a newcomer's lone piece; plan_next() is its plan (the
+     * engine restores its prefix hit and clears its fresh states before releasing it, and lever TIP names its row from it) */
+    bool    next_is_newcomer() const { std::lock_guard<std::mutex> lk(mu_); return next_open_ && nca_next_; }
+    const StepPlan& plan_next() const { return plan_next_; }
     /* lever TLR: [0] last pieces that rode a BI5 decode turn, [1] last pieces a turn left to their lone step */
     int64_t tail_ride_count(int k) const { return k == 0 || k == 1 ? tlr_n_[k] : 0; }
     /* IDEAS lever KPC: 0 = BI5 decode turns deferred for a lone piece, 1 = turns taken under k >= 2 */
