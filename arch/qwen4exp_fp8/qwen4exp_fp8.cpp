@@ -323,6 +323,10 @@ struct Model {
     bool      oms_noted = false;      /* lever OMS (pf_hide bit 16, round 93) said once */
     int       pair_noted = 0;   /* fn4 P2x: the mode last noted (taken), -1 refused noted; P2S: 1000 (mode + 1) + layers paired */
     int       p2x_noted = 0;    /* qwen-amd lever P2M: the K = 2 form's note, 1000 (mode + 1) + layers in one routed pass */
+    /* qwen-amd lever P4J (30.11.2026): RADIANCE_FN4_P4X=1 at start declared the MoE FOUR pieces tall (moecfg.rows = 4 pass_rows),
+     * so moe_pair 4 runs a pipelined hc_sp 2 step's pieces in joint routed passes of up to four (the MXF engine's blocks) */
+    bool      p4x = false;
+    int64_t   p4j_noted = -1;   /* the P4J step note: 100000 K + 100 layers joined + passes a layer, once a change */
     /* Whether the deployment spans (RadBuildCtx::max_mixed_tok below a max_tok wider than a MoE
      * pass): a step wider than a pass is then one sequence, the connections read it a pass at a
      * time and the indexer scores it in windows. `pipe_on` adds ranks whose blocks issue their own
@@ -1404,8 +1408,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          * `rows * top_k`, so a smaller max_tok lowers it. */
         mc.rows        = g.max_tok < 2048 ? g.max_tok : 2048;
         m.pass_rows    = mc.rows;
+        /* qwen-amd lever P4J: RADIANCE_FN4_P4X=1 -- the expert buffers FOUR pieces tall (the pieces as before; P2S's pairs fit
+         * as well), where a step can hold four pieces; else fn4 P2x: two pieces tall */
+        m.p4x = fn4_env_on("RADIANCE_FN4_P4X") && g.max_tok >= 4 * mc.rows;
+        if (m.p4x) mc.rows = 4 * mc.rows;
         /* fn4 P2x: the expert buffers two pieces tall (the pieces as before) */
-        if (fn4_env_on("RADIANCE_FN4_P2X") && g.max_tok >= 2 * mc.rows) mc.rows = 2 * mc.rows;
+        else if (fn4_env_on("RADIANCE_FN4_P2X") && g.max_tok >= 2 * mc.rows) mc.rows = 2 * mc.rows;
         if (mc.n_expert <= 0 || mc.top_k <= 0 || mc.top_k > mc.n_expert) {
             fprintf(stderr, "radiance: qwen4exp: the container describes %lld expert(s) with "
                             "top_k %lld\n", (long long)mc.n_expert, (long long)mc.top_k);
@@ -2387,6 +2395,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         fprintf(stderr, "radiance: qwen4exp: P2S: a joint routed pass of two %lld-row pieces (MoE rows %lld): %s\n",
                 (long long)m.pass_rows, (long long)m.moecfg.rows, why ? why : "allowed");
     }
+    /* qwen-amd lever P4J: with the four-piece buffers declared, whether layer 0's MoE takes a joint pass of four pieces (moe_pair 4) */
+    if (fn4_env_on("RADIANCE_FN4_P4X") && g.rank == 0 && !m.layers.empty() && m.pass_rows > 0) {
+        const char* why = m.p4x ? m.layers[(size_t)m.lr_first].mlp.join_why(4 * m.pass_rows, m.pass_rows)
+                                : "max_tok below four pieces (the MoE stays declared as before)";
+        fprintf(stderr, "radiance: qwen4exp: P4J: a joint routed pass of four %lld-row pieces (MoE rows %lld; moe_pair 4 takes it): %s\n",
+                (long long)m.pass_rows, (long long)m.moecfg.rows, why ? why : "allowed");
+    }
 
     /* fn4 SP-hc (test builds): declared only on request, at four ranks under the pipelined prefill. */
     /* fn4 KVCAP C1: the wide stream's all-gather bounded by the rows one launch carries (Model::sp_agh_rows) */
@@ -3338,6 +3353,14 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
     const bool pair_sp = pmode > 0 && m.sp_on && g.world == 4 && fn4_sp_flag().load(std::memory_order_relaxed) == 2 &&
                          K >= 2 && (K % 2 == 0 || psp_k) && (pmode == 3 || m.moecfg.rows >= 2 * R);
     const bool pair_on = pmode > 0 && pmode < 3 && !pair_sp && K == 2 && m.moecfg.rows >= T;
+    /* qwen-amd lever P4J (30.11.2026): moe_pair 4 where RADIANCE_FN4_P4X=1 declared the MoE four pieces tall -- in the P2S order
+     * (pair_sp) a layer whose MoE block takes the group form (MoeFP8::join_ok: the MXF engine's blocks) runs the step's pieces in
+     * joint routed passes of up to J pieces (an 8,192-row step's four 2,048-row pieces in ONE pass); a layer whose block cannot
+     * join runs moe_pair 1's pairs (pair_ok), else today's order. pmx: the mode the P2S branch reads (P4J's pairs are moe_pair 1's;
+     * moe_pair 4's own tail rule applies only without P4X). */
+    const bool p4j = pmode == 4 && m.p4x;
+    const int pmx = p4j ? 1 : pmode;
+    const int64_t J = p4j ? std::min<int64_t>(MoeFP8::kMoeJoinMax, m.moecfg.rows / R) : 2;
     /* fn4 SP-hc: sp, the real sequence-parallel residual (reduce-scatter, the connections on this rank's quarter, the
      * all-gather and the codes redone); spp, the speed probe (the quarter only, all-reduces kept, wrong output). A
      * piece takes SP when it has kSpMinRows rows; its quarter is the reduce-scatter's shard: q = ceil(rn / world),
@@ -3596,6 +3619,9 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
     /* qfn-on-ds P2S note (F50): the layers that take the pairs in this step, and the first that does not with its reason */
     int p2s_n = 0;
     int p2x_n = 0;   /* qwen-amd lever P2M: the K = 2 form's layers whose two pieces share one routed pass (step note below) */
+    int p4j_n = 0;   /* qwen-amd lever P4J: the layers whose pieces ran in joint groups, and the first that did not with its reason */
+    int64_t p4j_no = -1;
+    const char* p4j_why = nullptr;
     int64_t p2s_no = -1;
     const char* p2s_why = nullptr;
     for (int64_t li = 0; li < n; ++li) {
@@ -3615,10 +3641,27 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         uint32_t mk = 0;
         /* qfn-on-ds P2S (QUEUE Q38): this layer runs the hc_sp 2 order with paired routed passes -- every piece SP and full,
          * not under SP-route (sp_route bit 1), and the MoE block's forms allow a joint pass (modes 1 / 2) */
-        const bool pair_sp_now = pair_sp && spo &&
-                                 !(m.sp_agl && (fn4_sproute_flag().load(std::memory_order_relaxed) & 1)) &&
-                                 [&] { for (int64_t q = 0; q < K; ++q) if (!sp_p(q)) return false; return true; }() &&
-                                 (pmode == 3 || (l.mlp.pair_ok(2 * R, R) &&
+        const bool sp_order_now = pair_sp && spo &&
+                                  !(m.sp_agl && (fn4_sproute_flag().load(std::memory_order_relaxed) & 1)) &&
+                                  [&] { for (int64_t q = 0; q < K; ++q) if (!sp_p(q)) return false; return true; }();
+        /* qwen-amd lever P4J: every group of >= 2 pieces ([q0, q0 + J) .. the last, partial under PSP) joins (join_ok on its rows and
+         * its smallest piece); else this layer takes the pairs below */
+        const char* join_no = !p4j ? "not P4J" : !sp_order_now ? "not the P2S order (a piece not SP, SP-route, or not hc_sp 2)" : nullptr;
+        if (!join_no)
+            for (int64_t q0 = 0; q0 < K && !join_no; q0 += J) {
+                const int64_t qn = std::min<int64_t>(J, K - q0);
+                if (qn < 2) continue;   /* a lone trailing piece: its own pass */
+                int64_t N = 0, small = R;
+                for (int64_t q = q0; q < q0 + qn; ++q) { N += rn(q); small = std::min<int64_t>(small, rn(q)); }
+                join_no = l.mlp.join_why(N, small);
+            }
+        const bool join_l = !join_no;
+        if (p4j && g.rank == 0) {
+            if (join_l) ++p4j_n;
+            else if (p4j_no < 0) { p4j_no = li; p4j_why = join_no; }
+        }
+        const bool pair_sp_now = sp_order_now &&
+                                 (join_l || pmx == 3 || (l.mlp.pair_ok(2 * R, R) &&
                                                  (rn(K - 1) == R || K % 2 != 0 || l.mlp.pair_ok(R + rn(K - 1), R))));   /* PSP's partial pair */
         /* F50: counted over the step's layers and noted after the loop (layer 0 runs without SP under sp_ple 1, so a note
          * read at layer 0 alone said "today's order" while layers 1-47 paired) */
@@ -3707,6 +3750,62 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
             l.mlp.pair_finish(c, T, r0(1), rn(1), pmode != 2);
             wait1();
             on1(true, [&] { l.mlp.issue_ar(c, r0(1), rn(1)); });
+        } else if (pair_sp_now && join_l) {
+            /* qwen-amd lever P4J (30.11.2026): P2S's order (the branch below) with the pieces' routed experts in GROUPS of up to J
+             * consecutive pieces ([0, J), [J, 2 J), ..; an 8,192-row step = ONE group of four): per piece p, piece p + 1's
+             * connections beside piece p's gather, the wait, piece p + 1's gather, piece p's codes; at a group's last piece the
+             * previous group's pending reduce-scatter goes out beside this pass, then ONE routed pass over the group's rows
+             * (MoeFP8::join_routed_at: every touched expert read and decoded once for the group -- kernel ms a layer, xeon GPU1,
+             * served density: 8,192 joint vs 4,096 + 4,096 -0.38 ms, -22 %), then each piece's shared arm + gather (pair_finish,
+             * moe_pair 1's form), and each piece's MoE reduce-scatter right behind its finish, beside the next piece's finish
+             * (lever PFH bit 2's place, for every piece of the group but the last; the last one goes out after the loop as P2S's
+             * last pass's do). A lone trailing piece runs its own pass. The same ops on the same rows; a group's slot outputs are
+             * each piece's own pass's bytes (scripts/mxp4_card.cpp). pf_hide bits 2 / 4 (RSE / RFP) have no group form here. */
+            if (1 >= issued) { on1(!behind, [&] { ar_mix(1); }); behind = true; issued = 2; }
+            {
+                const bool ss0 = hw(l.hc_mix, 0);
+                bt_pt(c, m, m.b_h, r0(0), rn(0), "h_mix", (int)li);
+                hr(l.hc_ffn, 0, ss0);
+                bt_rd(c, m, r0(0), rn(0), "rd_ffn", (int)li, true);
+            }
+            wait1();
+            on1(true, [&] { ag_p(0); });
+            for (int64_t p = 0; p < K; ++p) {
+                if (p + 1 < K) {
+                    if (p + 2 < K && p + 2 >= issued) { on1(!behind, [&] { ar_mix(p + 2); }); behind = true; issued = p + 3; }
+                    const bool ss = hw(l.hc_mix, p + 1);
+                    bt_pt(c, m, m.b_h, r0(p + 1), rn(p + 1), "h_mix", (int)li);
+                    hr(l.hc_ffn, p + 1, ss);
+                    bt_rd(c, m, r0(p + 1), rn(p + 1), "rd_ffn", (int)li, true);
+                }
+                wait1();
+                if (p + 1 < K) on1(true, [&] { ag_p(p + 1); });
+                const int64_t q0 = (p / J) * J;                    /* the group's first piece */
+                const bool last = p == K - 1 || p - q0 == J - 1;   /* the group's last piece: its pass goes out here */
+                if (last && pp_n > 0) {   /* the previous group's pending reduce-scatter beside this pass */
+                    const int64_t q = pp_lo, nq = pp_n;
+                    on1(true, [&] { for (int64_t j = 0; j < nq; ++j) rs_p(q + j); });
+                    pp_n = 0;
+                }
+                l.hc_ffn.codes(c, r0(p), rn(p));
+                if (!last) continue;
+                const int np = (int)(p - q0 + 1);
+                if (np == 1) {
+                    l.mlp.pass(c, T, r0(p), rn(p), false);
+                } else {
+                    int64_t prn[MoeFP8::kMoeJoinMax];
+                    int64_t PN = 0;
+                    for (int j = 0; j < np; ++j) { prn[j] = rn(q0 + j); PN += prn[j]; }
+                    const int64_t P0 = r0(q0);
+                    l.mlp.join_routed_at(c, T, P0, np, prn);
+                    for (int j = 0; j < np; ++j) {
+                        l.mlp.pair_finish(c, T, r0(q0 + j), rn(q0 + j), true, P0, PN);
+                        if (j + 1 < np) { const int64_t q = q0 + j; on1(true, [&] { rs_p(q); }); }
+                    }
+                }
+                pp_lo = p;
+                pp_n = 1;
+            }
         } else if (pair_sp_now) {
             /* qfn-on-ds lever P2S (QUEUE Q38): the hc_sp 2 order (the branch below) with the pieces' routed experts in pairs. Per
              * piece p: piece p + 1's connections beside piece p's gather, the wait, piece p + 1's gather, piece p's codes; a
@@ -3727,7 +3826,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
             wait1();
             on1(true, [&] { ag_p(0); });
             auto paired = [&](int64_t q) {   /* pieces q (even) and q + 1 share a pass */
-                return q % 2 == 0 && q + 1 < K && (pmode != 4 || q + 3 < K);
+                return q % 2 == 0 && q + 1 < K && (pmx != 4 || q + 3 < K);
             };
             for (int64_t p = 0; p < K; ++p) {
                 if (p + 1 < K) {
@@ -3749,18 +3848,18 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                 if (first) {
                     /* lever PFH bit 4 (RFP): the last pair's first piece's router GEMM + top-k and (modes 1 / 4) its shared arm
                      * right after its codes, so they run beside the second piece's gather (the wait below at p + 1) */
-                    if ((pfh & 4) && pmode != 3 && p + 1 == K - 1 && rn(p) == R) {
-                        l.mlp.pair_route_first(c, T, r0(p), R, pmode != 2);
+                    if ((pfh & 4) && pmx != 3 && p + 1 == K - 1 && rn(p) == R) {
+                        l.mlp.pair_route_first(c, T, r0(p), R, pmx != 2);
                         rfp_done = true;
                     }
                     continue;
                 }
-                if (second && pmode != 3) {
+                if (second && pmx != 3) {
                     /* PN: the pair's rows -- 2 R, or R + the partial last piece under lever PSP (pair_routed_at's second piece
                      * is N - R rows) */
                     const int64_t P0 = r0(p - 1), PN = rn(p - 1) + rn(p);
-                    l.mlp.pair_routed_at(c, T, P0, PN, R, pmode == 2, rfp_done);
-                    const bool sh0 = pmode != 2 && !rfp_done;   /* RFP: piece p - 1's shared arm went out ahead */
+                    l.mlp.pair_routed_at(c, T, P0, PN, R, pmx == 2, rfp_done);
+                    const bool sh0 = pmx != 2 && !rfp_done;   /* RFP: piece p - 1's shared arm went out ahead */
                     l.mlp.pair_finish(c, T, P0, rn(p - 1), sh0, P0, PN);
                     if ((pfh & 2) && p == K - 1) {
                         /* lever PFH bit 2 (RSE): the last pair's reduce-scatters as the block after the loop issues them (the
@@ -3770,13 +3869,13 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                         on1(true, [&] { rs_p(p - 1); });
                         mark1(15);
                         pp_mark = true;
-                        l.mlp.pair_finish(c, T, r0(p), rn(p), pmode != 2, P0, PN);
+                        l.mlp.pair_finish(c, T, r0(p), rn(p), pmx != 2, P0, PN);
                         on1(true, [&] { rs_p(p); });
                         if (pfh & 1) { mark1(14); wlr_mark = true; }
                         pp_n = 0;
                         continue;
                     }
-                    l.mlp.pair_finish(c, T, r0(p), rn(p), pmode != 2, P0, PN);
+                    l.mlp.pair_finish(c, T, r0(p), rn(p), pmx != 2, P0, PN);
                 } else {
                     if (second) l.mlp.pass(c, T, r0(p - 1), rn(p - 1), false);
                     l.mlp.pass(c, T, r0(p), rn(p), false);
@@ -4074,10 +4173,25 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         m.pair_noted = 1000 * (pmode + 1) + p2s_n;
         fprintf(stderr, "radiance: qwen4exp: P2S: moe_pair %d under hc_sp 2 (%s): a %lld-row step's %lld pieces -- %d of %lld layers "
                         "in pairs%s%s%s%s\n",
-                pmode, pmode == 3 ? "the pair order, each piece's own pass" : pmode == 4 ? "one joint pass, the last two pieces single"
-                                                                         : "one joint pass a pair",
+                pmode, pmode == 3 ? "the pair order, each piece's own pass"
+                       : p4j ? "lever P4J: joint passes of up to four pieces, moe_pair 1's pairs where a layer cannot join"
+                       : pmode == 4 ? "one joint pass, the last two pieces single"
+                                    : "one joint pass a pair",
                 (long long)T, (long long)K, p2s_n, (long long)(m.lr.on ? m.lr.n_own : n), p2s_no >= 0 ? "; the first in today's order: layer " : "",
                 p2s_no >= 0 ? std::to_string(p2s_no).c_str() : "", p2s_no >= 0 ? " -- " : "", p2s_no >= 0 && p2s_why ? p2s_why : "");
+    }
+    /* qwen-amd lever P4J: once a change of (pieces, layers joined, passes a joined layer) -- the step plan's count */
+    if (p4j && pair_sp && g.rank == 0) {
+        const int64_t passes = (K + J - 1) / J;
+        const int64_t key = 100000 * K + 100 * p4j_n + passes;
+        if (m.p4j_noted != key) {
+            m.p4j_noted = key;
+            fprintf(stderr, "radiance: qwen4exp: P4J: moe_pair 4 under RADIANCE_FN4_P4X: a %lld-row step's %lld pieces -- %d of %lld layers "
+                            "in %lld joint routed pass(es) of up to %lld pieces%s%s%s%s\n",
+                    (long long)T, (long long)K, p4j_n, (long long)(m.lr.on ? m.lr.n_own : n), (long long)passes, (long long)J,
+                    p4j_no >= 0 ? "; the first not joined: layer " : "", p4j_no >= 0 ? std::to_string(p4j_no).c_str() : "",
+                    p4j_no >= 0 ? " -- " : "", p4j_no >= 0 && p4j_why ? p4j_why : "");
+        }
     }
     /* fn4 SP-hc: after the last layer every rank holds only its quarters of the wide stream; the output mixer and the
      * MTP head read every row of it, so it is gathered raw (exact) here. */
@@ -5007,7 +5121,9 @@ int fn4_switch_impl(const char* name, int value) {
     if (name && std::strcmp(name, "moe_pair") == 0) {   /* fn4 P2x (step_pipelined; RADIANCE_FN4_P2X=1 declares) */
         if (value < 0 || value > 4) return -1;
         /* qfn-on-ds P2S: 3 (the pair order, each piece's own pass) needs no two-piece buffers; 1 / 2 / 4 run a joint pass */
-        if (value && value != 3 && !qwen4exp_fp8::fn4_env_on("RADIANCE_FN4_P2X")) return -1;
+        /* qwen-amd lever P4J: RADIANCE_FN4_P4X=1 declares them four pieces tall (P2S's pairs fit too); moe_pair 4 there = lever P4J */
+        if (value && value != 3 && !qwen4exp_fp8::fn4_env_on("RADIANCE_FN4_P2X") && !qwen4exp_fp8::fn4_env_on("RADIANCE_FN4_P4X"))
+            return -1;
         qwen4exp_fp8::fn4_pair_flag().store(value, std::memory_order_relaxed);
         return 1;
     }

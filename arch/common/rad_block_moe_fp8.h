@@ -46,6 +46,8 @@
  */
 #ifndef RAD_BLOCK_MOE_FP8_H
 #define RAD_BLOCK_MOE_FP8_H
+/* qwen-amd lever P4J: MoeFP8::join_ok / join_why / join_routed_at exist (a test built against an older tree sees 0) */
+#define RAD_MOE_HAS_JOIN 1
 
 #include "rad_fp8.h"
 #include "rad_block_glm_router.h"
@@ -1013,6 +1015,21 @@ struct MoeFP8 {
     /* P0 / N: the pair's first row and its rows (0 / 0 = the K = 2 form: the pair at [0, T)) -- the inverse table and edn are
      * pass scratch from the pair's first row */
     void pair_finish(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool shared_here, int64_t P0 = 0, int64_t N = 0) const;
+    /* qwen-amd lever P4J (30.11.2026): P2S's joint routed pass widened from a pair to a GROUP of up to kMoeJoinMax consecutive
+     * pieces of a pipelined step (the whole 8,192-row step's four 2,048-row pieces in ONE routed pass, where the MoE is
+     * declared that tall: RADIANCE_FN4_P4X=1), for the MXF engine's blocks only (route a'0 / a'1). join_ok(N, small): the
+     * group's N rows fit the MoE's rows and its smallest piece (`small`, the partial last one under lever PSP) is wider
+     * than every fused router / top-k form, so pass() would take the separate ops at each piece -- pair_ok's conditions with
+     * the group in place of the pair, plus the MXF engine; join_why names the first that refuses (nullptr = allowed).
+     * join_routed_at: per piece the router and the top-k (pass()'s forms at a piece's rows, as pair_routed_at), then over
+     * [P0, P0 + N) the scatter, the MXF chain (moe_mxf_quant_items, the fused gate_up with the parity tables (n_reg + 1) /
+     * 2 + n_reg / 2 -- an odd count at EP4 as pass() since the EP4 fix -- and the down, no chain operand) and the protected
+     * experts; the shared arm and the gather stay a piece at a time (pair_finish with the group's P0 / N). A routed row's
+     * bytes do not depend on the call's other rows (P2M's tests; for four pieces scripts/mxp4_card.cpp on the card). */
+    static constexpr int kMoeJoinMax = 4;
+    bool join_ok(int64_t N, int64_t small) const;
+    const char* join_why(int64_t N, int64_t small) const;
+    void join_routed_at(RadCtx* c, int64_t T, int64_t P0, int np, const int64_t* prn) const;
     /* The heat engine's handoff, after a step's last pass (step() says what it reports). */
     void route_report(RadCtx* c) const;
     bool issues_ar(int64_t T, int64_t rows) const {
@@ -3843,6 +3860,99 @@ inline void MoeFP8::pair_routed_at(RadCtx* c_, int64_t T, int64_t P0, int64_t N,
     }
     if (shared && shared_in)
         for (int q = 0; q < 2; ++q) sh_down.step(c_, w.sff, w.sout, T, pr0[q], prn[q]);
+}
+
+/* qwen-amd lever P4J: pair_ok's conditions for a group of pieces of N rows whose smallest piece has `small` rows, MXF engine only */
+inline bool MoeFP8::join_ok(int64_t N, int64_t small) const {
+    return join_why(N, small) == nullptr;
+}
+
+inline const char* MoeFP8::join_why(int64_t N, int64_t small) const {
+    const bool inv_now = inv_ok && fn4_gather_inv_flag().load(std::memory_order_relaxed) == 1;
+    if (!(small > 0 && N > small)) return "rows";
+    if (N > c.rows) return "N > the MoE's rows (RADIANCE_FN4_P4X=1 at start?)";
+    /* the branch pass() takes for this block is its MXF one (the earlier branches -- EXL3, IQR, bf16 / ggml, four classes -- first) */
+    if (!mxf || !mx_own || c.expert_exl3 || c.expert_iqr || act_bf16() || ncls == 4)
+        return "not an MXF engine block (the group form is MXF only)";
+    if (c.expert_mxf_chain > 0 && small * c.top_k <= c.expert_mxf_chain) return "MXF chain mode at a piece's rows";
+    if (!ext_in) return "ext_in";
+    if (c.sigmoid_router || op_sigmoid_scatter) return "sigmoid router";
+    if (!op_router || !op_topk) return "no separate router / top-k";
+    if (small <= router_fused_rows) return "router_fused_rows";
+    if (small <= topk_scatter_rows) return "topk_scatter_rows";
+    if (small <= sigmoid_scatter_rows) return "sigmoid_scatter_rows";
+    if (small <= x3gd_hi16) return "x3gd_hi16";
+    if (!(scatter_inv || inv_now)) return "no inverse sort";
+    if (!(gather_inv || inv_now)) return "no inverse gather";
+    if (inv_now ? !(op_scatter_inv2 && op_gather_inv2) : !(op_scatter && op_gather)) return "sort / gather ops";
+    if (op_gram_gu) return "calibration tap";
+    if (op_combine) return "op_combine";
+    if (op_moe_ar) return "op_moe_ar";
+    if (op_shared_ar) return "op_shared_ar";
+    if (op_add) return "op_add";
+    if (gather_taken(g, N, gather_out_rows, gather_out_rows6)) return "gather taken by the hc write";
+    return nullptr;
+}
+
+/* qwen-amd lever P4J: the routed experts of np consecutive pieces [P0, P0 + prn[0]), [.., .. + prn[1]), .. in ONE MXF pass --
+ * pair_routed_at's MXF form (lever P2M) with the pair widened to the group, word for word otherwise: per piece the router GEMM
+ * and the top-k at the piece's rows (pass()'s separate forms; join_ok holds every piece above the fused ones), one sort over
+ * the group's N rows (ids sliced at P0; sorted / eoff / inv are pass scratch from 0 as in pass()), the rotated quantiser a
+ * piece at a time where the block has one, the MXF quantiser + work list over the group's input rows, the fused gate_up into
+ * mx_d with the parity tables, the down into edn, then the protected bf16 experts over the trailing offsets at the group's
+ * rows. No shared arm here (each piece's goes in pair_finish, shared_here), no chain operand (join_ok refuses chain mode). */
+inline void MoeFP8::join_routed_at(RadCtx* c_, int64_t T, int64_t P0, int np, const int64_t* prn) const {
+    (void)T;
+    const int64_t ne = c.n_expert, ne_all = c.n_expert_all, k = c.top_k;
+    const bool inv_now = inv_ok && fn4_gather_inv_flag().load(std::memory_order_relaxed) == 1;
+    int64_t pr0[kMoeJoinMax];
+    int64_t N = 0;
+    for (int q = 0; q < np; ++q) { pr0[q] = P0 + N; N += prn[q]; }
+    if (xp_next && xp_next->xp.n_parts > 0)
+        (void)rad_expert_prefetch(c_, &xp_next->xp, w.h.x, P0, N, g.n_embd);
+    const RadOperand ecnt = brows(w.ecnt, ne);
+    for (int q = 0; q < np; ++q) {
+        RAD_ISSUE_N(c_, op_router, prn[q], brow_slice(w.h.x, pr0[q], prn[q], g.n_embd), RAD_W(w_router),
+                    brow_slice(w.logits, pr0[q], prn[q], ne_all));
+        RAD_ISSUE_N(c_, op_topk, prn[q], brow_slice(w.logits, pr0[q], prn[q], ne_all),
+                    brow_slice(w.ids, pr0[q], prn[q], k), brow_slice(w.ew, pr0[q], prn[q], k));
+    }
+    RAD_ISSUE_N(c_, inv_now ? op_scatter_inv2 : op_scatter, N, brow_slice(w.ids, P0, N, k),
+                brows(w.sorted, N * k), brows(w.eoff, ne + 1), ecnt, brows(w.inv, N * k));
+    if (op_hq)
+        for (int q = 0; q < np; ++q)
+            RAD_ISSUE_N(c_, op_hq, prn[q], brow_slice(w.h.x, pr0[q], prn[q], g.n_embd),
+                        brow_slice(w.hr.q, pr0[q], prn[q], g.n_embd),
+                        brow_slice(w.hr.s, pr0[q], prn[q], g.n_embd / RAD_FP8_BLOCK));
+    (void)rad_expert_prefetch_step(c_, layer);
+    const int64_t rows = N;
+    RAD_ISSUE_N(c_, op_mxq, rows, brow_slice(w.h.x, P0, rows, g.n_embd), brows(w.eoff, n_reg + 1),
+                brow_slice(mx_a.q, P0, rows, g.n_embd),
+                brow_slice(mx_a.s, P0, rows, g.n_embd / RAD_FP8_BLOCK), RAD_B(mxf_items));
+    RAD_ISSUE_N(c_, op_gu, rows,
+                brow_slice(mx_a.q, P0, rows, g.n_embd),
+                brow_slice(mx_a.s, P0, rows, g.n_embd / RAD_FP8_BLOCK),
+                RAD_WTAB(w_gu[0], (n_reg + 1) / 2), RAD_WTAB(w_gus[0], (n_reg + 1) / 2),
+                brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1),
+                RAD_WTAB(w_gu[1], n_reg / 2), RAD_WTAB(w_gus[1], n_reg / 2),
+                RAD_B(mxf_items), brows(mx_d.q, rows * k), brows(mx_d.s, rows * k), RAD_NONE);
+    RAD_ISSUE_N(c_, op_dn, rows,
+                brows(mx_d.q, rows * k), brows(mx_d.s, rows * k),
+                RAD_WTAB(w_dn[0], (n_reg + 1) / 2), RAD_WTAB(w_dns[0], (n_reg + 1) / 2),
+                brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1),
+                RAD_WTAB(w_dn[1], n_reg / 2), RAD_WTAB(w_dns[1], n_reg / 2),
+                RAD_B(mxf_items), brows(w.edn, rows * k), RAD_NONE);
+    (void)rad_expert_prefetch_mark(c_);
+    if (op_pgu) {   /* the protected experts over the trailing offsets, as pass() issues them, at the group's rows */
+        const int64_t npr = (int64_t)prot.size();
+        const RadOperand poff = brow_slice(w.eoff, n_reg, npr + 1, 1);
+        RAD_ISSUE_N(c_, op_pgu, rows, brow_slice(w.h.x, P0, rows, g.n_embd),
+                    RAD_WTAB(w_pgu[0], npr), brows(w.sorted, rows * k), poff,
+                    brows(b_pgu, rows * k));
+        gq_prot.step(c_, b_pgu, rows * k, 0, rows * k);
+        RAD_ISSUE_N(c_, op_pdn, rows, brows(pff.x, rows * k), RAD_WTAB(w_pdn[0], npr),
+                    brows(w.sorted, rows * k), poff, brows(w.edn, rows * k));
+    }
 }
 
 inline void MoeFP8::pair_finish(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool shared_here, int64_t P0,
