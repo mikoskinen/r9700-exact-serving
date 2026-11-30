@@ -1241,6 +1241,54 @@ TEST(qnewc_tmg_a_follow_up_runs_the_rest_of_its_cold_last_piece_in_one_step_with
     CHECK(x5.pc == x4.pc);                                  /* not BI chunking 5: as 4 */
     CHECK_EQ(x5.inner, x4.inner);
     CHECK(rad::fn4::request("sched_tail_inner", 6, &err) == false);   /* range 0..5 */
+    /* the served geometry (interval 2,048, budget 4,096, span 2, tail grid 256): the qnewc kit's tmgchain.py chains 0 / 1 --
+     * B resumed at A's tail (9,192 at 8,192; 21,680 at 20,992) and C at B's (9,792 at 8,960; 22,180 at 21,504) */
+    auto served = [&](int ti, int64_t lin, int n) {
+        CHECK(rad::fn4::request("resume_cold", 2, &err));
+        CHECK(rad::fn4::request("sched_tail_grid", 256, &err));
+        CHECK(rad::fn4::request("sched_tail_inner", ti, &err));
+        CHECK(rad::fn4::request("sched_bi_chunk", 5, &err));
+        rad::fn4::apply_pending(0, da);
+        Fixture f;
+        f.build(4096, 64, 4096, 32768);   /* 65,536 tokens of blocks, budget 4,096 */
+        f.cfg.checkpoint_interval = 2048;
+        f.cfg.prefill_span = 2;
+        f.cfg.prefix_exact = true;
+        CHECK_OK(f.start());
+        f.sch.set_tail_inner_capable(true);
+        f.sch.set_tail_inner_pieces(true);
+        f.pc.interval = 2048;
+        f.pc.seed(n);
+        f.pc.lin = (int32_t)lin;
+        f.pc.src = 3;
+        const uint64_t a = f.submit(n, 2);
+        Run o;
+        for (int k = 0; k < 40 && f.sch.step(); ++k) {
+            for (const StepEntry& e : f.sch.plan().e)
+                if (e.seq == a && e.is_prefill) {
+                    if (o.resumed < 0) o.resumed = e.ctx_len;
+                    o.pc.push_back({ (int64_t)e.ctx_len, e.n_tokens });
+                    if (e.ckpt_tok >= 0 && e.ckpt_tok < e.n_tokens - 1) o.inner = e.ctx_len + e.ckpt_tok + 1;
+                }
+            f.commit_plain();
+        }
+        CHECK(rad::fn4::request("sched_bi_chunk", 0, &err));
+        CHECK(rad::fn4::request("sched_tail_inner", 0, &err));
+        CHECK(rad::fn4::request("sched_tail_grid", 0, &err));
+        CHECK(rad::fn4::request("resume_cold", 0, &err));
+        rad::fn4::apply_pending(1, da);
+        return o;
+    };
+    const struct { int64_t lin; int n; int64_t f; } kit[] = { { 8192, 9192, 8960 }, { 8960, 9792, 9472 }, { 20992, 21680, 21504 },
+                                                              { 21504, 22180, 22016 } };
+    for (const auto& c : kit) {
+        const Run s4 = served(4, c.lin, c.n), s5 = served(5, c.lin, c.n);
+        CHECK_EQ(s4.resumed, c.lin);
+        CHECK(s4.pc == (PC{ { c.lin, (int32_t)(c.f - c.lin) }, { c.f, (int32_t)(c.n - c.f) } }));   /* today: the cut */
+        CHECK_EQ(s5.resumed, c.lin);
+        CHECK(s5.pc == (PC{ { c.lin, (int32_t)(c.n - c.lin) } }));                                   /* TMG: one step */
+        CHECK_EQ(s5.inner, c.f);
+    }
 }
 
 TEST(qwen_round60_tlr_a_prompts_last_piece_rides_bi5s_decode_turn) {
