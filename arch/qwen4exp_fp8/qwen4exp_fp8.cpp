@@ -322,6 +322,7 @@ struct Model {
     bool      mxa_noted = false;      /* lever PFH bit 8 (MXA) said once */
     bool      oms_noted = false;      /* lever OMS (pf_hide bit 16, round 93) said once */
     int       pair_noted = 0;   /* fn4 P2x: the mode last noted (taken), -1 refused noted; P2S: 1000 (mode + 1) + layers paired */
+    int       p2x_noted = 0;    /* qwen-amd lever P2M: the K = 2 form's note, 1000 (mode + 1) + layers in one routed pass */
     /* Whether the deployment spans (RadBuildCtx::max_mixed_tok below a max_tok wider than a MoE
      * pass): a step wider than a pass is then one sequence, the connections read it a pass at a
      * time and the indexer scores it in windows. `pipe_on` adds ranks whose blocks issue their own
@@ -3594,6 +3595,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
     MxaHold mxa;
     /* qfn-on-ds P2S note (F50): the layers that take the pairs in this step, and the first that does not with its reason */
     int p2s_n = 0;
+    int p2x_n = 0;   /* qwen-amd lever P2M: the K = 2 form's layers whose two pieces share one routed pass (step note below) */
     int64_t p2s_no = -1;
     const char* p2s_why = nullptr;
     for (int64_t li = 0; li < n; ++li) {
@@ -3672,6 +3674,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         bool rfp_done = false;         /* lever PFH bit 4 (RFP): the last pair's first piece's router / top-k (+ shared arm) went out ahead */
         bool behind = pc.handed == 0;     /* lane 1 already behind the whole mixer */
         const bool pair_now = pair_on && l.mlp.pair_ok(T, R);
+        if (pair_now) ++p2x_n;
         if (pair_on && li == l0 && g.rank == 0 && m.pair_noted != (pair_now ? pmode : -1)) {
             m.pair_noted = pair_now ? pmode : -1;
             fprintf(stderr, pair_now ? "radiance: qwen4exp: fn4 P2x: a pipelined step's two pieces share one routed pass "
@@ -4059,6 +4062,12 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                             "scratch at %lld words a row (%s mixers; the rest today's); WRONG BYTES, timing only\n",
                     cgb << 16, (long long)T, cgb_n, (long long)((cgb & 2) ? m.cgb_w : g.n_embd),
                     (cgb & 4) ? "delta-net and attention" : "delta-net");
+    }
+    /* qwen-amd lever P2M: the K = 2 form's count (the P2x note above reads layer l0 only), once a change of (mode, layers) */
+    if (pair_on && g.rank == 0 && m.p2x_noted != 1000 * (pmode + 1) + p2x_n) {
+        m.p2x_noted = 1000 * (pmode + 1) + p2x_n;
+        fprintf(stderr, "radiance: qwen4exp: P2x: moe_pair %d: a %lld-row step's two pieces -- %d of %lld layers in one routed pass\n",
+                pmode, (long long)T, p2x_n, (long long)(m.lr.on ? m.lr.n_own : n));
     }
     /* qfn-on-ds P2S note (F50): once a change of (mode, layers paired) */
     if (pair_sp && g.rank == 0 && m.pair_noted != 1000 * (pmode + 1) + p2s_n) {

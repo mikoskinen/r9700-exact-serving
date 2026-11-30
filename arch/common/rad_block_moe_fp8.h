@@ -3673,9 +3673,12 @@ inline bool MoeFP8::pair_ok(int64_t T, int64_t R) const {
     const bool inv_now = inv_ok && fn4_gather_inv_flag().load(std::memory_order_relaxed) == 1;
     /* both pieces wider than every fused router / top-k form, so pass() would take the separate ops at each */
     const int64_t small = R < T - R ? R : T - R;
-    /* qwen-amd 30.11.: not with the block's own E4M3 input pair (mx_own, the MXF engine's too): pair_routed_at issues the
-     * moe_gemm_q form's operands, which neither the stock MXFP4 tables nor moe_mxf_* take -- pass() serves those pieces */
-    return R > 0 && T > R && T <= c.rows && ext_in && !mx_own && !c.sigmoid_router && !op_sigmoid_scatter && op_router &&
+    /* qwen-amd 30.11.: not with the block's own E4M3 input pair outside the MXF engine (mx_own at the stock mxfp4a8 tables:
+     * pair_routed_at has no form for them -- pass() serves those pieces). qwen-amd 30.11. lever P2M: the MXF engine's blocks
+     * take the joint pass (pair_routed_at's MXF form: pass()'s quantiser + work list, fused gate_up and down at the pair's
+     * rows), except where a piece alone would run the one-launch chain (Config::expert_mxf_chain; never at P2S's heights) */
+    const bool mx_pair = !mx_own || (mxf && !(c.expert_mxf_chain > 0 && small * c.top_k <= c.expert_mxf_chain));
+    return R > 0 && T > R && T <= c.rows && ext_in && mx_pair && !c.sigmoid_router && !op_sigmoid_scatter && op_router &&
            op_topk && small > router_fused_rows && small > topk_scatter_rows && small > sigmoid_scatter_rows &&
            small > x3gd_hi16 && (scatter_inv || inv_now) && (gather_inv || inv_now) &&
            (inv_now ? op_scatter_inv2 && op_gather_inv2 : op_scatter && op_gather) &&
@@ -3689,7 +3692,8 @@ inline const char* MoeFP8::pair_why(int64_t T, int64_t R) const {
     if (!(R > 0 && T > R)) return "rows";
     if (T > c.rows) return "T > the MoE's rows (RADIANCE_FN4_P2X=1 at start?)";
     if (!ext_in) return "ext_in";
-    if (mx_own) return mxf ? "MXF experts (no joint routed form)" : "MXFP4 experts' own input pair (no joint routed form)";
+    if (mx_own && !mxf) return "MXFP4 experts' own input pair (no joint routed form)";
+    if (mxf && c.expert_mxf_chain > 0 && small * c.top_k <= c.expert_mxf_chain) return "MXF chain mode at a piece's rows";
     if (c.sigmoid_router || op_sigmoid_scatter) return "sigmoid router";
     if (!op_router || !op_topk) return "no separate router / top-k";
     if (small <= router_fused_rows) return "router_fused_rows";
@@ -3764,7 +3768,26 @@ inline void MoeFP8::pair_routed_at(RadCtx* c_, int64_t T, int64_t P0, int64_t N,
                     RAD_WTAB(w_gu[2], n4[2]), RAD_WTAB(w_gus[2], n4[2]),
                     RAD_WTAB(w_gu[3], n4[3]), RAD_WTAB(w_gus[3], n4[3]),
                     brows(w.egu, rows * k));
-    else
+    else if (mxf) {
+        /* qwen-amd lever P2M (30.11.): the MXF engine at the pair's rows -- pass()'s three-launch MXF issues word for word with
+         * its r0 / rows = P0 / N: the quantiser + work list (moe_mxf_quant_items) over the joined pieces' input rows after the
+         * joint sort's offsets, then the fused gate_up (SwiGLU + E4M3 quant into mx_d) with the parity tables (n_reg + 1) / 2 +
+         * n_reg / 2 (an odd count at EP4 as pass() since the EP4 fix). No chain operand: pair_ok refuses a block whose pieces
+         * would take the one-launch chain. A routed row's bytes do not depend on the call's other rows: the quantiser is per
+         * token, and MXF2's per-element sequence is the same for every tile, item split, row position and launch
+         * (r4d_moe_mxf.hip header; checked for the Qwen form -- w4nl, /fwht128, an odd count, 640-wide experts -- by r4d_emu
+         * test_mxfpair: a joined call's (token, choice) rows = each piece's call alone, byte for byte). */
+        RAD_ISSUE_N(c_, op_mxq, rows, brow_slice(w.h.x, P0, rows, g.n_embd), brows(w.eoff, n_reg + 1),
+                    brow_slice(mx_a.q, P0, rows, g.n_embd),
+                    brow_slice(mx_a.s, P0, rows, g.n_embd / RAD_FP8_BLOCK), RAD_B(mxf_items));
+        RAD_ISSUE_N(c_, op_gu, rows,
+                    brow_slice(mx_a.q, P0, rows, g.n_embd),
+                    brow_slice(mx_a.s, P0, rows, g.n_embd / RAD_FP8_BLOCK),
+                    RAD_WTAB(w_gu[0], (n_reg + 1) / 2), RAD_WTAB(w_gus[0], (n_reg + 1) / 2),
+                    brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1),
+                    RAD_WTAB(w_gu[1], n_reg / 2), RAD_WTAB(w_gus[1], n_reg / 2),
+                    RAD_B(mxf_items), brows(mx_d.q, rows * k), brows(mx_d.s, rows * k), RAD_NONE);
+    } else
         RAD_ISSUE_N(c_, op_gu, rows,
                     brow_slice(rot ? w.hr.q : w.h.q, P0, rows, g.n_embd),
                     brow_slice(rot ? w.hr.s : w.h.s, P0, rows, g.n_embd / RAD_FP8_BLOCK),
@@ -3774,7 +3797,7 @@ inline void MoeFP8::pair_routed_at(RadCtx* c_, int64_t T, int64_t P0, int64_t N,
                     brows(w.egu, rows * k));
     if (shared && shared_in)
         for (int q = 0; q < 2; ++q) shared_up(c_, T, pr0[q], prn[q], false);
-    if (!c.expert_exl3)   /* EXL3: inside gate_up */
+    if (!c.expert_exl3 && !mxf)   /* EXL3: inside gate_up; MXF (lever P2M): inside its gate_up */
         gq_exp.step(c_, w.egu, rows * k, 0, rows * k);
     if (shared && shared_in)
         for (int q = 0; q < 2; ++q) gq_sh.step(c_, w.sgu, T, pr0[q], prn[q]);
@@ -3793,6 +3816,13 @@ inline void MoeFP8::pair_routed_at(RadCtx* c_, int64_t T, int64_t P0, int64_t N,
                     RAD_WTAB(w_dn[2], n4[2]), RAD_WTAB(w_dns[2], n4[2]),
                     RAD_WTAB(w_dn[3], n4[3]), RAD_WTAB(w_dns[3], n4[3]),
                     brows(w.edn, rows * k));
+    else if (mxf)   /* qwen-amd lever P2M: pass()'s MXF down at the pair's rows (the tables as the gate_up's, no chain operand) */
+        RAD_ISSUE_N(c_, op_dn, rows,
+                    brows(mx_d.q, rows * k), brows(mx_d.s, rows * k),
+                    RAD_WTAB(w_dn[0], (n_reg + 1) / 2), RAD_WTAB(w_dns[0], (n_reg + 1) / 2),
+                    brows(w.sorted, rows * k), brows(w.eoff, n_reg + 1),
+                    RAD_WTAB(w_dn[1], n_reg / 2), RAD_WTAB(w_dns[1], n_reg / 2),
+                    RAD_B(mxf_items), brows(w.edn, rows * k), RAD_NONE);
     else
         RAD_ISSUE_N(c_, op_dn, rows,
                     brows(w.eff.q, rows * k), brows(w.eff.s, rows * k),
