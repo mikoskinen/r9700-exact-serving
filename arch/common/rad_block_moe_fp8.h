@@ -1257,9 +1257,11 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
         if (pl && !pl->empty()) {
             const bool ep_x3 = c.expert_exl3 && c.exl3_v12 && c.n_expert != c.n_expert_all && !c.sigmoid_router;
-            if (!ep_x3 || c.probed_layer == l || pl->size() > 16 /* r4d_moesort::kMaxSwap */) {
+            /* qwen-amd 01.12.2026 (lever EPS on the MXF line): the expert-parallel MXF / w4nl class runs take gx() too */
+            const bool ep_mx = (c.expert_mxf || c.expert_mxnl) && c.n_expert != c.n_expert_all && !c.sigmoid_router;
+            if (!(ep_x3 || ep_mx) || c.probed_layer == l || pl->size() > 16 /* r4d_moesort::kMaxSwap */) {
                 fprintf(stderr, "radiance: lever EPS (RADIANCE_FN4_EPSWAP): layer %d names %zu pair(s); the swap serves the "
-                                "expert-parallel EXL3 form (the Qwen line's) at up to 16 pairs a layer, never the layer "
+                                "expert-parallel EXL3 or MXF form (the Qwen lines') at up to 16 pairs a layer, never the layer "
                                 "probe() mapped first (%lld)\n", l, pl->size(), (long long)c.probed_layer);
                 return RAD_E_INVAL;
             }
@@ -1991,7 +1993,7 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             const int64_t parts[2] = { wq[q], wq[q] };
             rad_weight& h = w_gu[(size_t)s];
             h = decl_view(b, nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l,
-                                  (long long)(c.expert_base + e)),
+                                  (long long)gx(e) /* lever EPS on the class runs (MXF): the expert local index e holds */),
                           nullptr, ecodes, edt[0], {gu * wq[q], g.n_embd},
                           RAD_ACCESS_CONDITIONAL, sh_row, grp_expert_slot(l, (int)s, 0),
                           parts, n_parts);
@@ -2004,9 +2006,9 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             const int64_t parts[2] = { wq[q] / sdiv, wq[q] / sdiv };
             rad_weight& h = w_gus[(size_t)s];
             h = decl_view(b, nm.f("blk.%d.ffn_gate_up_exps.%lld.scale", l,
-                                  (long long)(c.expert_base + e)),
+                                  (long long)gx(e) /* lever EPS on the class runs (MXF): the expert local index e holds */),
                           nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l,
-                               (long long)(c.expert_base + e)),
+                               (long long)gx(e) /* lever EPS on the class runs (MXF): the expert local index e holds */),
                           escale, sdt,
                           {(c.expert_w4 || c.expert_mx) ? gu * wq[q] : fp8_blocks(gu * wq[q]),
                            (c.expert_w4 || c.expert_mx) ? g.n_embd / sgk : fp8_blocks(g.n_embd)},
@@ -2020,7 +2022,7 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             const int64_t e = reg[(size_t)s];
             rad_weight& h = w_dn[(size_t)s];
             h = decl_view(b, nm.f("blk.%d.ffn_down_exps.%lld.weight", l,
-                                  (long long)(c.expert_base + e)),
+                                  (long long)gx(e) /* lever EPS on the class runs (MXF): the expert local index e holds */),
                           nullptr, ecodes, edt[1], {g.n_embd, wq[q]},
                           RAD_ACCESS_CONDITIONAL, sh_col, grp_expert_slot(l, (int)s, 1));
             if (!h) return RAD_E_INVAL;
@@ -2031,9 +2033,9 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             const int64_t e = reg[(size_t)s];
             rad_weight& h = w_dns[(size_t)s];
             h = decl_view(b, nm.f("blk.%d.ffn_down_exps.%lld.scale", l,
-                                  (long long)(c.expert_base + e)),
+                                  (long long)gx(e) /* lever EPS on the class runs (MXF): the expert local index e holds */),
                           nm.f("blk.%d.ffn_down_exps.%lld.weight", l,
-                               (long long)(c.expert_base + e)),
+                               (long long)gx(e) /* lever EPS on the class runs (MXF): the expert local index e holds */),
                           escale, sdt,
                           {(c.expert_w4 || c.expert_mx) ? g.n_embd : fp8_blocks(g.n_embd), wq[q] / sgk},
                           RAD_ACCESS_CONDITIONAL, sh_col, grp_expert_slot(l, (int)s, 1));
