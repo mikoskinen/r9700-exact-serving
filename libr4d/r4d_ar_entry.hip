@@ -1253,8 +1253,8 @@ static std::atomic<int> g_ar_fence{-1};
 /* lever L2P (Qwen loop round 86, QUEUE Q170): the value is FORM + 16 x PUSH -- form 0..8 as above, push 0..4 the SP rows'
  * raw push words' store form (r4d_ar_wide.h r4d_ar_push16: 1 th:TH_STORE_NT, 2 scope:SCOPE_SYS, 3 NT + SYS, 4 BYPASS + SYS;
  * 0 today's store). Push 0 = every value of before this lever, byte for byte. */
-static bool ar_fence_ok(int v) {   /* qwen-amd levers ARR: forms 9 / 10, CWE: 11; profiling: bit 9 = the SP rows' stamp sample flag */
-    return v >= 0 && (v & 15) <= 11 && ((v >> 4) & 7) <= 4 && (v & ~(127 | 512)) == 0;
+static bool ar_fence_ok(int v) {   /* qwen-amd levers ARR: forms 9 / 10, CWE: 11; profiling: form 12 (= form 1 + the SP rows' stamp sample flag) */
+    return v >= 0 && (v & 15) <= 12 && ((v >> 4) & 7) <= 4 && (v & ~(127 | 512)) == 0;
 }
 static int ar_fence(const RadArgs* a) {
     int v = g_ar_fence.load(std::memory_order_relaxed);
@@ -1288,6 +1288,9 @@ static void ar_fence_apply(const RadArgs* a, ArCall* c, bool sys_push) {
         /* qwen-amd lever CWE (01.12.2026): form 1 + the SP rows' raw REDUCE-SCATTER on the lossless coded wire, the coding off the
          * lane (r4d_ar_sp_rows.hip r4d_ar_sp_rs_cwe_4rank; acq bit 9, read by sp_rows only; every kernel ignores it) */
         case 11: c->drain = 3; c->acq |= 512; break;
+        /* qwen-amd profiling: form 1 + the SP rows' stamp sample flag (the core's POST range for ar_fence is 0..72, so the flag rides a
+         * form nibble: 28 = form 12 + 16 x the NT push = L7 sampled) */
+        case 12: c->drain = 3; c->acq |= 1024; break;
         default: break;
     }
     if (fv & 512) c->acq |= 1024;   /* qwen-amd profiling: the SP rows' stamp sample flag (acq bit 10, read by sp_rows only) */
