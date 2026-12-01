@@ -3378,6 +3378,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
     /* fn4 PF marks (16.11.2026, qwen/prefill; sp_route bit 8): in the hc_sp 2 order, lane 0 waits for the one collective
      * an op reads (piece p's mixer reduction before its connection write; piece p's gathers before its codes) instead of
      * everything the second lane holds. The same ops on the same rows; only where lane 0 waits moves. */
+    /* fn4 PF marks (sp_route bit 8); under P4J (moe_pair 4 + P4X) it also takes qwen-amd lever PTM (the MoE tail's per-piece marks) */
     const bool pmk = (fn4_sproute_flag().load(std::memory_order_relaxed) & 8) != 0;
     /* fn4 SPO-tail (sp_route bit 16): the hc_sp 2 order also where only the last piece is partial */
     const bool spo_tail = spo && (fn4_sproute_flag().load(std::memory_order_relaxed) & 16) != 0;
@@ -3718,6 +3719,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         bool pp_mark = false;          /* P2S: the writes wait for piece K - 2's reduce-scatter by mark 15 */
         bool wlr_mark = false;         /* lever PFH bit 1 (WLR): the last piece's write waits for the last reduce-scatter by mark 14 */
         bool rfp_done = false;         /* lever PFH bit 4 (RFP): the last pair's first piece's router / top-k (+ shared arm) went out ahead */
+        int ptm_n = 0;                 /* qwen-amd lever PTM: the step's first ptm_n pieces' MoE reduce-scatters carry lane marks 8.. */
         bool behind = pc.handed == 0;     /* lane 1 already behind the whole mixer */
         const bool pair_now = pair_on && l.mlp.pair_ok(T, R);
         if (pair_now) ++p2x_n;
@@ -3818,10 +3820,23 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                     for (int j = 0; j < np; ++j) { prn[j] = rn(q0 + j); PN += prn[j]; }
                     const int64_t P0 = r0(q0);
                     l.mlp.join_routed_at(c, T, P0, np, prn, grp_first);
+                    /* qwen-amd lever PTM (01.12.2026; fn4 PF marks = sp_route bit 8, under P4J): where ONE group holds the step's
+                     * pieces (K <= kMoeJoinMax), each earlier piece's MoE reduce-scatter is marked (lane mark 8 + j) and the
+                     * writes below wait for their own piece's mark instead of the whole second lane (the tail's wait1 before the
+                     * last piece's reduce-scatter goes): piece j's connection write, the next block's read and its gather run as
+                     * soon as RS(j) lands, beside RS(j + 1 ..), instead of after RS(0 .. K - 2) all. GO12 G7 stamps: lane 0 idles
+                     * 1.08-1.45 ms a layer (p50) there, and the next block's four gathers then wait on those writes one by one
+                     * (lane 1 idle 286-402 us a layer inside the 1.93 ms from RS(K - 1)'s end to the last gather's end). */
+                    const bool ptm_g = pmk && q0 == 0 && np == K && np - 1 <= 3;
                     for (int j = 0; j < np; ++j) {
                         l.mlp.pair_finish(c, T, r0(q0 + j), rn(q0 + j), j >= grp_sh, P0, PN);   /* GRFP: [0, grp_sh) went ahead */
-                        if (j + 1 < np) { const int64_t q = q0 + j; on1(true, [&] { rs_p(q); }); }
+                        if (j + 1 < np) {
+                            const int64_t q = q0 + j;
+                            on1(true, [&] { rs_p(q); });
+                            if (ptm_g) mark1(8 + j);   /* lever PTM: RS(j)'s mark */
+                        }
                     }
+                    if (ptm_g) ptm_n = np - 1;
                 }
                 grp_first = grp_sh = 0;
                 pp_lo = p;
@@ -4041,7 +4056,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
             if ((pfh & 1) && spo && q == K - 1) { mark1(14); wlr_mark = true; }   /* lever PFH bit 1 (WLR; the hc_sp 2 order) */
         }
         if (pp_n > 0) {   /* P2S: the last pass's reduce-scatters; with two, mark the first for the writes below */
-            wait1();
+            if (ptm_n == 0) wait1();   /* lever PTM: the writes wait piece by piece below (marks 8 ..) */
             const int64_t q = pp_lo;
             on1(true, [&] { rs_p(q); });
             if (pp_n == 2) {
@@ -4068,6 +4083,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         /* lever QCG: the next block's input as codes + scales + a|b (every piece SP, a multiple of 16 rows) */
         const bool qcg_now = !ple_next && !cut && !seg_end && qcg_at(nx, spN);
         for (int64_t p = 0; p < K; ++p) {
+            if (p < ptm_n) waitm(8 + (int)p);   /* lever PTM: piece p's MoE reduce-scatter only (a mark not taken: the whole lane) */
             if (pp_mark && p == K - 2) { waitm(15); pp_mark = false; }   /* P2S: piece K - 2's reduce-scatter */
             if (p == K - 1) {
                 if (wlr_now) {
