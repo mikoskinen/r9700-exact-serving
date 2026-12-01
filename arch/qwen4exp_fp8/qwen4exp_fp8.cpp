@@ -379,6 +379,10 @@ struct Model {
     rad_buf   b_abq = 0;
     rad_op    sp_agq = 0, sp_ags = 0, sp_aga = 0;
     uint64_t  qcg_seen = 0;
+    /* qwen-amd lever QCG-X (01.12.2026): QCG where the connections do NOT write the int8 codes (the MXF line: E4M3 rows, the int8
+     * linears quantise themselves) -- the owner runs the delta-net in-projection's own op_q on its quarter (GdnFP8::issue_inq)
+     * and the gathered codes + scales replace that op_q on every row (GdnFP8::codes_fed -> LinearFP8::q_skip) */
+    bool      qcg_x = false;
     /* lever QCM (Qwen loop round 99, QUEUE Q193; RADIANCE_FN4_QCG=1 declares, sp_route bit 4194304 takes): QCG's SP-serial twin
      * -- on a one-run SP-serial step (a MIXED step: decode rows first, then prefill rows; or a lone serial prefill step) a
      * delta-net mixer's block input gathered as the codes this rank's part reads wrote (ss_agq), their f32 scales at their own
@@ -1940,10 +1944,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_ab   = decl_b(b, nm.f("gdn_ab"),   g.act_dtype, {T, m.gcfg.ab_dim()});
     /* lever QCG: every value head's a|b of the rows (the quarter's, then gathered), where the SP-hc pieces can take it --
      * four ranks under the pipelined prefill, the int8 trunk whose delta-net in-projection reads the connections' codes */
+    /* lever QCG-X (qwen-amd 01.12.2026): also where the connections write no int8 codes (q8_fed 0, the MXF line) -- the delta-net
+     * in-projection's own int8 quantiser then makes the quarter's codes (checked below: every such layer's in-projection is int8
+     * with its op_q) */
     if (fn4_env_on("RADIANCE_FN4_QCG") && fn4_env_on("RADIANCE_FN4_SPHC") && g.world == 4 && m.pipe_on && !g.w_bf16 &&
-        m.a_x.q8_fed && m.a_x.q8 && m.a_x.s8 && m.gcfg.n_head_v_all > 0 && (2 * m.gcfg.n_head_v_all) % 32 == 0 &&
-        g.n_embd % 64 == 0)
+        m.a_x.q8 && m.a_x.s8 && m.gcfg.n_head_v_all > 0 && (2 * m.gcfg.n_head_v_all) % 32 == 0 &&
+        g.n_embd % 64 == 0) {
         m.b_abq = decl_b(b, nm.f("qcg_ab"), g.act_dtype, {T, 2 * m.gcfg.n_head_v_all});
+        m.qcg_x = !m.a_x.q8_fed;
+    }
     m.b_gq   = decl_b(b, nm.f("gdn_q"),    g.act_dtype, {T, m.gcfg.n_head_k, m.gcfg.head_k});
     m.b_gk   = decl_b(b, nm.f("gdn_k"),    g.act_dtype, {T, m.gcfg.n_head_k, m.gcfg.head_k});
     m.b_gv   = decl_b(b, nm.f("gdn_v"),    g.act_dtype, {T, m.gcfg.n_head_v, m.gcfg.head_v});
@@ -2514,15 +2523,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             for (const Layer& lay : m.layers)
                 if (!lay.full && lr_held(m, &lay - m.layers.data())) {
                     ++ngdn;
-                    /* the in-projection reads the connections' int8 codes and quantises nothing itself (a_x's q8 / s8 only) */
-                    nabr += lay.gdn.op_abr && lay.gdn.in.i8 && !lay.gdn.in.op_q ? 1 : 0;
+                    /* the in-projection reads the connections' int8 codes and quantises nothing itself (a_x's q8 / s8 only);
+                     * lever QCG-X: or quantises a_x's bf16 rows into a_x's q8 / s8 itself (op_q), which the owner then runs on its
+                     * quarter */
+                    nabr += lay.gdn.op_abr && lay.gdn.in.i8 && (m.qcg_x ? lay.gdn.in.op_q != 0 : !lay.gdn.in.op_q) ? 1 : 0;
                 }
-            if (!m.sp_agq || !m.sp_ags || !m.sp_aga || nabr != ngdn) m.sp_agq = m.sp_ags = m.sp_aga = 0;
+            if (!m.sp_agq || !m.sp_ags || !m.sp_aga || nabr != ngdn) { m.sp_agq = m.sp_ags = m.sp_aga = 0; m.qcg_x = false; }
             if (g.rank == 0 && !ctx->shape_probe)
-                fprintf(stderr, "radiance: qwen4exp: lever QCG (RADIANCE_FN4_QCG; sp_route bit 2097152) %s: a delta-net mixer's "
+                fprintf(stderr, "radiance: qwen4exp: lever QCG%s (RADIANCE_FN4_QCG; sp_route bit 2097152) %s: a delta-net mixer's "
                                 "block input under SP-hc gathered as its int8 codes (%lld B) + f32 scales (%lld B) + every value "
                                 "head's a|b (%lld heads x 2, %lld B; a replicated ssm_ab on %d of %d delta-net layers) = %lld B a row "
                                 "instead of the bf16 row (%lld B); pieces of a multiple of 16 rows, every piece of the step SP\n",
+                        m.qcg_x ? "-X (the codes made by the in-projection's own quantiser on the owner's quarter)" : "",
                         m.sp_agq ? "declared" : "NOT served -- an all_gather_rows form or a layer's replicated a|b did not resolve",
                         (long long)D, (long long)(4 * NB), (long long)m.gcfg.n_head_v_all, (long long)(2 * NA), nabr, ngdn,
                         (long long)(D + 4 * NB + 2 * NA), (long long)(2 * D));
@@ -3500,7 +3512,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         const int64_t NA = 2 * m.gcfg.n_head_v_all;
         RAD_ISSUE_N(c, m.sp_aga, rn(p) * NA, brow_slice(m.b_abq, r0(p), rn(p), NA), RAD_NONE);
     };
-    if (m.b_abq) for (Layer& l : m.layers) l.gdn.ab_fed = false;   /* lever QCG: never a flag left from another step */
+    if (m.b_abq) for (Layer& l : m.layers) l.gdn.ab_fed = l.gdn.codes_fed = false;   /* lever QCG (-X): never a flag left from another step */
     /* A collective on the second lane, ordered behind lane 0 where it reads what lane 0 just
      * wrote (a join to a lane not yet built is a no-op). */
     auto on1 = [&](bool behind0, auto&& issue) {
@@ -4102,6 +4114,9 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                 else bi_read(c, m, nx->hc_mix, T, hq0m(p, spN), hqnm(p, spN), ss_ffn && !projected);
                 bt_rd(c, m, r0(p), rn(p), "rd_mix", (int)lnx, false);   /* lane 1 holds the last piece's rows only */
                 if (qcg_now) {   /* lever QCG: the quarter's codes + scales out first, then its a|b of every head */
+                    /* lever QCG-X: the quarter's codes made here by the in-projection's own quantiser (row-local: the bytes the step's
+                     * op_q would write for these rows) */
+                    if (m.qcg_x && hqnm(p, spN) > 0) nx->gdn.issue_inq(c, hq0m(p, spN), hqnm(p, spN));
                     on1(true, [&] { qcg_codes(p); });
                     if (hqnm(p, spN) > 0) nx->gdn.issue_abr(c, hq0m(p, spN), hqnm(p, spN));
                     on1(true, [&] { qcg_ab(p); });
@@ -4175,7 +4190,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                 if (sp_pm(p, spN) && !qcg_now) nx->hc_mix.codes(c, r0(p), rn(p));
         }
         /* lever QCG: the next block reads every row's a|b from b_abq (its step clears the flag) */
-        if (qcg_now) { nx->gdn.ab_fed = true; ++qcg_n; }
+        if (qcg_now) { nx->gdn.ab_fed = true; nx->gdn.codes_fed = m.qcg_x; ++qcg_n; }
     }
     /* lever QCG: once a count, how many of this step's delta-net block inputs took the codes gather */
     if (qcg && g.rank == 0 && !(m.qcg_seen & (1ull << (qcg_n < 63 ? qcg_n : 63)))) {
@@ -4575,7 +4590,7 @@ static void step_serial_sp(RadCtx* c, const RadBatch* batch, Model& m, const int
                      (fn4_sproute_flag().load(std::memory_order_relaxed) & 4194304) != 0;
     const Layer* qcm_nx = nullptr;
     int qcm_n = 0;
-    if (m.b_abq) for (const Layer& l : m.layers) l.gdn.ab_fed = false;   /* never a flag left from another step */
+    if (m.b_abq) for (const Layer& l : m.layers) l.gdn.ab_fed = l.gdn.codes_fed = false;   /* never a flag left from another step */
     auto qcm_feed = [&](const Layer& nl, const SpSer::Run& r) {
         const int64_t D = g.n_embd, NB = fp8_blocks(D), NA = 2 * m.gcfg.n_head_v_all;
         if (r.hi > r.lo) nl.gdn.issue_abr(c, r.lo, r.hi - r.lo);   /* this rank's rows' a|b of every head */

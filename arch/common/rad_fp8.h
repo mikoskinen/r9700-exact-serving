@@ -844,6 +844,9 @@ struct LinearFP8 {
      * writes E4M3. Read from the weight's encoding. */
     bool       i8 = false;
     rad_op     op_q = 0;
+    /* qwen-amd lever QCG-X (01.12.2026): set by the block for one step whose every row's int8 codes + scales already sit in
+     * a.q8 / a.s8 (the owner quantised its quarter with this op_q and the rows were gathered): the i8 path then issues no op_q */
+    mutable bool q_skip = false;
     /* An int8 weight stored rotated (i8a8h, or a rotated four- or five-bit one): its activation
      * codes are in the 128-wide Hadamard domain, whoever wrote them (had_quant_act_i8g or a
      * rotating producer). */
@@ -1916,7 +1919,7 @@ inline void LinearFP8::step_rows(RadCtx* c, const ActFP8& a, rad_buf y, int64_t 
         return;
     }
     if (i8) {
-        if (op_q)
+        if (op_q && !q_skip)   /* lever QCG-X: the codes came gathered */
             RAD_ISSUE_N(c, op_q, rows, brow_slice(a.x, r0, rows, K), brow_slice(a.q8, r0, rows, K),
                         brow_slice(a.s8, r0, rows, K / RAD_FP8_BLOCK));
         /* fn4 BI wide: a launch of decode rows only ([r0, r0 + rows) inside [0, bi_wide_rows())) above the narrow band */

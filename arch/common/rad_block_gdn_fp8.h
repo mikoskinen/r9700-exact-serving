@@ -131,6 +131,17 @@ struct GdnFP8 {
     rad_weight w_abr = 0;
     rad_op     op_abr = 0;
     mutable bool ab_fed = false;
+    /* qwen-amd lever QCG-X (01.12.2026): with ab_fed, the in-projection's int8 codes + scales of every row came gathered too
+     * (the owner ran in.op_q on its quarter; the MXF line's connections write E4M3, so the int8 linear quantises itself): the
+     * step's in-projection issues no op_q (LinearFP8::q_skip for this step). Set and cleared like ab_fed. */
+    mutable bool codes_fed = false;
+#define RAD_QCG_X 1   /* qwen-amd lever QCG-X is in this tree (codes_fed, issue_inq, LinearFP8::q_skip; tests key on it) */
+    /* lever QCG-X: the owner's quarter [r0, r0 + n) of the block input quantised by the in-projection's own op_q (the same op,
+     * the same rows' bytes as in the step: a row-local quantiser) into the codes planes the gather sends */
+    void issue_inq(RadCtx* c, int64_t r0, int64_t n) const {
+        RAD_ISSUE_N(c, in.op_q, n, brow_slice(w.h.x, r0, n, in.K), brow_slice(w.h.q8, r0, n, in.K),
+                    brow_slice(w.h.s8, r0, n, in.K / RAD_FP8_BLOCK));
+    }
     /* lever QCG: a|b over rows [r0, r0 + n) of the block input into ab_q (every head) */
     void issue_abr(RadCtx* c, int64_t r0, int64_t n) const {
         const int64_t NA = 2 * (cfg.n_head_v_all > 0 ? cfg.n_head_v_all : cfg.n_head_v);
@@ -482,6 +493,10 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
      * recurrent update then reads its heads' a / b columns of ab_q at ab_q's pitch, as the convolution does */
     const bool fed = ab_fed && op_abr;
     ab_fed = false;
+    /* lever QCG-X: this step's in-projection takes the gathered codes (q_skip off again when the step returns) */
+    struct QSkip { const LinearFP8& l; ~QSkip() { l.q_skip = false; } } qskip_guard{ in };
+    in.q_skip = fed && codes_fed && in.i8 && in.op_q;
+    codes_fed = false;
     /* The two parts of `w.in.x`: the convolution's [q|k|v], then the output gate. */
     const int64_t conv_dim = cfg.conv_dim();
     const int64_t v_dim    = cfg.v_dim();
