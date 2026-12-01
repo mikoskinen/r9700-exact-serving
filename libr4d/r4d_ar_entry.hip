@@ -1532,20 +1532,25 @@ extern "C" int r4d_rad_ar_twoshot_3rank_ti8(const RadArgs* a, RadStream s) {
  * resolved tunable (4 x 1024 by default). The grid and the shards are unchanged, so every rank still
  * pairs block b with block b, and each element's fold over the ranks is the same. -1 until read. */
 static std::atomic<int> g_ar_lane_threads{-1};
-static int ar_lane_threads() {
+/* qwen-amd lever PCP (01.12.2026): ar_lanethreads 257 .. 511 = 256 threads a block AND a PACED PUSH at (value - 256) GB/s a card a
+ * direction (the SP rows' raw RS / AG at prefill sizes: ar_lane_pace below; 0 = unpaced = today). The core forwards 0..1024. */
+static bool ar_lane_threads_ok(int t) { return t == 0 || t == 256 || t == 512 || t == 1024 || (t > 256 && t < 512); }
+static int ar_lane_threads_raw() {
     int v = g_ar_lane_threads.load(std::memory_order_relaxed);
     if (v < 0) {
         const char* e = std::getenv("RADIANCE_FN4_AR_LANE_THREADS");
         int t = (e && *e) ? std::atoi(e) : 0;
-        if (t != 256 && t != 512 && t != 1024) t = 0;
+        if (!ar_lane_threads_ok(t)) t = 0;
         int want = -1;
         g_ar_lane_threads.compare_exchange_strong(want, t, std::memory_order_relaxed);
         v = g_ar_lane_threads.load(std::memory_order_relaxed);
     }
     return v;
 }
+static int ar_lane_threads() { const int v = ar_lane_threads_raw(); return v > 256 && v < 512 ? 256 : v; }
+static int ar_lane_pace() { const int v = ar_lane_threads_raw(); return v > 256 && v < 512 ? v - 256 : 0; }
 extern "C" int r4d_ar_lane_threads_set(int threads) {
-    if (threads != 0 && threads != 256 && threads != 512 && threads != 1024) return -1;
+    if (!ar_lane_threads_ok(threads)) return -1;
     g_ar_lane_threads.store(threads, std::memory_order_relaxed);
     return 1;
 }
@@ -1699,6 +1704,17 @@ static int sp_rows(const RadArgs* a, RadStream s, int op_kind) {
         ar_lane_form(a, &lt, &lb);   /* lever LSK: lane_kind 1 -> the second pair where set */
         if (lt > 0) c.nthreads = lt;
         if (lb > 0) c.nblocks = lb < c.in->max_blocks ? lb : c.in->max_blocks;
+        /* qwen-amd lever PCP: a paced push on the raw RS / AG at prefill sizes -- every thread's push iteration i not before its
+         * first + i x pace ticks (wall_clock64, 100 MHz): pace = the block grid's bytes an iteration (nblocks x nthreads x 16 B x 3
+         * peers) at P GB/s, in acq bits 12-23 (every other reader masks its own bits). The same words, addresses, fold. */
+        const int P = r4d_geti_or(a, "lane_kind", 0) == 1 ? 0 : ar_lane_pace();
+        if (P > 0 && (op == 2 || op == 3) && c.numel >= 1048576) {
+            const double ns = (double)c.nblocks * (double)c.nthreads * 16.0 * 3.0 / (double)P;   /* bytes / (GB/s) = ns */
+            long t = (long)(ns / 10.0 + 0.5);
+            if (t < 1) t = 1;
+            if (t > 4095) t = 4095;
+            c.acq |= (int)(t << 12);
+        }
     }
     if (c.nthreads % 32) return RAD_E_INVAL;
     const ArInst* in = c.in;

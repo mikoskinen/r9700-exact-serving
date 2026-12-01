@@ -136,6 +136,16 @@ __device__ __forceinline__ void sp_arrive(const R4DArWidePeers<S, NPEERS>& peers
   }
   __syncthreads();
 }
+/* qwen-amd lever PCP (01.12.2026): the paced push -- acq bits 12-23 = ticks (wall_clock64, 100 MHz) between a thread's push
+ * iterations (r4d_ar_entry.hip sets them from ar_lanethreads 257..511); 0 = unpaced. A thread's iteration i waits until its first
+ * iteration's time + i x pace: the grid's stores leave at the paced rate instead of as one burst that fills the write path (GO13 T7:
+ * a lane-0 kernel starting in a push's first ~60 % runs 3-30x its alone time). Timing only: the same stores, in the same order. */
+__device__ __forceinline__ int sp_pace(int acq) { return (acq >> 12) & 4095; }
+__device__ __forceinline__ void sp_pace_wait(int pace, unsigned long long t0, int it) {
+  if (!pace) return;
+  const unsigned long long due = t0 + (unsigned long long)it * (unsigned long long)pace;
+  while (wall_clock64() < due) __builtin_amdgcn_s_sleep(1);
+}
 #define R4D_AR_ARRIVE_ALL 128   /* acq bit 7: the SP rows' raw RS and AG arrive first (ar_fence form 9) */
 #define R4D_AR_ARRIVE_RS 256    /* acq bit 8: the raw RS only (ar_fence form 10) */
 
@@ -184,7 +194,11 @@ __global__ void r4d_ar_rs_rows_raw_kernel(T* __restrict__ buf, R4DArWidePeers<ch
       kE[p] = 4 * (gB < ng ? gB : ng);
       kmax = kE[p] > kmax ? kE[p] : kmax;
     }
+    const int pace = sp_pace(acq);   /* lever PCP */
+    const unsigned long long pt0 = pace ? wall_clock64() : 0ull;
+    int pit = 0;
     for (int k = 4 * gA + tid; k < kmax; k += nt) {
+      sp_pace_wait(pace, pt0, pit++);
       uint4 v[NPEERS];
 #pragma unroll
       for (int p = 0; p < NPEERS; ++p) if (k < kE[p]) v[p] = *reinterpret_cast<const uint4*>(src[p] + (long)k * TI8_EPL);
@@ -264,8 +278,12 @@ __global__ void r4d_ar_ag_rows_kernel(T* __restrict__ buf, R4DArWidePeers<char, 
     sp_shard(rank, n_rows, q, rg, g0, ng);
     T* mine = buf + g0 * (UPG * TI8_EPL);
     const int gM = gB < ng ? gB : ng;
+    const int pace = RAW ? sp_pace(acq) : 0;   /* lever PCP */
+    const unsigned long long pt0 = pace ? wall_clock64() : 0ull;
+    int pit = 0;
     for (int k = UPG * gA + tid; k < UPG * gM; k += nt) {
       if constexpr (RAW) {
+        sp_pace_wait(pace, pt0, pit++);
         const uint4 w = *reinterpret_cast<const uint4*>(mine + (long)k * TI8_EPL);
 #pragma unroll
         for (int p = 0; p < NPEERS; ++p) r4d_ar_push16((uint4*)pslot[p] + k, w, drain, acq);   /* fn4 PFF */
