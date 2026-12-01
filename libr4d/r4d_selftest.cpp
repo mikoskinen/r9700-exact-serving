@@ -37451,6 +37451,31 @@ static void ar8_perf_worker(Ar8Perf* t) {
                 std::memcpy(&h[(size_t)i * 4], &v, 4); std::memcpy(&want[(size_t)i * 4], &acc, 4);
             }
         }
+        /* qwen-amd lever CWE probe (01.12.2026): R4D_SELFTEST_AR4_INPUT=<printf pattern, %d = rank> feeds every rank's message from a
+         * file of raw bf16 words (e.g. the engine's RADIANCE_FN4_SPDUMP block dumps: real activations / partials) instead of
+         * ar_rough_value, whose exponents over 2^-12..2^12 send every coded-wire group raw; the oracle is the files' fp32 fold in
+         * ascending rank. A file shorter than the message, or fp32 messages: the generated input stays. */
+        if (const char* inpat = std::getenv("R4D_SELFTEST_AR4_INPUT"); inpat && *inpat && bf) {
+            std::vector<std::vector<uint16_t>> fr((size_t)t->world);
+            bool ok = true;
+            for (int r = 0; r < t->world && ok; ++r) {
+                char fn[1024];
+                std::snprintf(fn, sizeof fn, inpat, r);
+                FILE* f = std::fopen(fn, "rb");
+                fr[(size_t)r].resize((size_t)n);
+                ok = f && std::fread(fr[(size_t)r].data(), 2, (size_t)n, f) == (size_t)n;
+                if (f) std::fclose(f);
+            }
+            if (ok) {
+                for (int64_t i = 0; i < n; ++i) {
+                    float acc = 0.0f;
+                    for (int r = 0; r < t->world; ++r) acc += h_bf16(fr[(size_t)r][(size_t)i]);
+                    const uint16_t b = fr[(size_t)t->rank][(size_t)i], w = h_to_bf16(acc);
+                    std::memcpy(&h[(size_t)i * 2], &b, 2); std::memcpy(&want[(size_t)i * 2], &w, 2);
+                }
+                if (t->rank == 0 && si == 0) std::printf("perfar4: R4D_SELFTEST_AR4_INPUT -- every rank's message from %s\n", inpat);
+            } else if (t->rank == 0) std::printf("perfar4: R4D_SELFTEST_AR4_INPUT %s unreadable for %lld values: the generated input\n", inpat, (long long)n);
+        }
         if (t->rc_init == RAD_OK) st_memcpy(in, h.data(), (size_t)n * esz, hipMemcpyHostToDevice);
         const uint32_t dt = bf ? RAD_BF16 : RAD_F32;
         /* SP's raw rows run in place on `in` (their timed launches rewrite it), so a checked config after one
