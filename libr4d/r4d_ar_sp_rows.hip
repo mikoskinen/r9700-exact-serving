@@ -246,7 +246,9 @@ __global__ void r4d_ar_rs_rows_raw_kernel(T* __restrict__ buf, R4DArWidePeers<ch
 // (1) the whole-card pre-pass: this rank's contribution to peer p's shard coded into staging region p (p = the peer index of
 // R4DArWidePeers: peer rank p < rank ? p : p + 1); a wave a 32-chunk step, the waves of every peer in one grid.
 #ifndef R4D_CWE_MUT
-#define R4D_CWE_MUT 0   /* the card gate's control lib (-DR4D_CWE_MUT=1): peer 0's last packed unit of each block range is not pushed */
+#define R4D_CWE_MUT 0   /* the control libs: 1 = peer 0's last packed unit of each block range not pushed (invisible where every group is
+                                 raw, as the selftest stress's rough values make them: GO24's gate); 2 = before the fold, the first peer's chunk
+                                 c0 of each block forced raw with a constant shadow value (wrong whatever the data) */
 #endif
 template <int WS>
 __global__ void r4d_sp_cwe_enc_kernel(const int4* __restrict__ buf4, char* __restrict__ stage, long stage_rb, int n_rows, int rg,
@@ -306,7 +308,7 @@ __global__ void r4d_ar_rs_rows_cwe_kernel(T* __restrict__ buf, R4DArWidePeers<ch
     sreg[p] = stage + (size_t)p * (size_t)stage_rb;
     dreg[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride_bytes;
     hi[p] = cwe_pk_hi(c0, c1 < SLp[p] ? c1 : SLp[p]);
-    if (R4D_CWE_MUT && p == 0 && hi[p] > cwe_pk_lo(c0)) hi[p] -= 1;   /* the control lib */
+    if (R4D_CWE_MUT == 1 && p == 0 && hi[p] > cwe_pk_lo(c0)) hi[p] -= 1;   /* control lib 1 */
     himax = hi[p] > himax ? hi[p] : himax;
   }
   for (int i = cwe_pk_lo(c0) + tid; i < himax; i += nt) {
@@ -330,6 +332,14 @@ __global__ void r4d_ar_rs_rows_cwe_kernel(T* __restrict__ buf, R4DArWidePeers<ch
   const char* regs[WS];
 #pragma unroll
   for (int r = 0; r < WS; ++r) regs[r] = my_base + ((size_t)parity * WS + r) * (size_t)slot_stride_bytes;
+#if R4D_CWE_MUT == 2
+  if (tid == 0 && c0 < (c1 < SLm ? c1 : SLm)) {   /* control lib 2 */
+    const R4dArcRegion rg = r4d_arc_region(regs[rank == 0 ? 1 : 0], SLm);
+    reinterpret_cast<unsigned char*>(rg.bases)[c0 / 8] = 0xFFu;
+    rg.shadow[c0] = make_int4(0x3f803f80, 0x3f803f80, 0x3f803f80, 0x3f803f80);
+  }
+  __syncthreads();
+#endif
   cwe_fold_range<WS>(buf + g0 * TI8_GROUP, regs, rank, SLm, c0, c1 < SLm ? c1 : SLm, tid, nt);
   if (tl) { __syncthreads(); r4d_ar_tl_stamp(tl, 3); }
 }

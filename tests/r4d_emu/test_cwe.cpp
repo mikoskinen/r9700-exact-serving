@@ -121,7 +121,7 @@ __global__ void push_kernel(const char* stage, long stage_rb, char* d0, char* d1
 }
 /* r4d_ar_rs_rows_cwe_kernel's fold phase */
 __global__ void fold_kernel(__hip_bfloat16* buf, const char* r0, const char* r1, const char* r2, const char* r3, int n_rows,
-                            int rg, int rank, int desc) {
+                            int rg, int rank, int desc, int mut2) {
     const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
     const int q = (n_rows + WS - 1) / WS;
     int c0, c1;
@@ -130,6 +130,14 @@ __global__ void fold_kernel(__hip_bfloat16* buf, const char* r0, const char* r1,
     sp_shard(rank, n_rows, q, rg, g0, ng);
     const int SLm = 4 * ng;
     const char* regs[WS] = { r0, r1, r2, r3 };
+    if (mut2) {   /* r4d_ar_rs_rows_cwe_kernel's R4D_CWE_MUT == 2 block, verbatim */
+        if (tid == 0 && c0 < (c1 < SLm ? c1 : SLm)) {
+            const R4dArcRegion rgn = r4d_arc_region(regs[rank == 0 ? 1 : 0], SLm);
+            reinterpret_cast<unsigned char*>(rgn.bases)[c0 / 8] = 0xFFu;
+            rgn.shadow[c0] = make_int4(0x3f803f80, 0x3f803f80, 0x3f803f80, 0x3f803f80);
+        }
+        __syncthreads();
+    }
     cwe_fold_range<WS>(buf + g0 * CWE_GROUP, regs, rank, SLm, c0, c1 < SLm ? c1 : SLm, tid, nt, desc ? 32 : 0);
 }
 /* r4d_ar_rs_rows_raw_kernel's fold, verbatim in its arithmetic: peers' raw words straight from their partials */
@@ -173,6 +181,16 @@ std::vector<uint16_t> pattern(const char* kind, int rank, size_t n) {
         return v;
     }
     if (!std::strcmp(kind, "bin")) { for (size_t i = 0; i < n; ++i) v[i] = (uint16_t)(g_rng() & 0xffffu); return v; }
+    if (!std::strcmp(kind, "rough")) {   /* r4d_selftest's ar_rough_value, verbatim: the card gate's stress input (every group raw) */
+        for (size_t i = 0; i < n; ++i) {
+            uint64_t h = (uint64_t)i * 0x9E3779B97F4A7C15ull ^ ((uint64_t)rank + 1) * 0xC2B2AE3D27D4EB4Full;
+            h ^= h >> 29; h *= 0xBF58476D1CE4E5B9ull; h ^= h >> 32;
+            const float m = (float)(128 + (int)(h & 127)) / 128.0f;
+            const int e = (int)((h >> 7) % 25) - 12;
+            v[i] = f2b(((h >> 12) & 1 ? -1.0f : 1.0f) * std::ldexp(m, e));
+        }
+        return v;
+    }
     for (size_t i = 0; i < n; ++i) {
         const size_t g = i / 64, j = i % 64;
         const uint16_t sg = (j & 1) ? 0x8000u : 0u;
@@ -248,7 +266,7 @@ bool run(const char* kind, int n_rows, int nb, int nt, int mut, std::string* det
     for (int o = 0; o < WS; ++o)
         R4D_EMIT(nullptr, fold_kernel, dim3((unsigned)nb), dim3((unsigned)nt), 0,
                  reinterpret_cast<__hip_bfloat16*>(x[(size_t)o].data()), (const char*)reg(o, 0), (const char*)reg(o, 1),
-                 (const char*)reg(o, 2), (const char*)reg(o, 3), n_rows, RG, o, mut == 5 && o == 0 ? 1 : 0);
+                 (const char*)reg(o, 2), (const char*)reg(o, 3), n_rows, RG, o, mut == 5 && o == 0 ? 1 : 0, mut == 6 ? 1 : 0);
     for (int o = 0; o < WS; ++o)
         R4D_EMIT(nullptr, raw_fold_kernel, dim3((unsigned)nb), dim3((unsigned)nt), 0,
                  reinterpret_cast<__hip_bfloat16*>(xr[(size_t)o].data()),
@@ -290,7 +308,7 @@ int main() {
     struct C { const char* kind; int rows, nb, nt; };
     const C cs[] = { { "act", 32, 12, 256 }, { "actz", 32, 12, 256 }, { "edge", 32, 12, 256 }, { "bin", 32, 12, 256 },
                      { "act", 29, 5, 256 }, { "edge", 29, 12, 64 }, { "act", 8, 12, 256 }, { "edge", 8, 1, 64 },
-                     { "act", 32, 1, 256 }, { "bin", 29, 5, 64 } };
+                     { "act", 32, 1, 256 }, { "bin", 29, 5, 64 }, { "rough", 32, 12, 256 }, { "rough", 29, 5, 64 } };
     for (const C& c : cs) {
         std::string d;
         double ratio = 0;
@@ -312,11 +330,19 @@ int main() {
         { 2, "act", "one packed sign bit flipped after the push" },
         { 4, "act", "one base byte changed after the push" },
         { 3, "edge", "the raw groups' shadow chunks not pushed" },
-        { 5, "act", "owner 0 reads its regions at a layout 32 chunks off (the base words misplaced)" } };
+        { 5, "act", "owner 0 reads its regions at a layout 32 chunks off (the base words misplaced)" },
+        { 6, "act", "control lib 2 (R4D_CWE_MUT == 2): the first peer's chunk c0 of each block forced raw with a constant" },
+        { 6, "rough", "control lib 2 on the card gate's stress input (r4d_selftest ar_rough_value)" } };
     for (const M& m : ms) {
         std::string d;
         const bool same = run(m.kind, 32, 12, 256, m.m, &d);
         check(!same, fmt("control caught (%s): the coded fold differs", m.what), d);
+    }
+    {   /* GO24's gate: control lib 1 on the stress's rough values -- every group raw, so the packed words are never read: invisible */
+        std::string d;
+        const bool same = run("rough", 32, 12, 256, 1, &d);
+        check(same, "control lib 1 on the card gate's rough values is INVISIBLE (every group raw: the packed unit it skips is never "
+                    "decoded) -- why GO24's control did not fail", d);
     }
     std::printf("%s: %d cases, %d failures\n", g_fail ? "FAIL" : "PASS", g_cases, g_fail);
     return g_fail ? 1 : 0;
