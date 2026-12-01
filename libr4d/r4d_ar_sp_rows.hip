@@ -109,6 +109,36 @@ __global__ void r4d_ar_rs_rows_ti8_kernel(T* __restrict__ buf, R4DArWidePeers<ch
   }
 }
 
+// qwen-amd lever ARR (01.12.2026; ar_fence forms 9 / 10, acq bit 7 = RS and AG, bit 8 = RS only): ARRIVE BEFORE PUSHING. Each
+// block tells the same block of every peer that this rank has reached this launch (value 2s - 1: the launch's own odd word, as
+// the two-shot's first hop takes it; the push's handshake then takes 2s, counters only grow) and waits until every peer has said
+// the same, and only then pushes. Why (GO13 T7 stamps, 4 cards on one clock): the MoE reduce-scatter of piece 0 starts up to
+// ~1.1 ms apart across the ranks (expert load + card 2's ~4-7 % slower kernels), and the early ranks' pushes land in the late
+// rank WHILE it still runs its MXF down and gather: there the down takes 458-504 us vs 312-346 quiet, the gather 104-115 vs
+// 62-71 -- so the late rank gets later. Arriving first keeps every rank's pushes off a rank that is still computing; the words,
+// their addresses and the fold are unchanged (exact by construction). No data is published here: relaxed system-scope flag
+// stores, no writeback, no acquire.
+template <int WS, typename S, int NPEERS>
+__device__ __forceinline__ void sp_arrive(const R4DArWidePeers<S, NPEERS>& peers, unsigned int* __restrict__ my_flags, int b,
+                                          int rank, unsigned int val) {
+  const int tid = threadIdx.x;
+  if (tid == 0) {
+#pragma unroll
+    for (int p = 0; p < NPEERS; ++p) r4d_ar_store_sys_rlx(&peers.flags[p][(size_t)b * WS + rank], val);
+  }
+  if (tid < NPEERS) {
+    const unsigned int* f = &my_flags[(size_t)b * WS + peers.rank[tid]];
+    unsigned long long z = 0;
+    while ((int)(r4d_ar_load_sys_rlx(f) - val) < 0) {
+      __builtin_amdgcn_s_sleep(2);
+      if (++z > R4D_AR_SPIN_MAX) __builtin_trap();  // lockstep violation
+    }
+  }
+  __syncthreads();
+}
+#define R4D_AR_ARRIVE_ALL 128   /* acq bit 7: the SP rows' raw RS and AG arrive first (ar_fence form 9) */
+#define R4D_AR_ARRIVE_RS 256    /* acq bit 8: the raw RS only (ar_fence form 10) */
+
 // fn4 SP-hc on the exact line (12.11.2026): the reduce-scatter on RAW payload words -- every rank pushes its raw
 // contribution to each peer-owned shard; the owner folds every rank's words (its own included) in fp32 in ascending
 // source rank and rounds once, the four-rank exact all-reduce's per-element arithmetic (its two-shot's first half).
@@ -139,6 +169,7 @@ __global__ void r4d_ar_rs_rows_raw_kernel(T* __restrict__ buf, R4DArWidePeers<ch
 #pragma unroll
   for (int p = 0; p < NPEERS; ++p)
     pslot[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride_bytes;
+  if (acq & (R4D_AR_ARRIVE_ALL | R4D_AR_ARRIVE_RS)) sp_arrive<WS>(peers, my_flags, b, rank, 2u * s - 1u);   /* lever ARR */
 
   // ---- my contribution to each peer-owned shard, raw, into its owner's slot for me
   if constexpr (XP) {
@@ -226,6 +257,7 @@ __global__ void r4d_ar_ag_rows_kernel(T* __restrict__ buf, R4DArWidePeers<char, 
     pslot[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride_bytes;
 
   static_assert(UPG == 4 || (RAW && UPG == 1), "16-byte unit rows are raw only");
+  if (RAW && (acq & R4D_AR_ARRIVE_ALL)) sp_arrive<WS>(peers, my_flags, b, rank, 2u * s - 1u);   /* lever ARR */
   // ---- my shard to every peer; on the ti8 wire I keep the decode of my own words
   {
     long g0; int ng;

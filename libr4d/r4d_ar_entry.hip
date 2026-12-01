@@ -1149,7 +1149,7 @@ static std::atomic<int> g_ar_fence{-1};
 /* lever L2P (Qwen loop round 86, QUEUE Q170): the value is FORM + 16 x PUSH -- form 0..8 as above, push 0..4 the SP rows'
  * raw push words' store form (r4d_ar_wide.h r4d_ar_push16: 1 th:TH_STORE_NT, 2 scope:SCOPE_SYS, 3 NT + SYS, 4 BYPASS + SYS;
  * 0 today's store). Push 0 = every value of before this lever, byte for byte. */
-static bool ar_fence_ok(int v) { return v >= 0 && (v & 15) <= 8 && (v >> 4) <= 4; }
+static bool ar_fence_ok(int v) { return v >= 0 && (v & 15) <= 10 && (v >> 4) <= 4; }   /* qwen-amd lever ARR: forms 9 / 10 */
 static int ar_fence(const RadArgs* a) {
     int v = g_ar_fence.load(std::memory_order_relaxed);
     if (v < 0) {
@@ -1175,6 +1175,10 @@ static void ar_fence_apply(const RadArgs* a, ArCall* c, bool sys_push) {
         case 5: c->drain = sys_push ? 7 : 5; c->acq = 3; break;
         case 6: c->drain = 3; c->acq = 0 | 8; break;   /* fn4 PF prio: form 1 + the waves at s_setprio 3 */
         case 7: c->drain = 3; c->acq = 4 | 8; break;   /* form 2 + s_setprio 3 */
+        /* qwen-amd lever ARR (01.12.2026): form 1 + ARRIVE BEFORE PUSHING on the SP rows' raw halves (r4d_ar_sp_rows.hip sp_arrive):
+         * 9 = the raw RS and the raw AG, 10 = the raw RS only (acq bits 7 / 8; every other kernel ignores them) */
+        case 9: c->drain = 3; c->acq |= 128; break;
+        case 10: c->drain = 3; c->acq |= 256; break;
         default: break;
     }
     /* lever L2P: the raw halves' push store form in acq bits 4-6 (only kernels whose pushes go through r4d_ar_push16 read
