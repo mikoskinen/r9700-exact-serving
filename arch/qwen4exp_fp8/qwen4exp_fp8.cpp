@@ -3283,6 +3283,17 @@ static std::atomic<int>& fn4_pfh_flag() {
     }()};
     return f;
 }
+/* qwen-amd sched lane (01.12.2026): the core switch sched_form (NEW, after the qwen-mem lane's mem_form; POST 0..255, start env
+ * RADIANCE_FN4_SCHED_FORM; SWITCH MAP in qwen-port/QWEN-LANES-BRIEF-1201.md). Bit 1 = lever PFC (libr4d r4d_pfc.h, this plugin does
+ * not read it); bit 2 = lever PPW (step_pipelined's P4J branch, below); 4..128 reserved for the lane. 0 = today. */
+static std::atomic<int>& fn4_schedform_flag() {
+    static std::atomic<int> f{[] {
+        const char* v = std::getenv("RADIANCE_FN4_SCHED_FORM");
+        const int n = v && *v ? std::atoi(v) : 0;
+        return n >= 0 && n <= 255 ? n : 0;
+    }()};
+    return f;
+}
 /* qfn-on-ds lever OMS (Qwen loop round 93, QUEUE Q190; pf_hide bit 16): a trunk step with no logits row (n_out 0: a prompt's mid
  * chunk) skips the output mixer's read -- nothing reads its x (the MTP head gathers the wide stream m.b_h, the next step's embedding
  * overwrites a_x.x); FINDINGS DEV note 07:00: K x ~0.43 ms a step on card 0. Kept under the engine tracer (it traces that x) and on a
@@ -3696,6 +3707,18 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         const bool pmk_l = pmk && spo && !pair_on && !pair_sp_now && K >= 2 && K <= 8 &&
                            [&] { for (int64_t q = 0; q < K; ++q) if (!sp_p(q)) return false; return true; }();
         if (pmk_l) { ms.mk = &mk; ms.rows = R; }
+        /* qwen-amd lever PPW (sched lane, sched_form bit 2): in the P4J branch (one joint group: 2 <= K <= J), lane 0 waits for the ONE
+         * collective an op reads instead of the whole second lane -- the connection write hw_mix(p) for its mixer reduce-scatter RS_mix(p)
+         * (lane marks 0..3, recorded behind each RS as fn4 PF marks record them), the codes of piece p (and the routers behind them) for
+         * its gather AG_ffn(p) (marks 4..7). Why (next/qwen-sched sched-sim / sched-design on GO29's stamps): with today's whole-lane
+         * waits a slower but less freezing push form (8 x 256 lane blocks, SDMA) makes lane 0 wait at these sites; the per-piece waits are
+         * the simulator's D1 + D2 (-0.2 ms on today's pushes, -9.2 with 8 x 256 on card 2). Issue order / wait placement only: the same
+         * ops on the same operands; every reader still waits for what it reads (RS_mix(p) before hw_mix(p); AG_ffn(p) before codes(p) and
+         * the routers of pieces <= p, the second lane running its collectives in order); a mark not taken falls back to the whole-lane
+         * wait (waitm). */
+        const bool ppw_l = (fn4_schedform_flag().load(std::memory_order_relaxed) & 2) != 0 && pair_sp_now && join_l && !pmk_l &&
+                           K >= 2 && K <= J && K <= 4;
+        if (ppw_l) { ms.mk = &mk; ms.rows = R; }
         ArPieces pc{};
         pc.rows = R; pc.done = mix_ar_piece; pc.u = &ms; pc.cu = gcu;
         if (gpf) pc.min_last = kBiNarrowRows;   /* lever GPF: a (R, <= 64)-row step's mixer runs whole, as at K >= 3 */
@@ -3723,8 +3746,8 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         auto waitm = [&](int k) {
             if (k < 16 && (mk & (1u << k))) { if (!nowait) rad_lane_join(c, 0x200 + k, 0); mk &= ~(1u << k); } else wait1();
         };
-        if (pmk_l && pc.handed == 0) mark1(0);
-        if (!pmk_l) wait1();   /* fn4 PF marks: the spo branch below waits piece by piece */
+        if ((pmk_l || ppw_l) && pc.handed == 0) mark1(0);
+        if (!pmk_l && !ppw_l) wait1();   /* fn4 PF marks / lever PPW: the branches below wait piece by piece */
         int64_t issued = pc.handed > 0 ? pc.handed : 1;
         int64_t sp_pend = -1;   /* fn4 SP-hc: a piece whose MoE reduce-scatter is still to be issued */
         int64_t pp_lo = 0, pp_n = 0;   /* qfn-on-ds P2S: the last pass's pieces [pp_lo, pp_lo + pp_n) still to be reduce-scattered */
@@ -3787,25 +3810,37 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
              * group form): every earlier piece's shared arm ahead too (each finish then = its gather, its reduce-scatter right
              * behind it). Without bit 4, bit 2 stays a no-op here. Issue order only: the same ops on the same operands. */
             int grp_first = 0, grp_sh = 0;   /* lever GRFP: the group's first pieces routed ahead / shared arms issued ahead */
-            if (1 >= issued) { on1(!behind, [&] { ar_mix(1); }); behind = true; issued = 2; }
+            if (1 >= issued) { on1(!behind, [&] { ar_mix(1); }); behind = true; issued = 2; if (ppw_l) mark1(1); }
             {
+                if (ppw_l) waitm(0);   /* lever PPW: RS_mix(0) only */
                 const bool ss0 = hw(l.hc_mix, 0);
                 bt_pt(c, m, m.b_h, r0(0), rn(0), "h_mix", (int)li);
                 hr(l.hc_ffn, 0, ss0);
                 bt_rd(c, m, r0(0), rn(0), "rd_ffn", (int)li, true);
             }
-            wait1();
+            if (!ppw_l) wait1();   /* lever PPW: AG_ffn(0) is ordered behind the read by on1's join; RS_mix(1..) by marks */
             on1(true, [&] { ag_p(0); });
+            if (ppw_l) mark1(4);   /* lever PPW: AG_ffn(0) */
             for (int64_t p = 0; p < K; ++p) {
                 if (p + 1 < K) {
-                    if (p + 2 < K && p + 2 >= issued) { on1(!behind, [&] { ar_mix(p + 2); }); behind = true; issued = p + 3; }
+                    if (p + 2 < K && p + 2 >= issued) {
+                        on1(!behind, [&] { ar_mix(p + 2); }); behind = true; issued = p + 3;
+                        if (ppw_l) mark1((int)p + 2);   /* lever PPW: RS_mix(p + 2) */
+                    }
+#ifndef RAD_PPW_MUT
+#define RAD_PPW_MUT 0   /* the host test's CONTROL only (mxf_ppw_test -DRAD_PPW_MUT=1): the wait for RS_mix(p + 1) dropped -> races */
+#endif
+                    if (ppw_l && !RAD_PPW_MUT) waitm((int)p + 1);   /* lever PPW: RS_mix(p + 1) only */
                     const bool ss = hw(l.hc_mix, p + 1);
                     bt_pt(c, m, m.b_h, r0(p + 1), rn(p + 1), "h_mix", (int)li);
                     hr(l.hc_ffn, p + 1, ss);
                     bt_rd(c, m, r0(p + 1), rn(p + 1), "rd_ffn", (int)li, true);
                 }
-                wait1();
-                if (p + 1 < K) on1(true, [&] { ag_p(p + 1); });
+                if (ppw_l) waitm(4 + (int)p); else wait1();   /* lever PPW: AG_ffn(p) only (the codes of p, the routers of <= p) */
+                if (p + 1 < K) {
+                    on1(true, [&] { ag_p(p + 1); });
+                    if (ppw_l) mark1(4 + (int)p + 1);   /* lever PPW: AG_ffn(p + 1) */
+                }
                 const int64_t q0 = (p / J) * J;                    /* the group's first piece */
                 const bool last = p == K - 1 || p - q0 == J - 1;   /* the group's last piece: its pass goes out here */
                 if (last && pp_n > 0) {   /* the previous group's pending reduce-scatter beside this pass */
@@ -5297,6 +5332,11 @@ int fn4_switch_impl(const char* name, int value) {
         rad::arch::fn4_x3probe_flag().store((value & 128) ? 1 : 0, std::memory_order_relaxed);
         rad::arch::fn4_qsaprobe_flag().store((value & 16384) ? 1 : 0, std::memory_order_relaxed);   /* PF probe QSP */
         rad::arch::fn4_qrs_flag().store((value & 32768) ? 1 : 0, std::memory_order_relaxed);       /* lever QRS */
+        return 1;
+    }
+    if (name && std::strcmp(name, "sched_form") == 0) {   /* qwen-amd sched lane: bit 2 lever PPW (step_pipelined); bit 1 is libr4d's PFC */
+        if (value < 0 || value > 255) return -1;
+        qwen4exp_fp8::fn4_schedform_flag().store(value, std::memory_order_relaxed);
         return 1;
     }
     if (name && std::strcmp(name, "hc_sp") == 0) {   /* fn4 SP-hc proper (step_pipelined; RADIANCE_FN4_SPHC=1 declares; 2 pipelined order) */
