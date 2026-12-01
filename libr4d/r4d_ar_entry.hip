@@ -25,6 +25,7 @@
 #include "r4d.h"
 #include "r4d_ar_shards.h"
 #include "r4d_ar_links.h"
+#include "r4d_ar_coded.h"   /* qwen-amd lever CWE: r4d_arc_region_bytes (the staging size) */
 #include "r4d_ar_arc.h"     /* lever ARC (ds41-int10): the coded wire at overlap 0, fn4 ds41_arcoded */
 
 #include <atomic>
@@ -182,6 +183,9 @@ struct ArInst {
     long my_scratch = 0, my_flags = 0, my_seq = 0, locpack = 0;
     /* A 2-rank host-mailbox instance's VRAM mirror of its slots, 0 otherwise (r4d_ar_seq.h). */
     long my_stage = 0;
+    /* qwen-amd lever CWE: the coded reduce-scatter's local staging (three coded regions of the longest shard), coarse-grained,
+     * allocated only where RADIANCE_FN4_AR_CWE is set at start (a four-rank bf16 P2P instance); 0 = the form never applies */
+    long cwe_stage = 0, cwe_stage_bytes = 0;
     long peer_scratch[R4D_MAX_PEERS] = { 0 };
     long peer_flags  [R4D_MAX_PEERS] = { 0 };
     long slot_bytes = 0;      /* per-slot capacity, 16-byte aligned                  */
@@ -457,6 +461,17 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
                                   handle, &hlen));
     }
 
+    /* qwen-amd lever CWE: declared by RADIANCE_FN4_AR_CWE (any value but 0) -- three coded regions (r4d_arc_region_bytes) of a
+     * shard of up to a quarter of the bound + a row's slack: ~1.31 x the bound's bytes, local and coarse-grained */
+    if (world == 4 && !host && in->dtype == 0) {
+        const char* ce = std::getenv("RADIANCE_FN4_AR_CWE");
+        if (ce && *ce && std::strcmp(ce, "0") != 0) {
+            const long slc = (long)max_numel / 32 + 4096;
+            const long sb = 3L * (long)r4d_arc_region_bytes(slc);
+            R4D_TRY("ar_ipc_alloc(cwe_stage)", in->cwe_stage = r4d_ar_ipc_alloc(sb, 0, handle, &hlen));
+            in->cwe_stage_bytes = in->cwe_stage ? sb : 0;
+        }
+    }
     in->my_scratch = sc;
     in->my_flags   = fl;
     in->my_seq     = sq;
@@ -597,6 +612,7 @@ void release(ArInst* in) {
     r4d_ar_ipc_free(in->my_seq);
     r4d_ar_ipc_free(in->locpack);
     r4d_ar_ipc_free(in->my_stage);
+    r4d_ar_ipc_free(in->cwe_stage);   /* qwen-amd lever CWE */
     r4d_sdma_ar_destroy(in->sdma);
     delete in;
 }
@@ -1743,10 +1759,10 @@ static int sp_rows(const RadArgs* a, RadStream s, int op_kind) {
      * RADIANCE_FN4_AR_XPUSH_MIN elements, or the launch's `xpush`) */
     const long xp = op == 3 && ar_xpush(a, c.numel) ? 1L : 0L;
     /* qwen-amd lever CWE: ar_fence form 11 -> the raw reduce-scatter on the lossless coded wire (a whole-card coding pre-pass into
-     * this rank's coarse-grained locpack, the lane kernel pushes the coded bytes, the owner's fold decodes: the raw form's bytes);
-     * the raw form wherever it does not apply (bf16 P2P instances with their locpack only, the coded regions inside a slot and the
-     * staging) */
-    if (op == 3 && (c.acq & 512) && in->dtype == 0 && in->locpack && !in->host) {
+     * this rank's coarse-grained staging (declared by RADIANCE_FN4_AR_CWE at start), the lane kernel pushes the coded bytes, the
+     * owner's fold decodes: the raw form's bytes); the raw form wherever it does not apply (undeclared, not bf16 P2P, the coded
+     * regions past a slot or the staging) */
+    if (op == 3 && (c.acq & 512) && in->dtype == 0 && in->cwe_stage && !in->host) {
         int cr = 0;
         R4D_TRY("sp_rs_cwe_4rank",
             cr = r4d_ar_sp_rs_cwe_4rank(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
@@ -1754,8 +1770,7 @@ static int sp_rows(const RadArgs* a, RadStream s, int op_kind) {
                                         in->my_scratch, in->my_flags, in->my_seq, in->slot_bytes,
                                         c.inp, rows, (long)row, in->dtype, in->rank,
                                         (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
-                                        c.pub, early, early ? in->gate_ctr : 0L, in->locpack,
-                                        in->slot_bytes / 2 + in->slot_bytes / 16 + 4096,
+                                        c.pub, early, early ? in->gate_ctr : 0L, in->cwe_stage, in->cwe_stage_bytes,
                                         (long)r4d_geti_or(a, "timeline", 0)));
         if (cr) return early ? RAD_LINK_ENDED : RAD_OK;
     }
