@@ -307,7 +307,9 @@ TEST(qwen_switch_ranges_take_b3r_and_the_round_3_bi_forms) {
                        * sched lane's sched_form (bit 1 lever PFC) */
                       R{ "mem_form", 255 }, R{ "sched_form", 255 },
                       /* the decode lane's dec_form (bit 1 lever MXC; 01.12.2026) */
-                      R{ "dec_form", 255 } }) {
+                      R{ "dec_form", 255 },
+                      /* the CORUN-STRUCT lane's struct_form (bit 1 lever PR, 2 lever TBO; 01.12.2026) */
+                      R{ "struct_form", 255 } }) {
         const int i = fn4::switch_index(r.name);
         REQUIRE(i >= 0);
         fn4::requests(n0.data(), v0.data());
