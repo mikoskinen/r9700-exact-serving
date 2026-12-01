@@ -215,6 +215,11 @@ struct GdnFP8 {
     /* Whether step() with `own_ar` false runs the whole block a piece at a time over `pieces`
      * (its piece path), asked by a caller that must know before it commits to a schedule. */
     bool takes_pieces(const RadBatch* batch, const ArPieces* pieces) const {
+        /* lever GP (ArPieces::kmax > 2): up to kmax pieces, the last one wider than min_last */
+        if (pieces && pieces->kmax > 2)
+            return pieces->cu && pieces->cuts(batch->n_tok) && pieces->last_rows(batch->n_tok) > pieces->min_last &&
+                   batch->n_tok <= pieces->kmax * pieces->rows && (ext_in || pieces->in_ready) && !op_add &&
+                   batch->n_seq == 1 && batch->phase == RAD_PHASE_PREFILL;
         return pieces && pieces->cu && pieces->cuts(batch->n_tok) && pieces->last_ok(batch->n_tok) &&
                batch->n_tok <= 2 * pieces->rows && (ext_in || pieces->in_ready) && !op_add &&
                batch->n_seq == 1 && batch->phase == RAD_PHASE_PREFILL;
@@ -509,11 +514,20 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
      * piece passes its own context length, its first row's position: the step's would tell the
      * second piece of a prompt's first chunk that it has none. */
     if (!own_ar && takes_pieces(batch, pieces)) {
-        for (int64_t p = 0; p < 2; ++p) {
+        /* qwen-amd lever GP (sched lane, sched_form bit 4; ArPieces::kmax > 2): the same path over np pieces of `rows` (the last
+         * one the rest), piece p's bounds at cu + p, the state handed on from piece to piece through the cache as from piece 0 to 1;
+         * the caller's hook before every piece's first op (before0: piece p's own gathered input), every piece but the last handed.
+         * Two pieces: today's path, op for op. */
+        const int64_t np = (T + pieces->rows - 1) / pieces->rows;
+        for (int64_t p = 0; p < np; ++p) {
             const int64_t r0 = p * pieces->rows;
-            const int64_t n  = p == 0 ? pieces->rows : T - pieces->rows;
+            const int64_t n  = p + 1 < np ? pieces->rows : T - r0;
             const int32_t* cu = pieces->cu + p;
-            if (p > 0 && pieces->before) pieces->before(pieces->before_u, p);   /* lever PFH bit 8 (MXA): piece p's inputs */
+            if ((p > 0 || pieces->before0) && pieces->before)
+                pieces->before(pieces->before_u, p);   /* lever PFH bit 8 (MXA): piece p's inputs; lever GP: every piece's */
+            /* lever GP: the convolution reads this rank's a / b columns over rows [0, r0 + n) only (it reads the piece's rows, by
+             * cu) -- so a gather of a later piece's rows, still running on the second lane, is no reader's input here */
+            const int64_t abr = np > 2 ? r0 + n : T;
             in.step(c, w.h, w.in.x, T, r0, n);
             if (!fed)   /* lever QCG: every row's a|b came with the gathered codes */
                 RAD_ISSUE_N(c, op_ab, n, brow_slice(w.h.x, r0, n, g.n_embd), RAD_W(w_ab),
@@ -524,7 +538,7 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                 RAD_ISSUE_N(c, op_conv_prep, k,
                             bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log),
                             RAD_W(w_dt_bias), kv_cache(kv_conv, layer), praw(pc, RAD_I32, 2),
-                            ab_a(fed, T), ab_b(fed, T),
+                            ab_a(fed, abr), ab_b(fed, abr),
                             praw(cv_idx, RAD_I32, 1), praw(pos0, RAD_I32, 1),
                             brows(w.q, T), brows(w.k, T), brows(w.v, T),
                             brows(w.gdec, T), brows(w.beta, T));
@@ -540,7 +554,7 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             };
             /* lever TIF: a snapshot row inside piece 1 -- its state ops over [R, row) and [row, T), the rows staged between
              * them (64-aligned from the piece start: the scan's chunks are the piece's own) */
-            const bool in1 = p == 1 && tip && tip->on() && tip->cu_in && tip->row > pieces->rows && tip->row < T;
+            const bool in1 = np == 2 && p == 1 && tip && tip->on() && tip->cu_in && tip->row > pieces->rows && tip->row < T;
             if (!in1) {
                 state_ops(cu, n, batch->positions + r0);
             } else {
@@ -549,14 +563,15 @@ inline void GdnFP8::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                 tip->put(c, kv_conv, layer);
                 state_ops(tip->cu + 1, T - tip->row, batch->positions + tip->row);
             }
-            /* lever TIP: the state and window as piece 0 leaves them, before piece 1's convolution rewrites the window */
-            if (p == 0 && tip && tip->on() && tip->row == pieces->rows) {
+            /* lever TIP: the state and window as piece 0 leaves them, before piece 1's convolution rewrites the window (lever GP:
+             * as the piece ending at the snapshot row leaves them; the caller takes GP only where that row starts a piece) */
+            if (tip && tip->on() && tip->row == r0 + n && r0 + n < T) {
                 tip->put(c, kv_state, layer);
                 tip->put(c, kv_conv, layer);
             }
             gnorm_q(c, T, r0, n);
             out.step(c, w.o, w.h.x, T, r0, n);
-            if (p == 0) pieces->hand(r0, n);
+            if (p + 1 < np) pieces->hand(r0, n);
         }
         return;
     }

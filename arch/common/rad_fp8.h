@@ -368,6 +368,12 @@ struct ArPieces {
      * block. Null = nothing (today). */
     void  (*before)(void* u, int64_t p) = nullptr;
     void*   before_u = nullptr;
+    /* qwen-amd lever GP (sched lane, sched_form bit 4): the most pieces a block's piece path may cut a step into -- `cu` then holds
+     * that many + 1 bounds on the card, {0, rows, 2 rows, .., T}, piece p's at cu + p -- and `before` called before piece 0's first op
+     * too (before0: the caller holds every piece's input, not only piece 1's). 2 / false = today's two-piece path. */
+    int64_t kmax = 2;
+    bool    before0 = false;
+    int64_t last_rows(int64_t T) const { return T - ((T - 1) / rows) * rows; }
     bool cuts(int64_t T) const { return done && rows > 0 && T > rows; }
     bool last_ok(int64_t T) const { return T - rows > min_last; }
     void hand(int64_t r0, int64_t n) { if (handed >= max_hand) return; done(u, r0, n); ++handed; }

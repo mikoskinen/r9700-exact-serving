@@ -406,6 +406,12 @@ struct Model {
     int64_t   spser_rows = 0;
     int       spser_noted = 0;
     int64_t   ppw_noted = -1;   /* qwen-amd lever PPW (sched_form bit 2): the step height last said */
+    /* qwen-amd lever GP (sched lane, sched_form bit 4): RADIANCE_FN4_GP=1 at start declares b_pipe_cu at 32 words, the piece bounds
+     * {0, R, .., (K - 1) R, T} of a K-piece step at words [16, 17 + K) (pipe_bounds); gp_cu = those words for THIS step where
+     * pipe_bounds wrote them (the switch read once, there), else null; gp_noted: the (step height, layers) last said */
+    bool      gp_decl = false;
+    const int32_t* gp_cu = nullptr;
+    int64_t   gp_noted = -1;
     bool      mx2_noted = false;   /* lever MX2 (sp_serial 3 / 4): a MIXED step's two runs said once */
     /* qfn-on-ds lever LSK (Qwen loop round 27, QUEUE Q51; RADIANCE_FN4_SPSER_LANE=1 at start): SP-serial's OWN three
      * collectives, sp_rs / sp_ag / sp_agh's twins with lane_kind 1 -- libr4d launches them with the lane form's second pair
@@ -1787,8 +1793,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* the environment read here, not through fn4_tip_env()'s once-a-process cache (that stays the hooks' own: a declare before
      * any TIP start must not fix it) */
     m.tip_decl = m.span_on && fn4_env_on("RADIANCE_FN4_TIP_DECL") && fn4_env_on("RADIANCE_FN4_TIP");
+    /* qwen-amd lever GP (sched lane): RADIANCE_FN4_GP=1 -- 32 words (128 B: still the one 256-byte unit, so no buffer moves, as the
+     * note above), the piece bounds of a step of up to kGpMaxK pieces at [16, 21). Unset: today's size. */
+    m.gp_decl = m.span_on && fn4_env_on("RADIANCE_FN4_GP");
     if (m.span_on)   /* lever QRS (RADIANCE_FN4_QRS=1): + {0, pass / 4} at [4, 5], a rank's quarter window (rad_qsa.h) */
-        m.b_pipe_cu = decl_b(b, nm.f("pipe_cu"), RAD_I32, {m.tip_decl ? 16 : (fn4_qrs_declared() && g.world == 4) ? 6 : 4});
+        m.b_pipe_cu = decl_b(b, nm.f("pipe_cu"), RAD_I32, {m.gp_decl ? 32 : m.tip_decl ? 16 : (fn4_qrs_declared() && g.world == 4) ? 6 : 4});
     /* Under a span every connection reads a step wider than a pass a pass at a time
      * (HyperConn::read_pieces, and the pipelined step's own reads), so the reads are declared no
      * wider than a pass and their scratch is sized for that band. */
@@ -3186,6 +3195,39 @@ static void mxa_before(void* u, int64_t p) {
     h.pend = false;
 }
 
+/* qwen-amd lever GP (sched lane, sched_form bit 4; 01.12.2026; next/qwen-sched LOG + LEVERS QAMD-SCHED-GP): a step of K = 3..kGpMaxK
+ * pieces runs every delta-net block a piece at a time (rad_block_gdn_fp8.h's piece path over ArPieces::kmax = K, the bounds at
+ * gp_cu), and where the writes before such a block gathered its input piece by piece (lever QCG's codes + scales + a|b) each piece
+ * waits for ITS OWN gather -- lane mark kGpMark0 + p, recorded right behind qcg_ab(p) -- instead of the whole second lane after the
+ * writes: piece 0's chain (in-projection, convolution, solve, scan, gated norm, out-projection) runs beside the gathers of pieces
+ * 1..K-1, and its mixer reduction is handed a piece's chain earlier. Why: next/qwen-sched FREEZE + sched-design (design GP on GO29's
+ * stamps: card 2 / card 0 -1.5 / -6.4 ms with today's CU pushes, -12.8 / -16.1 with 8 x 256, -30.9 / -31.6 with SDMA -- the push
+ * forms that freeze lane 0 less make it wait at this whole-lane join). Marks 8..11: the PTM marks 8..10 of the same layer are waited
+ * at the start of the same writes iteration before GP records its own there, and the next PTM recording comes after the block. */
+static constexpr int64_t kGpMaxK = 4;
+static constexpr int     kGpMark0 = 8;
+static std::atomic<int>& fn4_schedform_flag();
+#ifndef RAD_GP_MUT
+#define RAD_GP_MUT 0   /* the host test's CONTROL only (mxf_gp_test -DRAD_GP_MUT=1): piece 1's wait for its own gather dropped -> races */
+#endif
+struct GpHold {
+    RadCtx*  c = nullptr;
+    uint32_t mk = 0;   /* the marks kGpMark0 + p recorded (piece p's gathered input on lane 1) */
+    bool     pend = false, nowait = false;
+};
+static void gp_before(void* u, int64_t p) {
+    GpHold& h = *(GpHold*)u;
+    if (!h.pend) return;
+    if (RAD_GP_MUT && p == 1) return;
+    const int k = kGpMark0 + (int)p;
+    if (p >= 0 && p < kGpMaxK && (h.mk & (1u << k))) {
+        h.mk &= ~(1u << k);
+        if (!h.nowait) rad_lane_join(h.c, 0x200 + k, 0);
+    } else if (!h.nowait) {
+        rad_lane_join(h.c, 1, 0);   /* a mark not recorded: the whole lane, today's wait */
+    }
+}
+
 /* The bounds a step wider than a pass is cut by, on the card: {0, pass, T}. The first two are the
  * window of the indexer's score plane (QsaIndexer::step, Config::plane_rows) and the delta net's
  * first piece (ArPieces::cu), copied from the pinned host copy; T is copied on the card from the
@@ -3193,15 +3235,18 @@ static void mxa_before(void* u, int64_t p) {
  * sequence wider than a pass, since the buffer is a transient (declare). Null where no step can be
  * wider than a pass (no b_pipe_cu) or the pinned copy could not be allocated. */
 static const int32_t* pipe_bounds(RadCtx* c, const RadBatch* batch, Model& m) {
+    m.gp_cu = nullptr;   /* lever GP: set below for this step only */
     if (!m.b_pipe_cu) return nullptr;
     if (!m.pipe_cu_tried) {
         m.pipe_cu_tried = true;
-        m.pipe_cu_h = (int32_t*)rad_dev_alloc(4 * sizeof(int32_t), RAD_MEM_HOST_PINNED);
+        m.pipe_cu_h = (int32_t*)rad_dev_alloc((m.gp_decl ? 16 : 4) * sizeof(int32_t), RAD_MEM_HOST_PINNED);
         if (m.pipe_cu_h) {
             m.pipe_cu_h[0] = 0;
             m.pipe_cu_h[1] = (int32_t)m.pass_rows;
             m.pipe_cu_h[2] = 0;                                   /* lever QRS: a rank's quarter window {0, q} */
             m.pipe_cu_h[3] = (int32_t)m.qsacfg.qrs_rows;
+            if (m.gp_decl)   /* lever GP: the piece starts {0, R, .., (kGpMaxK - 1) R} at [8, 8 + kGpMaxK) */
+                for (int64_t q = 0; q < kGpMaxK; ++q) m.pipe_cu_h[8 + q] = (int32_t)(q * m.pass_rows);
         } else if (m.g.rank == 0) {
             fprintf(stderr, "radiance: qwen4exp: no pinned host memory for the window bounds; a "
                             "step wider than a pass cannot run\n");
@@ -3216,6 +3261,13 @@ static const int32_t* pipe_bounds(RadCtx* c, const RadBatch* batch, Model& m) {
             return nullptr;
         if (m.qsacfg.qrs_rows > 0 && rad_memcpy_async(d + 4, m.pipe_cu_h + 2, 2 * sizeof(int32_t), s) != RAD_OK)
             return nullptr;   /* lever QRS's {0, q} (declared {6} under RADIANCE_FN4_QRS) */
+        /* lever GP (sched_form bit 4, declared by RADIANCE_FN4_GP): a step of 3..kGpMaxK pieces -- {0, R, .., (K - 1) R} from the
+         * pinned copy and T from the batch's cu at [16, 17 + K); the switch is read here once for the step (gp_cu) */
+        const int64_t R = m.pass_rows, K = R > 0 ? (batch->n_tok + R - 1) / R : 0;
+        if (m.gp_decl && (fn4_schedform_flag().load(std::memory_order_relaxed) & 4) && K >= 3 && K <= kGpMaxK &&
+            rad_memcpy_async(d + 16, m.pipe_cu_h + 8, (size_t)K * sizeof(int32_t), s) == RAD_OK &&
+            rad_memcpy_async(d + 16 + K, batch->cu_seqlens + 1, sizeof(int32_t), s) == RAD_OK)
+            m.gp_cu = d + 16;
     }
     return d;
 }
@@ -3286,7 +3338,7 @@ static std::atomic<int>& fn4_pfh_flag() {
 }
 /* qwen-amd sched lane (01.12.2026): the core switch sched_form (NEW, after the qwen-mem lane's mem_form; POST 0..255, start env
  * RADIANCE_FN4_SCHED_FORM; SWITCH MAP in qwen-port/QWEN-LANES-BRIEF-1201.md). Bit 1 = lever PFC (libr4d r4d_pfc.h, this plugin does
- * not read it); bit 2 = lever PPW (step_pipelined's P4J branch, below); 4..64 reserved for the lane; bit 128 = the GEMM lane's FOLD-V (coordinator 01.12.). 0 = today. */
+ * not read it); bit 2 = lever PPW (step_pipelined's P4J branch, below); bit 4 = lever GP (the delta net a piece at a time at K = 3..4, above pipe_bounds; RADIANCE_FN4_GP=1 declares); 8..64 reserved for the lane; bit 128 = the GEMM lane's FOLD-V (coordinator 01.12.). 0 = today. */
 static std::atomic<int>& fn4_schedform_flag() {
     static std::atomic<int> f{[] {
         const char* v = std::getenv("RADIANCE_FN4_SCHED_FORM");
@@ -3611,6 +3663,19 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                 (long long)T, (long long)(T - R), (long long)T);
     }
 
+    /* qwen-amd lever GP (sched_form bit 4; above pipe_bounds): this step's delta-net blocks a piece at a time over its K pieces (gp_cu:
+     * pipe_bounds wrote the bounds for this step); not in a pipeline node's part, nor with a snapshot row inside the last piece (lever
+     * TIF: the piece path stages only at a piece start for K > 2) */
+    const bool gp_k = m.gp_cu && K >= 3 && K <= kGpMaxK && !pp.on && batch->n_seq == 1 && batch->phase == RAD_PHASE_PREFILL &&
+                      !(tipp && tipp->row % R != 0);
+    GpHold gp;
+    int gp_layers = 0, gp_held = 0;
+    if ((fn4_schedform_flag().load(std::memory_order_relaxed) & 4) && !m.gp_decl && m.gp_noted != -2 && g.rank == 0) {
+        m.gp_noted = -2;
+        fprintf(stderr, "radiance: qwen4exp: lever GP (sched_form bit 4) asked, but RADIANCE_FN4_GP=1 was not set at start: the piece "
+                        "bounds are not declared, today's form\n");
+    }
+
     const int64_t n = (int64_t)m.layers.size();
     /* Qwen tp8 S1: the first layer this node holds (0 without ranges); S3b: a leader's tail part starts at X2's receive + t;
      * S6: a follower's segment at s0 */
@@ -3729,6 +3794,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         ArPieces pc{};
         pc.rows = R; pc.done = mix_ar_piece; pc.u = &ms; pc.cu = gcu;
         if (gpf) pc.min_last = kBiNarrowRows;   /* lever GPF: a (R, <= 64)-row step's mixer runs whole, as at K >= 3 */
+        if (gp_k && !l.full) { pc.cu = m.gp_cu; pc.kmax = K; }   /* lever GP: the delta net's K-piece path */
         /* fn4 PF-ORDER (sp_route bit 32, with the marks): a delta-net layer hands only piece 0's reduction; the step issues
          * the others beside the pieces' connections (ar_mix below), so the second lane takes piece 0's gather before
          * piece 1's and 2's mixer reductions instead of after them (the delta net hands every piece at its very end) */
@@ -3739,8 +3805,16 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
             if (!l.full && l.gdn.takes_pieces(batch, &pc)) { pc.before = mxa_before; pc.before_u = &mxa; }
             else mxa_before(&mxa, 1);
         }
+        /* lever GP: the held gathers -- each piece of the delta net waits for its own (gp_before, before piece 0 too); a block that does
+         * not take its piece path after all waits here for every one (today's place) */
+        if (gp.pend) {
+            if (!l.full && l.gdn.takes_pieces(batch, &pc)) { pc.before = gp_before; pc.before_u = &gp; pc.before0 = true; ++gp_held; }
+            else { gp.pend = false; gp.mk = 0; wait1(); }
+        }
+        if (gp_k && !l.full && l.gdn.takes_pieces(batch, &pc)) ++gp_layers;
         if (l.full) { l.qsa.step(c, l.attn.w.h, batch, pcu); l.attn.step(c, batch, false, &pc); }
         else        l.gdn.step(c, batch, false, &pc, tipp);
+        gp.pend = false; gp.mk = 0;   /* lever GP: every held piece waited inside the block */
         bt_blk(c, m, l, T, (int)li);   /* lane 0's buffers; lane 1 reduces only `x` */
         auto ar_mix = [&](int64_t p) {
             if (sp_p(p))     rs_p(p);
@@ -4136,6 +4210,14 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         const bool wlr_now = wlr_mark && nx && !ple_next && !cut && !seg_end;
         /* lever QCG: the next block's input as codes + scales + a|b (every piece SP, a multiple of 16 rows) */
         const bool qcg_now = !ple_next && !cut && !seg_end && qcg_at(nx, spN);
+        /* lever GP: the next block is a delta net that takes its K-piece path (the ArPieces that layer builds): piece p's gathered
+         * input marked right behind its a|b gather (kGpMark0 + p), and the whole-lane wait after these writes left to the pieces */
+        const bool gp_now = gp_k && qcg_now && spo && nx && lnx == li + 1 && !nx->full && [&] {
+            ArPieces q{};
+            q.rows = R; q.done = mix_ar_piece; q.cu = m.gp_cu; q.kmax = K;
+            if (gpf) q.min_last = kBiNarrowRows;
+            return nx->gdn.takes_pieces(batch, &q);
+        }();
         for (int64_t p = 0; p < K; ++p) {
             if (p < ptm_n) waitm(8 + (int)p);   /* lever PTM: piece p's MoE reduce-scatter only (a mark not taken: the whole lane) */
             if (pp_mark && p == K - 2) { waitm(15); pp_mark = false; }   /* P2S: piece K - 2's reduce-scatter */
@@ -4162,6 +4244,8 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                     on1(true, [&] { qcg_codes(p); });
                     if (hqnm(p, spN) > 0) nx->gdn.issue_abr(c, hq0m(p, spN), hqnm(p, spN));
                     on1(true, [&] { qcg_ab(p); });
+                    if (gp_now && rad_lane_join(c, 1, 0x100 + kGpMark0 + (int)p) == RAD_OK)
+                        gp.mk |= 1u << (kGpMark0 + (int)p);   /* lever GP: piece p's codes + scales + a|b gathered */
                 } else if (sp_pm(p, spN)) on1(true, [&] { agm_p(p, nx); });   /* fn4 SP-hc: the next block's input, every quarter (PF probe CGB) */
             }
         }
@@ -4201,7 +4285,7 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         if (spN && nx && spo && !ple_next) {
             /* hc_sp 2: the writes' last-piece wait already joined every gather but the last piece's: their codes beside it
              * (lever PFH bit 1, WLR: that wait took the last reduce-scatter only; mark 13 = every gather but the last) */
-            if (wlr_now) waitm(13);
+            if (wlr_now && !gp_now) waitm(13);   /* lever GP: the pieces wait for their own gathers */
             for (int64_t p = 0; p + 1 < K; ++p)
                 if (sp_pm(p, spN) && !qcg_now) nx->hc_mix.codes(c, r0(p), rn(p));   /* lever QCG: the codes came gathered */
             /* lever PFH bit 8 (MXA): a two-piece step whose next layer (li + 1) is a delta net taking its piece path (the same
@@ -4222,6 +4306,8 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                                     "codes right before its in-projection (lane mark %d), piece 0's chain beside the gather\n",
                             (long long)T, kMxaMark);
                 }
+            } else if (gp_now) {   /* lever GP: no wait here; the next delta net's piece p waits for mark kGpMark0 + p */
+                gp.c = c; gp.nowait = nowait; gp.pend = true;
             } else {
                 wait1();
                 if (sp_pm(K - 1, spN) && !qcg_now) nx->hc_mix.codes(c, r0(K - 1), rn(K - 1));
@@ -4233,6 +4319,13 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         }
         /* lever QCG: the next block reads every row's a|b from b_abq (its step clears the flag) */
         if (qcg_now) { nx->gdn.ab_fed = true; nx->gdn.codes_fed = m.qcg_x; ++qcg_n; }
+    }
+    /* lever GP: once a (step height, layers, held layers) -- the kit's engagement line */
+    if (gp_k && g.rank == 0 && m.gp_noted != T * 10000 + gp_layers * 100 + gp_held) {
+        m.gp_noted = T * 10000 + gp_layers * 100 + gp_held;
+        fprintf(stderr, "radiance: qwen4exp: lever GP (sched_form bit 4): a %lld-row step's %d delta-net layers ran a piece at a time (%lld "
+                        "pieces of %lld rows), %d of them each piece behind its own gathered input (lane marks %d..%d)\n",
+                (long long)T, gp_layers, (long long)K, (long long)R, gp_held, kGpMark0, kGpMark0 + (int)K - 1);
     }
     /* lever QCG: once a count, how many of this step's delta-net block inputs took the codes gather */
     if (qcg && g.rank == 0 && !(m.qcg_seen & (1ull << (qcg_n < 63 ? qcg_n : 63)))) {
@@ -5341,7 +5434,7 @@ int fn4_switch_impl(const char* name, int value) {
         rad::arch::fn4_qrs_flag().store((value & 32768) ? 1 : 0, std::memory_order_relaxed);       /* lever QRS */
         return 1;
     }
-    if (name && std::strcmp(name, "sched_form") == 0) {   /* qwen-amd sched lane: bit 2 lever PPW (step_pipelined); bit 1 is libr4d's PFC */
+    if (name && std::strcmp(name, "sched_form") == 0) {   /* qwen-amd sched lane: bit 2 lever PPW, bit 4 lever GP (step_pipelined); bit 1 is libr4d's PFC */
         if (value < 0 || value > 255) return -1;
         qwen4exp_fp8::fn4_schedform_flag().store(value, std::memory_order_relaxed);
         return 1;
