@@ -5287,6 +5287,40 @@ int rad_tape_refuse(const char* why) {
     return 1;
 }
 
+/* qwen-amd CORUN-STRUCT form W2 (lever SDMA-WAITGAP, 02.12.2026): a stream wait that a kernel plugin's copy-engine list releases, with no
+ * kernel resident while it waits (L15 stamps: while libr4d's k_sdma_wait spins on lane 1, lane 0's kernel-to-kernel gap is p50 11.6 us
+ * vs 4.0; a longer nap in the spin or in the engine's POLL changed nothing -- GO-SW1 -- so the spinning kernel's mere residency costs).
+ * The DMA lane's own form (rad_memcpy_list_async: the engine FENCEs `out` and the stream holds a barrier on it):
+ *   rad_sdma_gate_open: a fresh signal at 1 and its value's address -- the plugin's copy-engine list writes 0 to its low half (an
+ *     uncached FENCE) once the waited-for words are there;
+ *   rad_sdma_gate_wait: `stream` (an engine stream) holds a barrier-AND on it, acquiring at system scope (the copies and the peers'
+ *     engines wrote past this card's L2, which may hold the slot set's old bytes); the signal retires once that barrier has passed.
+ * Returns RAD_OK / a RAD error; a gate that cannot be waited for is released (store 0) so nothing hangs on it. */
+int rad_sdma_gate_open(void** gate, uint64_t* value_addr) {
+    if (!gate || !value_addr) return RAD_E_INVAL;
+    rad::Sig* g = rad::sig_get(false);
+    if (!g) return RAD_E_DEVICE;
+    hsa_signal_silent_store_relaxed(g->h, 1);
+    *gate = g;
+    *value_addr = rad::sig_value_addr(g);
+    return RAD_OK;
+}
+int rad_sdma_gate_wait(void* stream, void* gate) {
+    rad::Sig* g = static_cast<rad::Sig*>(gate);
+    if (!g) return RAD_E_INVAL;
+    rad::aql::Stream* s = rad::aql::ours(stream);
+    if (!s) {
+        hsa_signal_store_screlease(g->h, 0);
+        rad::sig_retire(g);
+        return RAD_E_INVAL;
+    }
+    uint64_t idx = 0;
+    const int rc = rad::aql::barrier(s, g->h, hsa_signal_t{0}, HSA_FENCE_SCOPE_SYSTEM, HSA_FENCE_SCOPE_NONE, &idx);
+    if (rc == RAD_OK) g->waiters.emplace_back(s->id, idx);
+    rad::sig_retire(g);
+    return rc;
+}
+
 }  // extern "C"
 
 #else
