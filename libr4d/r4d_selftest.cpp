@@ -6021,6 +6021,14 @@ static void attn_walk_perf(const Plugin& pl, const char* path, int64_t rows_want
     if (!rd) { std::printf("--perfatwalk: short file %s\n", path); return; }
     const int64_t S = rows_want > 0 && rows_want < TR ? rows_want : TR;
     const int64_t nq = 6, nkv = 1, hd = 256, bs = 4, rowb = 2 * hd;
+    /* qwen-amd A0 (01.12.2026): R4D_SELFTEST_CHAIN_ROWS=<v> sets libr4d's fn4 switch chain_rows before the runs, so 'today' (the row's
+     * launcher) runs the in-process form it selects (128 = lever AVR in process) and every option arm (direct instances) is compared
+     * against it byte for byte */
+    if (const char* e = std::getenv("R4D_SELFTEST_CHAIN_ROWS")) {
+        int (*sw)(const char*, int) = nullptr;
+        if (sym(pl.h, "rad_fn4_switch", &sw)) std::printf("attn_walk_perf: fn4 chain_rows %d -> rad_fn4_switch rc %d\n", std::atoi(e), sw("chain_rows", std::atoi(e)));
+        else std::printf("attn_walk_perf: rad_fn4_switch absent: chain_rows NOT set\n");
+    }
     int32_t bmax = 0;
     for (int64_t r = 0; r < S; ++r)
         for (int64_t b = 0; b < nsel[(size_t)r] && b < W; ++b) bmax = std::max(bmax, sel[(size_t)(r * W + b)]);

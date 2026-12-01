@@ -147,7 +147,18 @@ static int g8_gq_vreg() {
                             r, r == 2 ? "; the tile's V loads before its K round" : "");
         return r;
     }();
-    return v;
+    if (v) return v;
+    /* qwen-amd step A0 (01.12.2026, ATTN-PLAN-QWEN-1201.md): lever AVR IN PROCESS -- fn4 chain_rows with bit 128 and none of the CRW
+     * family bits 0-5 (bits 6-7 are the CRW band's lower edge only beside a family bit, so 128 alone is unused) takes AVR's form 1
+     * (O_VREG, GO28's bench: -6.1..-6.9 % a call vs today's word, bytes IDENTICAL on the three real selections) for every one-wave row,
+     * read at each launch (a POST between steps turns it on / off); the start env above wins where it is set. The same bytes. */
+    const int m = r4d_chain_rows_mask().load(std::memory_order_relaxed);
+    if (!(m & 128) || (m & 63)) return 0;
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true))
+        std::fprintf(stderr, "radiance: libr4d: lever AVR in process (fn4 chain_rows bit 128): attn_decode h256 gqa6 bs4 fp8 one-wave rows "
+                             "read V from the cache into registers (no V tile in LDS, no barrier a tile)\n");
+    return 1;
 }
 #if R4D_ATTN_GQA == 6 && G8_BLOCK_SIZE == 4
 /* lever KRW's start env (RADIANCE_FN4_GQ_KRAW, read once): 2 / 3 / 4 = the arm, else 0 (today) */

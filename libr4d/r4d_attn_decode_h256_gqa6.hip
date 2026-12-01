@@ -689,8 +689,15 @@ void r4d_attn_decode_body(const R4DArgs& a, int splits)
                         const frag16 fe = D::mk(make_uint2(we[0], we[1]), make_uint2(we[2], we[3]));
                         const frag16 fo = D::mk(make_uint2(wo[0], wo[1]), make_uint2(wo[2], wo[3]));
                         if (SGB) sched_barrier();
+#if defined(R4D_AVR_MUT) && R4D_AVR_MUT == 1
+                        /* CONTROL build only (qwen-amd A0's failing control): the even and the odd dims' fragments swapped -- wrong
+                         * wherever the AVR form runs; the default build never defines R4D_AVR_MUT */
+                        acc[2 * u]     = D::wmma(fo, p16, acc[2 * u]);
+                        acc[2 * u + 1] = D::wmma(fe, p16, acc[2 * u + 1]);
+#else
                         acc[2 * u]     = D::wmma(fe, p16, acc[2 * u]);
                         acc[2 * u + 1] = D::wmma(fo, p16, acc[2 * u + 1]);
+#endif
                     }
                 } else {
                 #pragma unroll
