@@ -405,6 +405,7 @@ struct Model {
     bool      spser_ok = false;
     int64_t   spser_rows = 0;
     int       spser_noted = 0;
+    int64_t   ppw_noted = -1;   /* qwen-amd lever PPW (sched_form bit 2): the step height last said */
     bool      mx2_noted = false;   /* lever MX2 (sp_serial 3 / 4): a MIXED step's two runs said once */
     /* qfn-on-ds lever LSK (Qwen loop round 27, QUEUE Q51; RADIANCE_FN4_SPSER_LANE=1 at start): SP-serial's OWN three
      * collectives, sp_rs / sp_ag / sp_agh's twins with lane_kind 1 -- libr4d launches them with the lane form's second pair
@@ -3719,6 +3720,12 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
         const bool ppw_l = (fn4_schedform_flag().load(std::memory_order_relaxed) & 2) != 0 && pair_sp_now && join_l && !pmk_l &&
                            K >= 2 && K <= J && K <= 4;
         if (ppw_l) { ms.mk = &mk; ms.rows = R; }
+        if (ppw_l && g.rank == 0 && m.ppw_noted != T) {   /* lever PPW: said once a step height */
+            m.ppw_noted = T;
+            fprintf(stderr, "radiance: qwen4exp: lever PPW (sched_form bit 2): a %lld-row step's P4J layers wait per piece (hw_mix(p) behind "
+                            "RS_mix(p), marks 0..3; the codes of p behind AG_ffn(p), marks 4..7) instead of the whole second lane\n",
+                    (long long)T);
+        }
         ArPieces pc{};
         pc.rows = R; pc.done = mix_ar_piece; pc.u = &ms; pc.cu = gcu;
         if (gpf) pc.min_last = kBiNarrowRows;   /* lever GPF: a (R, <= 64)-row step's mixer runs whole, as at K >= 3 */
