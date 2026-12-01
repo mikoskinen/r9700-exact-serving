@@ -68,6 +68,7 @@
 #include "r4d.h"
 #include "r4d_emit.h"
 #include "r4d_chain.h"
+#include "r4d_pfc.h"   // qwen-amd lever PFC (sched lane): the prefill hc chain's chained launches
 #include "r4d_gdn_args.h"
 #include "r4d_common.h"
 #include "r4d_gdn_wmma.h"
@@ -6991,6 +6992,122 @@ void hc_up_mix_pf3_kernel(const unsigned short* __restrict__ ub, long lr_,
  * instead of 43.5, so two or three workgroups share a CU and one's epilogue overlaps another's WMMA (133: the stock
  * form at one workgroup a CU, 59.7 TFLOP/s, 268 GB/s). Bit-identical: each accumulator runs the same k-steps in
  * ascending order over the same fragment values; the mix sums c ascending in the same `a += u * N` form. */
+/* lever PFC: hc_up_mix_pf5_kernel's body, word for word, for its chained form only (the plain kernel keeps its own text so its
+ * code object stays the served one; a change to one must be made to both). */
+template <int RT, int LR>
+__device__ __forceinline__
+void hc_up_mix_pf5_body(const unsigned short* __restrict__ ub, long lr_,
+                          const unsigned short* __restrict__ dbuf,
+                          const unsigned short* __restrict__ h, const float* __restrict__ w,
+                          const float* __restrict__ scalein,
+                          unsigned short* __restrict__ x,
+                          long rows, long n, long lr, long hrow, long xrow, float wadd) {
+    constexpr int HC = 4, CH = 16, NT = HC * CH;
+    constexpr int MW = RT / 16 / kWaves, KST = kTKT / 16;
+    constexpr int NSL = LR / kTKT;   /* slices */
+    static_assert(MW >= 1 && MW * 16 * kWaves == RT && LR % kTKT == 0, "the waves cover the rows; whole slices");
+    __shared__ unsigned short sB[2 * NT * kTAP];
+    (void)lr_; (void)lr;
+    const int  tid = threadIdx.x, lane = tid & (kWave - 1), wave = tid / kWave;
+    const long r0 = (long)blockIdx.y * RT;
+    const long i0 = (long)blockIdx.x * CH;
+    if (r0 >= rows) return;
+
+    /* B staging: tile row tt = tid / 8 + 32 i is sub-stream tt / CH of channel i0 + tt % CH, 8 k a thread. */
+    constexpr int kKV = kTKT / 8, kRS = kThreads / kKV;
+    static_assert(NT == 2 * kRS, "two B vectors a thread");
+    const int k8b = (tid % kKV) * 8, tb = tid / kKV;
+    /* plain scalars, not an array: an array here stayed in scratch (48 B a lane) */
+    const unsigned short* const b0p = ub + ((long)(tb / CH) * n + i0 + tb % CH) * LR + k8b;
+    const unsigned short* const b1p = ub + ((long)((tb + kRS) / CH) * n + i0 + (tb + kRS) % CH) * LR + k8b;
+    uint4 pb0 = *(const uint4*)b0p, pb1 = *(const uint4*)b1p;
+
+    const int e0 = 8 * (lane >> 4), nn = lane & 15;
+
+    unsigned aoff[MW];
+#pragma unroll
+    for (int mi = 0; mi < MW; ++mi)
+        aoff[mi] = rowGo((unsigned)LR, (int)(r0 + (wave * MW + mi) * 16), (int)(rows - 1), lane);
+
+    v8f acc[MW * HC];
+#pragma unroll
+    for (int c = 0; c < MW * HC; ++c) acc[c] = (v8f){0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    /* A fragments a slice ahead (the slice loop is not unrolled, so only two slices' fragments are live). */
+    v8bf af[KST][MW];
+#pragma unroll
+    for (int ks = 0; ks < KST; ++ks)
+#pragma unroll
+        for (int mi = 0; mi < MW; ++mi) af[ks][mi] = fragGo(dbuf, aoff[mi] + (unsigned)(ks * 16));
+    *(uint4*)(sB + tb * kTAP + k8b) = pb0;
+    *(uint4*)(sB + (tb + kRS) * kTAP + k8b) = pb1;
+    if constexpr (NSL > 1) { pb0 = *(const uint4*)(b0p + kTKT); pb1 = *(const uint4*)(b1p + kTKT); }
+    hc_lds_barrier();
+#pragma unroll 1
+    for (int t = 0; t < NSL; ++t) {
+        const int tn = (t + 1 < NSL) ? t + 1 : t;
+        v8bf an[KST][MW];
+#pragma unroll
+        for (int ks = 0; ks < KST; ++ks)
+#pragma unroll
+            for (int mi = 0; mi < MW; ++mi)
+                an[ks][mi] = fragGo(dbuf, aoff[mi] + (unsigned)(tn * kTKT + ks * 16));
+        const unsigned short* const cur = sB + (t & 1) * (NT * kTAP);
+#pragma unroll
+        for (int ks = 0; ks < KST; ++ks)
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                const v8bf bf = frag(cur, kTAP, c * 16, ks * 16, lane);
+#pragma unroll
+                for (int mi = 0; mi < MW; ++mi)
+                    acc[mi * HC + c] = mma(af[ks][mi], bf, acc[mi * HC + c]);
+            }
+        /* slice t + 1's B into the other tile (its last reads were slice t - 1's, before the last barrier), then
+         * slice t + 2's into registers (the last slices re-read the last, in bounds) */
+        unsigned short* const nxt = sB + ((t + 1) & 1) * (NT * kTAP);
+        *(uint4*)(nxt + tb * kTAP + k8b) = pb0;
+        *(uint4*)(nxt + (tb + kRS) * kTAP + k8b) = pb1;
+        const int t2 = (t + 2 < NSL) ? t + 2 : (NSL - 1);
+        pb0 = *(const uint4*)(b0p + t2 * kTKT); pb1 = *(const uint4*)(b1p + t2 * kTKT);
+        hc_lds_barrier();
+#pragma unroll
+        for (int ks = 0; ks < KST; ++ks)
+#pragma unroll
+            for (int mi = 0; mi < MW; ++mi) af[ks][mi] = an[ks][mi];
+    }
+
+    /* N for this lane's slots, after the K loop: rows (wave * MW + mi) * 16 + e0 + e, channel i0 + nn, every stream,
+     * (h * scale) * (w + wadd) narrowed to bf16 as the stock sN holds it. Loaded here, not held across the loop: the
+     * loop's registers are dead by now, and the CU's other workgroups cover the latency. */
+    const float inv_hc = 1.0f / (float)HC;
+    float wj[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) wj[c] = w[(long)c * n + i0 + nn] + wadd;
+#pragma unroll
+    for (int mi = 0; mi < MW; ++mi) {
+        float hv[HC][8];
+#pragma unroll
+        for (int c = 0; c < HC; ++c)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                long r = r0 + (wave * MW + mi) * 16 + e0 + e; if (r >= rows) r = rows - 1;
+                hv[c][e] = bf2f(h[r * hrow + (long)c * n + i0 + nn]) * scalein[r * kHcMax + c];
+            }
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const long r = r0 + (wave * MW + mi) * 16 + e0 + e;
+            float a = 0.0f;
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                const float nv = bf2f(f2bf(hv[c][e] * wj[c]));
+                a += bf2f(f2bf(sigmoidf_(acc[mi * HC + c][e]))) * nv;
+            }
+            if (r < rows) x[r * xrow + i0 + nn] = f2bf(a * inv_hc);
+        }
+    }
+}
+/* The plain form, as it was (its code object unchanged: the body is NOT shared with the chained form below, whose copy is
+ * hc_up_mix_pf5_body above -- lever PFC; a change to one must be made to both). */
 template <int RT, int LR>
 __global__ __launch_bounds__(kThreads)
 void hc_up_mix_pf5_kernel(const unsigned short* __restrict__ ub, long lr_,
@@ -7103,6 +7220,19 @@ void hc_up_mix_pf5_kernel(const unsigned short* __restrict__ ub, long lr_,
         }
     }
 }
+/* lever PFC: the chained form (r4d_chain.h), every block through the wrapper */
+template <int RT, int LR>
+__global__ __launch_bounds__(kThreads)
+void r4dchain_hc_up_mix_pf5(const unsigned short* __restrict__ ub, long lr_,
+                          const unsigned short* __restrict__ dbuf,
+                          const unsigned short* __restrict__ h, const float* __restrict__ w,
+                          const float* __restrict__ scalein,
+                          unsigned short* __restrict__ x,
+                          long rows, long n, long lr, long hrow, long xrow, float wadd) {
+    r4d_chain_wait();
+    hc_up_mix_pf5_body<RT, LR>(ub, lr_, dbuf, h, w, scalein, x, rows, n, lr, hrow, xrow, wadd);
+    r4d_chain_done();
+}
 
 /* fp8 codes of `x` at the prefill tile, plus the rotated codes: one wave per (row, 128-channel
  * scale group), after hc_up_mix_wide_kernel. Quantising inside that kernel would leave the last of
@@ -7134,12 +7264,12 @@ __device__ __forceinline__ void hc_quant_group(uint2 raw, int lane, long r, long
     if (rq) hc_rot_group(t, lane, rq + r * rqrow + base, rqs + r * rsrow + g);
 }
 
-template <bool I8 = false>
-__global__ __launch_bounds__(kThreads)
-void hc_quant_rows_kernel(const unsigned short* __restrict__ x, unsigned char* __restrict__ q,
-                          float* __restrict__ qs, unsigned char* __restrict__ rq,
-                          float* __restrict__ rqs, long rows, long ngrp, long xrow, long qrow,
-                          long srow, long rqrow, long rsrow) { R4D_IKA_ENTRY();
+template <bool I8>
+__device__ __forceinline__
+void hc_quant_rows_kernel_body(const unsigned short* __restrict__ x, unsigned char* __restrict__ q,
+                               float* __restrict__ qs, unsigned char* __restrict__ rq,
+                               float* __restrict__ rqs, long rows, long ngrp, long xrow, long qrow,
+                               long srow, long rqrow, long rsrow) {
     const int  lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
     const long item = (long)blockIdx.x * kWaves + wave;
     if (item >= rows * ngrp) return;
@@ -7147,17 +7277,37 @@ void hc_quant_rows_kernel(const unsigned short* __restrict__ x, unsigned char* _
     const uint2 raw = *(const uint2*)(x + r * xrow + g * kUpTB + lane * 4);
     hc_quant_group<I8>(raw, lane, r, g, q, qs, rq, rqs, qrow, srow, rqrow, rsrow);
 }
+template <bool I8 = false>
+__global__ __launch_bounds__(kThreads)
+void hc_quant_rows_kernel(const unsigned short* __restrict__ x, unsigned char* __restrict__ q,
+                          float* __restrict__ qs, unsigned char* __restrict__ rq,
+                          float* __restrict__ rqs, long rows, long ngrp, long xrow, long qrow,
+                          long srow, long rqrow, long rsrow) { R4D_IKA_ENTRY();
+    hc_quant_rows_kernel_body<I8>(x, q, qs, rq, rqs, rows, ngrp, xrow, qrow, srow, rqrow, rsrow);
+}
+/* lever PFC: the chained form (r4d_chain.h), every block through the wrapper */
+template <bool I8 = false>
+__global__ __launch_bounds__(kThreads)
+void r4dchain_hc_quant_rows(const unsigned short* __restrict__ x, unsigned char* __restrict__ q,
+                            float* __restrict__ qs, unsigned char* __restrict__ rq,
+                            float* __restrict__ rqs, long rows, long ngrp, long xrow, long qrow,
+                            long srow, long rqrow, long rsrow) {
+    r4d_chain_wait();
+    hc_quant_rows_kernel_body<I8>(x, q, qs, rq, rqs, rows, ngrp, xrow, qrow, srow, rqrow, rsrow);
+    R4D_PFC_MUT_SCALE(qs, srow);
+    r4d_chain_done();
+}
 
 /* fn4 W2 (hc_readv bits 4-5): the same codes, G consecutive groups of a row a wave -- the wave's G loads go out
  * together, then each group runs hc_quant_group unchanged, so the bytes are the stock form's. 1/G as many waves, each
  * with G loads in flight: the stock form's 40960 one-group waves at a 2048-row call are ~20 rounds of a load's
  * latency plus three shuffle chains (57-61 us for ~21 MB, ~56 % of the card's bandwidth). `ngrp` a multiple of G. */
 template <bool I8, int G>
-__global__ __launch_bounds__(kThreads)
-void hc_quant_rows_g_kernel(const unsigned short* __restrict__ x, unsigned char* __restrict__ q,
-                            float* __restrict__ qs, unsigned char* __restrict__ rq,
-                            float* __restrict__ rqs, long rows, long ngrp, long xrow, long qrow,
-                            long srow, long rqrow, long rsrow) { R4D_IKA_ENTRY();
+__device__ __forceinline__
+void hc_quant_rows_g_kernel_body(const unsigned short* __restrict__ x, unsigned char* __restrict__ q,
+                                 float* __restrict__ qs, unsigned char* __restrict__ rq,
+                                 float* __restrict__ rqs, long rows, long ngrp, long xrow, long qrow,
+                                 long srow, long rqrow, long rsrow) {
     const int  lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
     const long npr = ngrp / G;
     const long item = (long)blockIdx.x * kWaves + wave;
@@ -7168,6 +7318,26 @@ void hc_quant_rows_g_kernel(const unsigned short* __restrict__ x, unsigned char*
     for (int k = 0; k < G; ++k) raw[k] = *(const uint2*)(x + r * xrow + (g0 + k) * kUpTB + lane * 4);
 #pragma unroll
     for (int k = 0; k < G; ++k) hc_quant_group<I8>(raw[k], lane, r, g0 + k, q, qs, rq, rqs, qrow, srow, rqrow, rsrow);
+}
+template <bool I8, int G>
+__global__ __launch_bounds__(kThreads)
+void hc_quant_rows_g_kernel(const unsigned short* __restrict__ x, unsigned char* __restrict__ q,
+                            float* __restrict__ qs, unsigned char* __restrict__ rq,
+                            float* __restrict__ rqs, long rows, long ngrp, long xrow, long qrow,
+                            long srow, long rqrow, long rsrow) { R4D_IKA_ENTRY();
+    hc_quant_rows_g_kernel_body<I8, G>(x, q, qs, rq, rqs, rows, ngrp, xrow, qrow, srow, rqrow, rsrow);
+}
+/* lever PFC: the chained form (r4d_chain.h), every block through the wrapper */
+template <bool I8, int G>
+__global__ __launch_bounds__(kThreads)
+void r4dchain_hc_quant_rows_g(const unsigned short* __restrict__ x, unsigned char* __restrict__ q,
+                              float* __restrict__ qs, unsigned char* __restrict__ rq,
+                              float* __restrict__ rqs, long rows, long ngrp, long xrow, long qrow,
+                              long srow, long rqrow, long rsrow) {
+    r4d_chain_wait();
+    hc_quant_rows_g_kernel_body<I8, G>(x, q, qs, rq, rqs, rows, ngrp, xrow, qrow, srow, rqrow, rsrow);
+    R4D_PFC_MUT_SCALE(qs, srow);
+    r4d_chain_done();
 }
 
 /* The mix finisher's arrival counters, one block per stream (as gemm_fp8a8's split_ctr): a
@@ -7291,7 +7461,7 @@ static inline void hc_up_mix_tiled_launch(int rt, bool f8, bool i8, const void* 
 static inline void hc_quant_rows_launch(bool i8, const unsigned short* x, unsigned char* q,
                                         float* qs, unsigned char* rq, float* rqs, long rows,
                                         long n, long xrow, long qrow, long srow, long rqrow,
-                                        long rsrow, RadStream s) {
+                                        long rsrow, RadStream s, bool ch = false) {
     if (!q) return;
     const long ngrp = n / kUpTB;
     /* fn4 W2: hc_readv's bits 4-5 pick G (1, 2, 4, 5); a G that does not divide the row's groups takes the stock form.
@@ -7300,15 +7470,24 @@ static inline void hc_quant_rows_launch(bool i8, const unsigned short* x, unsign
     const int G = kG[(hc_readv() >> 4) & 3];
     if (G > 1 && ngrp % G == 0) {
         const unsigned nb = (unsigned)((rows * (ngrp / G) + kWaves - 1) / kWaves);
-#define HC_QG(I8_, G_) (void)R4D_EMIT(s, (&hc_quant_rows_g_kernel<I8_, G_>), dim3(nb), dim3(kThreads), 0, x, q, qs, rq, \
-                                      rqs, rows, ngrp, xrow, qrow, srow, rqrow, rsrow)
+/* lever PFC (`ch`): the chained twins, one R4D_EMIT each so the emitted name is the form that ran */
+#define HC_QG(I8_, G_) do { if (ch) (void)R4D_EMIT(s, (&r4dchain_hc_quant_rows_g<I8_, G_>), dim3(nb), dim3(kThreads), 0, x, q, qs, \
+                                                   rq, rqs, rows, ngrp, xrow, qrow, srow, rqrow, rsrow); \
+                            else (void)R4D_EMIT(s, (&hc_quant_rows_g_kernel<I8_, G_>), dim3(nb), dim3(kThreads), 0, x, q, qs, rq, \
+                                                rqs, rows, ngrp, xrow, qrow, srow, rqrow, rsrow); } while (0)
         if (i8) { if (G == 2) HC_QG(true, 2);  else if (G == 4) HC_QG(true, 4);  else HC_QG(true, 5); }
         else    { if (G == 2) HC_QG(false, 2); else if (G == 4) HC_QG(false, 4); else HC_QG(false, 5); }
 #undef HC_QG
         return;
     }
     const long items = rows * ngrp;
-    if (i8)
+    if (ch && i8)
+        (void)R4D_EMIT(s, &r4dchain_hc_quant_rows<true>, dim3((unsigned)((items + kWaves - 1) / kWaves)),
+                       dim3(kThreads), 0, x, q, qs, rq, rqs, rows, ngrp, xrow, qrow, srow, rqrow, rsrow);
+    else if (ch)
+        (void)R4D_EMIT(s, &r4dchain_hc_quant_rows<false>, dim3((unsigned)((items + kWaves - 1) / kWaves)),
+                       dim3(kThreads), 0, x, q, qs, rq, rqs, rows, ngrp, xrow, qrow, srow, rqrow, rsrow);
+    else if (i8)
         (void)R4D_EMIT(s, &hc_quant_rows_kernel<true>, dim3((unsigned)((items + kWaves - 1) / kWaves)),
                        dim3(kThreads), 0, x, q, qs, rq, rqs, rows, ngrp, xrow, qrow, srow, rqrow, rsrow);
     else
@@ -7500,14 +7679,14 @@ void r4dchain_hc_write_ss(const unsigned short* __restrict__ y, const unsigned s
     r4d_chain_done();
 }
 
-__global__ __launch_bounds__(kThreads)
-void hc_pf2_prep_kernel(const unsigned short* __restrict__ h, float* __restrict__ scaleout,
+__device__ __forceinline__
+void hc_pf2_prep_body(const unsigned short* __restrict__ h, float* __restrict__ scaleout,
                         long rows, long n, int hc, long hrow, float eps, long nnb,
                         const void* __restrict__ downv, long dld, bool f8,
                         const unsigned short* __restrict__ injw,
                         const unsigned char* __restrict__ up8, long uld,
                         uint4* __restrict__ plane, unsigned short* __restrict__ udec,
-                        long lr, long ncol, long ntt) { R4D_IKA_ENTRY();
+                        long lr, long ncol, long ntt) {
     __shared__ float s_t[kWaves][kThreads];
     const int  tid = threadIdx.x, lane = tid & (kWave - 1), wave = tid / kWave;
     const long HN = (long)hc * n;
@@ -7557,6 +7736,29 @@ void hc_pf2_prep_kernel(const unsigned short* __restrict__ h, float* __restrict_
                 e4m3x8_bf16(row + k8, ((const float*)(row + lr))[k8 / r4d_hc8::up_group(lr)]);
         }
     }
+}
+__global__ __launch_bounds__(kThreads)
+void hc_pf2_prep_kernel(const unsigned short* __restrict__ h, float* __restrict__ scaleout,
+                        long rows, long n, int hc, long hrow, float eps, long nnb,
+                        const void* __restrict__ downv, long dld, bool f8,
+                        const unsigned short* __restrict__ injw,
+                        const unsigned char* __restrict__ up8, long uld,
+                        uint4* __restrict__ plane, unsigned short* __restrict__ udec,
+                        long lr, long ncol, long ntt) { R4D_IKA_ENTRY();
+    hc_pf2_prep_body(h, scaleout, rows, n, hc, hrow, eps, nnb, downv, dld, f8, injw, up8, uld, plane, udec, lr, ncol, ntt);
+}
+/* lever PFC: the chained form (r4d_chain.h), every block through the wrapper */
+__global__ __launch_bounds__(kThreads)
+void r4dchain_hc_pf2_prep(const unsigned short* __restrict__ h, float* __restrict__ scaleout,
+                        long rows, long n, int hc, long hrow, float eps, long nnb,
+                        const void* __restrict__ downv, long dld, bool f8,
+                        const unsigned short* __restrict__ injw,
+                        const unsigned char* __restrict__ up8, long uld,
+                        uint4* __restrict__ plane, unsigned short* __restrict__ udec,
+                        long lr, long ncol, long ntt) {
+    r4d_chain_wait();
+    hc_pf2_prep_body(h, scaleout, rows, n, hc, hrow, eps, nnb, downv, dld, f8, injw, up8, uld, plane, udec, lr, ncol, ntt);
+    r4d_chain_done();
 }
 
 /* d = silu(W_down @ N / hc) and the inject gains, PF2: a workgroup owns 64 rows, every column and
@@ -7759,6 +7961,19 @@ void hc_down_pf2_r32_kernel(const unsigned short* __restrict__ h, const float* _
                             long irow, long kc, float wadd) { R4D_IKA_ENTRY();
     hc_down_pf2_body<32>(h, w, plane, scalein, dout, inj, part, rows, n, hc, lr, ncol, ntt, hrow,
                          irow, kc, wadd);
+}
+/* lever PFC: the chained form (r4d_chain.h), every block through the wrapper */
+__global__ __launch_bounds__(kThreads)
+void r4dchain_hc_down_pf2_r32(const unsigned short* __restrict__ h, const float* __restrict__ w,
+                              const uint4* __restrict__ plane, const float* __restrict__ scalein,
+                              unsigned short* __restrict__ dout, unsigned short* __restrict__ inj,
+                              float* __restrict__ part,
+                              long rows, long n, int hc, long lr, long ncol, long ntt, long hrow,
+                              long irow, long kc, float wadd) {
+    r4d_chain_wait();
+    hc_down_pf2_body<32>(h, w, plane, scalein, dout, inj, part, rows, n, hc, lr, ncol, ntt, hrow,
+                         irow, kc, wadd);
+    r4d_chain_done();
 }
 
 /* K per down-product workgroup: enough z-blocks that lr/kTNT * z covers the part, rounded to whole
@@ -8711,7 +8926,7 @@ static int hc_pf2_launch(bool f8, bool i8, const unsigned short* h, const float*
                          float* rqs, long rows, long n, int hc, long lr, long ncol, long hrow,
                          long irow, long xrow, long qrow, long srow, long rqrow, long rsrow,
                          long kc, int ks, float eps, float wadd, bool sc_ready, RadStream s,
-                         bool zsplit = false) {
+                         bool zsplit = false, bool pfc = false) {
     const long HN  = (long)hc * n;
     const long ntt = (ncol + 15) / 16;                        /* plane n-tiles */
     /* lever HPR: a kept plane of these weights, or the slot to decode them into (nullptr: `u` as today) */
@@ -8735,10 +8950,16 @@ static int hc_pf2_launch(bool f8, bool i8, const unsigned short* h, const float*
      * stored them), so neither computes them and the prologue decodes the planes alone. */
     const bool fsc = !sc_ready && (hc_readv() & 4) != 0 && kc % n == 0;
     const long nnb_p = (fsc || sc_ready) ? 0 : nnb;
-    if ((stg & 1) && nnb_p + ndec > 0)   /* lever HPR: a kept plane under sc_ready / fsc launches no prologue */
+    if ((stg & 1) && nnb_p + ndec > 0) {   /* lever HPR: a kept plane under sc_ready / fsc launches no prologue */
+    if (pfc)   /* lever PFC: the chained form */
+    hipLaunchKernelGGL(r4dchain_hc_pf2_prep, dim3((unsigned)(nnb_p + ndec)), dim3(kThreads), 0,
+                       (hipStream_t)s, h, scale, rows, n, hc, hrow, eps, nnb_p, down, dld, f8, injw,
+                       (const unsigned char*)up, uld, plane, udec, lr, ncol, ntt);
+    else
     hipLaunchKernelGGL(hc_pf2_prep_kernel, dim3((unsigned)(nnb_p + ndec)), dim3(kThreads), 0,
                        (hipStream_t)s, h, scale, rows, n, hc, hrow, eps, nnb_p, down, dld, f8, injw,
                        (const unsigned char*)up, uld, plane, udec, lr, ncol, ntt);
+    }
     if (hipGetLastError() != hipSuccess) return RAD_E_DEVICE;
 
     float* const kpart = ks > 1 ? part : nullptr;
@@ -8748,6 +8969,10 @@ static int hc_pf2_launch(bool f8, bool i8, const unsigned short* h, const float*
                        dim3((unsigned)((rows + (r32 ? 31 : kPf2RT - 1)) / (r32 ? 32 : kPf2RT)), (unsigned)ks),
                        dim3(kThreads), 0, h, w, (const uint4*)plane, (const float*)scale, dbuf, inj,
                        kpart, rows, n, hc, lr, ncol, ntt, hrow, irow, kc, wadd, scale, eps);
+    else if ((stg & 2) && r32 && pfc)   /* lever PFC: the chained form */
+        (void)R4D_EMIT(s, &r4dchain_hc_down_pf2_r32, dim3((unsigned)((rows + 31) / 32), (unsigned)ks, zsplit ? (unsigned)kPf2NW : 1u),
+                       dim3(kThreads), 0, h, w, (const uint4*)plane, (const float*)scale, dbuf, inj,
+                       kpart, rows, n, hc, lr, ncol, ntt, hrow, irow, kc, wadd);
     else if ((stg & 2) && r32)
         (void)R4D_EMIT(s, &hc_down_pf2_r32_kernel, dim3((unsigned)((rows + 31) / 32), (unsigned)ks, zsplit ? (unsigned)kPf2NW : 1u),
                        dim3(kThreads), 0, h, w, (const uint4*)plane, (const float*)scale, dbuf, inj,
@@ -8761,6 +8986,12 @@ static int hc_pf2_launch(bool f8, bool i8, const unsigned short* h, const float*
 
     if (ks > 1 && (stg & 4)) {
         const long tot = rows * ncol;
+        if (pfc)   /* lever PFC: the chained form (r4dchain_hc_down_reduce, CRW's) */
+        hipLaunchKernelGGL(r4dchain_hc_down_reduce,
+                           dim3((unsigned)((tot + kThreads - 1) / kThreads)), dim3(kThreads), 0,
+                           (hipStream_t)s, (const float*)part, dbuf, inj, rows, lr, ncol, irow, ks,
+                           1.0f / (float)hc);
+        else
         hipLaunchKernelGGL(hc_down_reduce_kernel,
                            dim3((unsigned)((tot + kThreads - 1) / kThreads)), dim3(kThreads), 0,
                            (hipStream_t)s, (const float*)part, dbuf, inj, rows, lr, ncol, irow, ks,
@@ -8780,7 +9011,11 @@ static int hc_pf2_launch(bool f8, bool i8, const unsigned short* h, const float*
                        hrow, xrow, wadd)
         switch (umv) {
             case 5:
-                if (lr == 320) {
+                if (lr == 320 && pfc) {   /* lever PFC: the chained form */
+                    (void)R4D_EMIT(s, (&r4dchain_hc_up_mix_pf5<256, 320>), dim3((unsigned)(n / 16), gy256), dim3(kThreads), 0,
+                                   ubf, lr, (const unsigned short*)dbuf, h, w, (const float*)scale, x, rows, n, lr, hrow,
+                                   xrow, wadd);
+                } else if (lr == 320) {
                     (void)R4D_EMIT(s, (&hc_up_mix_pf5_kernel<256, 320>), dim3((unsigned)(n / 16), gy256), dim3(kThreads), 0,
                                    ubf, lr, (const unsigned short*)dbuf, h, w, (const float*)scale, x, rows, n, lr, hrow,
                                    xrow, wadd);
@@ -8805,7 +9040,7 @@ static int hc_pf2_launch(bool f8, bool i8, const unsigned short* h, const float*
                        (const unsigned short*)dbuf, h, w, (const float*)scale, x, rows, n, lr, hrow,
                        xrow, wadd);
     if (hipGetLastError() != hipSuccess) return RAD_E_DEVICE;
-    if (stg & 16) hc_quant_rows_launch(i8, x, q, qs, rq, rqs, rows, n, xrow, qrow, srow, rqrow, rsrow, s);
+    if (stg & 16) hc_quant_rows_launch(i8, x, q, qs, rq, rqs, rows, n, xrow, qrow, srow, rqrow, rsrow, s, pfc);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -8876,8 +9111,9 @@ extern "C" int r4d_rad_hc_write(const RadArgs* a, RadStream stream) {
      * a wait and an add) where the row chains and the step holds at most kHcWriteChainRows rows. Past arw_rows the write
      * sits between two chained kernels (the two-shot all-reduce before it, the read after it); its plain form kept the
      * barrier bit on both sides (Qwen loop prof5 stamps: 96 + 85-94 ordered gaps a trunk pass at 32-128 rows). */
-    const bool ch = hc_write_chain() && r4d_geti_or(a, "chain", 0) != 0 &&
-                    ((long)rows <= kHcWriteChainRows || r4d_chain_rows_ok(rows, kChainFamHcWrite));   /* IDEAS lever CRW: bit 8 */
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 &&
+                    ((hc_write_chain() && ((long)rows <= kHcWriteChainRows || r4d_chain_rows_ok(rows, kChainFamHcWrite)))   /* IDEAS lever CRW: bit 8 */
+                     || hc_pfc(rows));   /* lever PFC: the prefill write's chained form (rows above kR4dChainWideRows only) */
     float eps = 0.0f;
     if (ss) {
         const double e = r4d_getf(a, "eps", -1.0);
@@ -9237,7 +9473,8 @@ extern "C" int r4d_rad_hc_codes(const RadArgs* a, RadStream s) {
     if (rows <= 0) return RAD_OK;
     hc_quant_rows_launch(q->dtype == RAD_I8, (const unsigned short*)x->data, (unsigned char*)q->data,
                          (float*)qs->data, rq ? (unsigned char*)rq->data : nullptr, rq ? (float*)rqs->data : nullptr,
-                         (long)rows, (long)n, (long)xrow, (long)qrow, (long)srow, (long)rqrow, (long)rsrow, s);
+                         (long)rows, (long)n, (long)xrow, (long)qrow, (long)srow, (long)rqrow, (long)rsrow, s,
+                         r4d_geti_or(a, "chain", 0) != 0 && hc_pfc(rows));   /* lever PFC */
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -9486,7 +9723,8 @@ extern "C" int r4d_rad_hc_read(const RadArgs* a, RadStream s) {
                 rq ? (unsigned char*)rq->data : nullptr, rq ? (float*)rqs->data : nullptr,
                 (long)rows, (long)n, (int)hc, (long)lr, ncol, (long)hrow, (long)irow, (long)xrow,
                 (long)qrow, (long)srow, (long)rqrow, (long)rsrow, kc, ks, eps, wadd, ssin != nullptr, s,
-                (hc_readv() & 128) != 0 && kcr > rows);
+                (hc_readv() & 128) != 0 && kcr > rows,
+                r4d_geti_or(a, "chain", 0) != 0 && hc_pfc(rows));   /* lever PFC */
             return prc == RAD_OK ? RAD_OK : R4D_NO(prc);
         }
         fc_add(kFcTiled, (long)rows, bidec);
@@ -10204,6 +10442,11 @@ extern "C" int r4d_fn4_switch_fn(const char* name, int value) {
     if (!std::strcmp(name, "chain_rows")) {   /* IDEAS lever CRW (r4d_chain.h): families chained up to kR4dChainWideRows */
         if (value < 0 || value > kChainRowsMax) return -1;
         r4d_chain_rows_mask().store(value, std::memory_order_relaxed);
+        return 1;
+    }
+    if (!std::strcmp(name, "sched_form")) {   /* qwen-amd sched lane (r4d_pfc.h): bit 1 lever PFC; 2..128 reserved for the lane */
+        if (value < 0 || value > kSchedFormMax) return -1;
+        r4d_sched_form().store(value, std::memory_order_relaxed);
         return 1;
     }
     if (!std::strcmp(name, "hc_fusedown")) { g_hc_fuse_down.store(value < 0 ? 0 : (value > 2 ? 2 : value), std::memory_order_relaxed); return 1; }

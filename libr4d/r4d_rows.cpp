@@ -12040,6 +12040,9 @@ extern "C" int rad_kernel_chain(int i) {
         "router_gemm_topk_scatter_bf16", "moe_gemm_fp8a8", "moe_gemm_fp8a8_mod4", "gated_quant_fp8",
         /* ...and the rest of a delta-net layer */
         "hc_read_bf16", "hc_read_e4m3", "gdn_recurrent_update_k128_v128_bf16_fp32state",
+        /* qwen-amd lever PFC (sched lane, 01.12.2026): the SP-hc codes op; its launch takes r4dchain_hc_quant_rows(_g) only under
+         * fn4 chain_rows bit 64 above kR4dChainWideRows rows (r4d_hc_bf16.hip hc_pfc), else today's plain kernels */
+        "hc_codes_bf16",
         /* qfn-on-ds lever HWC (Qwen loop round 19): the write between the two-shot all-reduce and the next read; its
          * launch picks the chained forms only under hc_readv bit 13 (r4d_hc_bf16.hip hc_write_chain) */
         "hc_write_bf16",

@@ -1157,6 +1157,10 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kDraftDcap2,    /* Qwen loop round 74 lever DLT: the scheduler, DLH's hold at a THIRD depth from more decode rows */
               kDraftVconf,    /* Qwen loop round 87 lever VCF: the engine + scheduler, VBA's survival from the MTP head's own per-step scores */
               kHcPlane,       /* Qwen loop round 88 lever HPR: libr4d, PF2's decoded weight planes kept in N slots (0 = today) */
+              kMemForm,       /* qwen-mem lane (01.12.2026): libr4d, the memory-side kernels' forms (bits: 1 the MXF gate_up's SiLU table,
+                               * 2 / 4 the MXF3 gate_up / down prefill forms, 8 MXF3 one launch a layer, 16 hc H3; 0 = today) */
+              kSchedForm,     /* qwen-amd sched lane (01.12.2026): libr4d + the Qwen plugin, the step's launch / schedule forms (bit 1 lever PFC:
+                               * the prefill hc chain's chained launches, r4d_pfc.h; 2..128 reserved for the lane; 0 = today) */
               kSwitches };
 static constexpr int kQwenFirst = kNoRoute;
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
