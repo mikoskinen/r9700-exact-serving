@@ -18,6 +18,8 @@
 #include "r4d.h"
 #include "r4d_ar_ti8.h"
 #include "r4d_ar_wide.h"
+#include "r4d_ar_cwe.h"   /* qwen-amd lever CWE */
+#include <climits>
 #include <stdexcept>
 #include <string>
 
@@ -236,6 +238,99 @@ __global__ void r4d_ar_rs_rows_raw_kernel(T* __restrict__ buf, R4DArWidePeers<ch
     }
     ti8_store8(mine + (long)k * TI8_EPL, acc);
   }
+  if (tl) { __syncthreads(); r4d_ar_tl_stamp(tl, 3); }
+}
+
+
+// qwen-amd lever CWE (01.12.2026): the raw reduce-scatter on the lossless coded wire, the coding off the lane (r4d_ar_cwe.h).
+// (1) the whole-card pre-pass: this rank's contribution to peer p's shard coded into staging region p (p = the peer index of
+// R4DArWidePeers: peer rank p < rank ? p : p + 1); a wave a 32-chunk step, the waves of every peer in one grid.
+#ifndef R4D_CWE_MUT
+#define R4D_CWE_MUT 0   /* the card gate's control lib (-DR4D_CWE_MUT=1): peer 0's last packed unit of each block range is not pushed */
+#endif
+template <int WS>
+__global__ void r4d_sp_cwe_enc_kernel(const int4* __restrict__ buf4, char* __restrict__ stage, long stage_rb, int n_rows, int rg,
+                                      int rank) {
+  constexpr int NPEERS = WS - 1;
+  const int q = (n_rows + WS - 1) / WS;
+  int SL[NPEERS], nw[NPEERS], nwmax = 0;
+  long c0[NPEERS];
+#pragma unroll
+  for (int p = 0; p < NPEERS; ++p) {
+    long g0; int ng;
+    sp_shard(p < rank ? p : p + 1, n_rows, q, rg, g0, ng);
+    SL[p] = 4 * ng; c0[p] = 4 * g0; nw[p] = (SL[p] + 31) / 32;
+    nwmax = nw[p] > nwmax ? nw[p] : nwmax;
+  }
+  const int wpb = (int)(blockDim.x >> 5);
+  const long total = (long)NPEERS * nwmax;
+  for (long W = (long)blockIdx.x * wpb + (threadIdx.x >> 5); W < total; W += (long)gridDim.x * wpb) {
+    const int p = (int)(W / nwmax), w = (int)(W - (long)p * nwmax);
+    if (w >= nw[p]) continue;   /* the whole wave skips together */
+    cwe_enc_wave(buf4 + c0[p], stage + (size_t)p * (size_t)stage_rb, SL[p], w);
+  }
+}
+// (2) the lane kernel: push the block's coded range of every staging region into its owner's slot (the packed words of every
+// peer in the same pass, as RSF's XPUSH; then the base words and the raw groups' shadow chunks), the raw kernel's handshake,
+// then (3) the fold of the block's range of this rank's shard with the peers' words decoded -- the raw kernel's arithmetic.
+template <typename T, int WS>
+__global__ void r4d_ar_rs_rows_cwe_kernel(T* __restrict__ buf, R4DArWidePeers<char, WS - 1> peers,
+                                          char* __restrict__ my_base, unsigned int* __restrict__ my_flags,
+                                          unsigned int* __restrict__ seq_ctrs, int n_rows, int rg,
+                                          long slot_stride_bytes, int rank, int drain, int acq, int pub,
+                                          long long* gate, unsigned int* gate_ctr, const char* __restrict__ stage,
+                                          long stage_rb, long long* tl_all = nullptr) {
+  constexpr int NPEERS = WS - 1;
+  const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
+  __shared__ unsigned int s_seq, s_slot;
+  const long long gate_word = r4d_ar_link_word(gate, (unsigned int)tid);
+  r4d_ar_prio(acq);
+  r4d_ar_seq_take(seq_ctrs, R4D_AR_WIDE_MAX_BLOCKS, s_seq, s_slot);
+  const unsigned int s = s_seq;
+  const int parity = (int)s_slot;
+  long long* const tl = tl_all ? tl_all + (size_t)b * R4D_AR_TL_WORDS : nullptr;
+  r4d_ar_tl_stamp(tl, 0);
+  const int q = (n_rows + WS - 1) / WS;
+  int c0, c1;
+  cwe_block_range(4 * q * rg, nb, b, c0, c1);
+  if (acq & (R4D_AR_ARRIVE_ALL | R4D_AR_ARRIVE_RS)) sp_arrive<WS>(peers, my_flags, b, rank, 2u * s - 1u);   /* lever ARR */
+
+  int SLp[NPEERS], hi[NPEERS], himax = cwe_pk_lo(c0);
+  const char* sreg[NPEERS];
+  char* dreg[NPEERS];
+#pragma unroll
+  for (int p = 0; p < NPEERS; ++p) {
+    long g0; int ng;
+    sp_shard(peers.rank[p], n_rows, q, rg, g0, ng);
+    SLp[p] = 4 * ng;
+    sreg[p] = stage + (size_t)p * (size_t)stage_rb;
+    dreg[p] = peers.scratch[p] + ((size_t)parity * WS + rank) * (size_t)slot_stride_bytes;
+    hi[p] = cwe_pk_hi(c0, c1 < SLp[p] ? c1 : SLp[p]);
+    if (R4D_CWE_MUT && p == 0 && hi[p] > cwe_pk_lo(c0)) hi[p] -= 1;   /* the control lib */
+    himax = hi[p] > himax ? hi[p] : himax;
+  }
+  for (int i = cwe_pk_lo(c0) + tid; i < himax; i += nt) {
+#pragma unroll
+    for (int p = 0; p < NPEERS; ++p)
+      if (i < hi[p])
+        r4d_ar_push16(reinterpret_cast<uint4*>(dreg[p]) + i, reinterpret_cast<const uint4*>(sreg[p])[i], drain, acq);
+  }
+#pragma unroll
+  for (int p = 0; p < NPEERS; ++p)
+    cwe_push_meta(sreg[p], dreg[p], SLp[p], c0, c1 < SLp[p] ? c1 : SLp[p], tid, nt,
+                  [&](void* d, const uint4& v) { r4d_ar_push16(d, v, drain, acq); },
+                  [](unsigned* d, unsigned v) { *d = v; });
+  r4d_ar_push_end(acq);
+  r4d_ar_handshake<WS>(peers, my_flags, b, rank, 2u * s, drain, acq, pub, tl ? tl + 1 : nullptr);
+  r4d_ar_link_landed(gate, gate_word, gate_ctr, (unsigned int)nb, (unsigned int)tid);
+
+  long g0; int ng;
+  sp_shard(rank, n_rows, q, rg, g0, ng);
+  const int SLm = 4 * ng;
+  const char* regs[WS];
+#pragma unroll
+  for (int r = 0; r < WS; ++r) regs[r] = my_base + ((size_t)parity * WS + r) * (size_t)slot_stride_bytes;
+  cwe_fold_range<WS>(buf + g0 * TI8_GROUP, regs, rank, SLm, c0, c1 < SLm ? c1 : SLm, tid, nt);
   if (tl) { __syncthreads(); r4d_ar_tl_stamp(tl, 3); }
 }
 
@@ -479,4 +574,57 @@ void r4d_ar_sp_rows_4rank(int op, long peer_scratch0, long peer_scratch1, long p
   const long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
   sp_rows_launch<4>(op, ps, pf, my_scratch, my_flags, seq_ctrs, slot_stride_bytes, buf, n_rows, row, dtype, rank, stream,
                     nblocks, nthreads, drain, acq, pub, gate, gate_ctr, xpush != 0, tl);
+}
+
+/* qwen-amd lever CWE: the raw reduce-scatter (op 3) on the lossless coded wire; staging = this rank's coarse-grained local
+ * buffer (the instance's locpack, `stage_bytes` long). Returns 1 when launched, 0 when the form does not apply here (not bf16, a
+ * lane width that is not whole waves, a region past the slot or the staging) -- the caller then takes the raw form. */
+int r4d_ar_sp_rs_cwe_4rank(long peer_scratch0, long peer_scratch1, long peer_scratch2, long peer_flags0, long peer_flags1,
+                           long peer_flags2, long my_scratch, long my_flags, long seq_ctrs, long slot_stride_bytes, long buf,
+                           long n_rows, long row, long dtype, long rank, long stream, long nblocks, long nthreads, long drain,
+                           long acq, long pub, long gate, long gate_ctr, long stage, long stage_bytes, long tl) {
+  constexpr int WS = 4, NPEERS = 3;
+  const char* who = "sp rs cwe";
+  if (dtype != 0 || !stage || row <= 0 || row % TI8_GROUP || n_rows < WS) return 0;
+  if (rank < 0 || rank >= WS) throw std::runtime_error(std::string(who) + ": rank out of range");
+  const long rg = row / TI8_GROUP, q = (n_rows + WS - 1) / WS, SLmax = 4 * q * rg;
+  if (SLmax > 0x7fffffffL / 4) return 0;
+  const long rb = (long)r4d_arc_region_bytes(SLmax);
+  if (rb > slot_stride_bytes || NPEERS * rb > stage_bytes) return 0;
+  int nb = (int)nblocks;
+  if (nb < 1) nb = R4D_AR_NB_DESIGN;
+  if (nb > R4D_AR_WIDE_MAX_BLOCKS) nb = R4D_AR_WIDE_MAX_BLOCKS;
+  int nt = (int)nthreads;
+  if (nt < 64) nt = 64;
+  if (nt > 1024) nt = 1024;
+  if (nt % 32) return 0;
+  const long ps[3] = {peer_scratch0, peer_scratch1, peer_scratch2};
+  const long pf[3] = {peer_flags0, peer_flags1, peer_flags2};
+  R4DArWidePeers<char, NPEERS> peers{};
+  for (int i = 0; i < NPEERS; ++i) {
+    if (!ps[i] || !pf[i]) throw std::runtime_error(std::string(who) + ": null peer pointer");
+    peers.scratch[i] = (char*)ps[i];
+    peers.flags[i] = (unsigned int*)pf[i];
+    peers.rank[i] = (i < (int)rank) ? i : i + 1;
+  }
+  const long slot_bytes = 2L * WS * slot_stride_bytes;
+  const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);
+  r4d_ar_check_extent(my_scratch, slot_bytes, who, "my_scratch");
+  r4d_ar_check_extent(my_flags, flag_bytes, who, "my_flags");
+  r4d_ar_check_extent(seq_ctrs, 2L * R4D_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int), who, "seq_ctrs");
+  for (int i = 0; i < NPEERS; ++i) {
+    r4d_ar_check_extent(ps[i], slot_bytes, who, "peer scratch");
+    r4d_ar_check_extent(pf[i], flag_bytes, who, "peer flags");
+  }
+  hipStream_t st = (hipStream_t)stream;
+  const long nwmax = (SLmax + 31) / 32;
+  long nbe = (NPEERS * nwmax + 7) / 8;   /* 8 waves a 256-thread block */
+  if (nbe > 2048) nbe = 2048;
+  if (nbe < 1) nbe = 1;
+  r4d_sp_cwe_enc_kernel<WS><<<(int)nbe, 256, 0, st>>>((const int4*)buf, (char*)stage, rb, (int)n_rows, (int)rg, (int)rank);
+  r4d_ar_rs_rows_cwe_kernel<__hip_bfloat16, WS><<<nb, nt, 0, st>>>(
+      (__hip_bfloat16*)buf, peers, (char*)my_scratch, (unsigned int*)my_flags, (unsigned int*)seq_ctrs, (int)n_rows, (int)rg,
+      slot_stride_bytes, (int)rank, (int)drain, (int)acq, (int)pub, (long long*)gate, (unsigned int*)gate_ctr,
+      (const char*)stage, rb, (long long*)tl);
+  return 1;
 }

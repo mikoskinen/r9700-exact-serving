@@ -1149,7 +1149,7 @@ static std::atomic<int> g_ar_fence{-1};
 /* lever L2P (Qwen loop round 86, QUEUE Q170): the value is FORM + 16 x PUSH -- form 0..8 as above, push 0..4 the SP rows'
  * raw push words' store form (r4d_ar_wide.h r4d_ar_push16: 1 th:TH_STORE_NT, 2 scope:SCOPE_SYS, 3 NT + SYS, 4 BYPASS + SYS;
  * 0 today's store). Push 0 = every value of before this lever, byte for byte. */
-static bool ar_fence_ok(int v) { return v >= 0 && (v & 15) <= 10 && (v >> 4) <= 4; }   /* qwen-amd lever ARR: forms 9 / 10 */
+static bool ar_fence_ok(int v) { return v >= 0 && (v & 15) <= 11 && (v >> 4) <= 4; }   /* qwen-amd levers ARR: forms 9 / 10, CWE: 11 */
 static int ar_fence(const RadArgs* a) {
     int v = g_ar_fence.load(std::memory_order_relaxed);
     if (v < 0) {
@@ -1179,6 +1179,9 @@ static void ar_fence_apply(const RadArgs* a, ArCall* c, bool sys_push) {
          * 9 = the raw RS and the raw AG, 10 = the raw RS only (acq bits 7 / 8; every other kernel ignores them) */
         case 9: c->drain = 3; c->acq |= 128; break;
         case 10: c->drain = 3; c->acq |= 256; break;
+        /* qwen-amd lever CWE (01.12.2026): form 1 + the SP rows' raw REDUCE-SCATTER on the lossless coded wire, the coding off the
+         * lane (r4d_ar_sp_rows.hip r4d_ar_sp_rs_cwe_4rank; acq bit 9, read by sp_rows only; every kernel ignores it) */
+        case 11: c->drain = 3; c->acq |= 512; break;
         default: break;
     }
     /* lever L2P: the raw halves' push store form in acq bits 4-6 (only kernels whose pushes go through r4d_ar_push16 read
@@ -1672,6 +1675,10 @@ extern "C" int r4d_rad_ar_twoshot_4rank_ti8(const RadArgs* a, RadStream s) {
  * all-gather moves the words as they are; `raw` 0 is the ti8 wire (lossy: no exact caller declares it). One handshake a
  * launch; each op its own instance (its own declare). The raw reduce-scatter pushes interleaved over the peers where this
  * fork's all-reduce would (ar_xpush_form: fn4 ar_xpush 1 from RADIANCE_FN4_AR_XPUSH_MIN elements). */
+int r4d_ar_sp_rs_cwe_4rank(long peer_scratch0, long peer_scratch1, long peer_scratch2, long peer_flags0, long peer_flags1,
+                           long peer_flags2, long my_scratch, long my_flags, long seq_ctrs, long slot_stride_bytes, long buf,
+                           long n_rows, long row, long dtype, long rank, long stream, long nblocks, long nthreads, long drain,
+                           long acq, long pub, long gate, long gate_ctr, long stage, long stage_bytes, long tl);
 static int sp_rows(const RadArgs* a, RadStream s, int op_kind) {
     ArCall c;
     int rc = ar_setup(a, &c, 1, true);   /* the longest shard is checked against the slot below */
@@ -1735,6 +1742,23 @@ static int sp_rows(const RadArgs* a, RadStream s, int op_kind) {
     /* the raw reduce-scatter pushes interleaved over the peers where the all-reduce would (ar_xpush: fn4 ar_xpush 1 from
      * RADIANCE_FN4_AR_XPUSH_MIN elements, or the launch's `xpush`) */
     const long xp = op == 3 && ar_xpush(a, c.numel) ? 1L : 0L;
+    /* qwen-amd lever CWE: ar_fence form 11 -> the raw reduce-scatter on the lossless coded wire (a whole-card coding pre-pass into
+     * this rank's coarse-grained locpack, the lane kernel pushes the coded bytes, the owner's fold decodes: the raw form's bytes);
+     * the raw form wherever it does not apply (bf16 P2P instances with their locpack only, the coded regions inside a slot and the
+     * staging) */
+    if (op == 3 && (c.acq & 512) && in->dtype == 0 && in->locpack && !in->host) {
+        int cr = 0;
+        R4D_TRY("sp_rs_cwe_4rank",
+            cr = r4d_ar_sp_rs_cwe_4rank(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                                        in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                                        in->my_scratch, in->my_flags, in->my_seq, in->slot_bytes,
+                                        c.inp, rows, (long)row, in->dtype, in->rank,
+                                        (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
+                                        c.pub, early, early ? in->gate_ctr : 0L, in->locpack,
+                                        in->slot_bytes / 2 + in->slot_bytes / 16 + 4096,
+                                        (long)r4d_geti_or(a, "timeline", 0)));
+        if (cr) return early ? RAD_LINK_ENDED : RAD_OK;
+    }
     R4D_TRY("sp_rows_4rank",
         r4d_ar_sp_rows_4rank(op, in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                              in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
