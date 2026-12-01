@@ -3252,6 +3252,9 @@ static std::atomic<int>& fn4_pair_flag() {
  *   bit 4 (RFP): under P2S, the LAST pair's first piece's router GEMM + top-k and (moe_pair 1 / 4) its shared arm right after
  *                its codes (MoeFP8::pair_route_first), beside the second piece's gather -- the MoE boundary's exposed gather
  *                (47 a pass, 16.1 ms, p50 343 us); the joint pass then issues piece 1's router / top-k only.
+ *                Under P4J (moe_pair 4 + RADIANCE_FN4_P4X; qwen-amd lever GRFP, 01.12.2026) its GROUP form: the group's earlier
+ *                pieces' router GEMMs + top-k and its first piece's shared arm after the second-to-last piece's codes, beside
+ *                the last piece's gather; with bit 2 there, every earlier piece's shared arm too (RSE's group form).
  *   bit 8 (MXA, Qwen loop round 70): in a two-piece step (K 2) whose next layer is a delta net taking its piece path, the
  *                next block's last piece's gather is waited for (lane mark 12, recorded where today's whole-lane wait
  *                stood) and its codes issued right before that block's piece-1 in-projection (ArPieces::before), so piece
@@ -3760,7 +3763,16 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
              * moe_pair 1's form), and each piece's MoE reduce-scatter right behind its finish, beside the next piece's finish
              * (lever PFH bit 2's place, for every piece of the group but the last; the last one goes out after the loop as P2S's
              * last pass's do). A lone trailing piece runs its own pass. The same ops on the same rows; a group's slot outputs are
-             * each piece's own pass's bytes (scripts/mxp4_card.cpp). pf_hide bits 2 / 4 (RSE / RFP) have no group form here. */
+             * each piece's own pass's bytes (scripts/mxp4_card.cpp).
+             * qwen-amd lever GRFP (01.12.2026) = pf_hide bit 4 (RFP)'s GROUP form here: at the piece before a group's last, right
+             * after its codes, the group's earlier pieces' router GEMMs + top-k (pair_route_first's, word for word) and the group's
+             * FIRST piece's shared arm -- beside the last piece's block-input gather, the wait at the next piece (GO10 W4 stamps:
+             * 306-338 us a layer on every card, p25-p75, vs 251-266 us for the three routers + top-k and ~118-124 us for one
+             * shared arm); the joint pass then issues the last piece's router / top-k only (join_routed_at's routed_first) and
+             * the first piece's finish only its gather, so its reduce-scatter goes out one shared arm sooner. + bit 2 (RSE's
+             * group form): every earlier piece's shared arm ahead too (each finish then = its gather, its reduce-scatter right
+             * behind it). Without bit 4, bit 2 stays a no-op here. Issue order only: the same ops on the same operands. */
+            int grp_first = 0, grp_sh = 0;   /* lever GRFP: the group's first pieces routed ahead / shared arms issued ahead */
             if (1 >= issued) { on1(!behind, [&] { ar_mix(1); }); behind = true; issued = 2; }
             {
                 const bool ss0 = hw(l.hc_mix, 0);
@@ -3788,6 +3800,14 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                     pp_n = 0;
                 }
                 l.hc_ffn.codes(c, r0(p), rn(p));
+                /* lever GRFP (pf_hide bit 4 under P4J): p + 1 is this group's last piece -- the earlier pieces [q0, p] are routed
+                 * here (each piece's block input landed at its own wait, the last at the wait above), beside the gather of p + 1 */
+                if ((pfh & 4) && !last && ((p + 1) / J) * J == q0 && (p + 1 == K - 1 || p + 1 - q0 == J - 1)) {
+                    for (int64_t q = q0; q <= p; ++q)
+                        l.mlp.pair_route_first(c, T, r0(q), rn(q), q == q0 || (pfh & 2) != 0);
+                    grp_first = (int)(p + 1 - q0);
+                    grp_sh = (pfh & 2) ? grp_first : 1;
+                }
                 if (!last) continue;
                 const int np = (int)(p - q0 + 1);
                 if (np == 1) {
@@ -3797,12 +3817,13 @@ static void step_pipelined(RadCtx* c, const RadBatch* batch, Model& m, const int
                     int64_t PN = 0;
                     for (int j = 0; j < np; ++j) { prn[j] = rn(q0 + j); PN += prn[j]; }
                     const int64_t P0 = r0(q0);
-                    l.mlp.join_routed_at(c, T, P0, np, prn);
+                    l.mlp.join_routed_at(c, T, P0, np, prn, grp_first);
                     for (int j = 0; j < np; ++j) {
-                        l.mlp.pair_finish(c, T, r0(q0 + j), rn(q0 + j), true, P0, PN);
+                        l.mlp.pair_finish(c, T, r0(q0 + j), rn(q0 + j), j >= grp_sh, P0, PN);   /* GRFP: [0, grp_sh) went ahead */
                         if (j + 1 < np) { const int64_t q = q0 + j; on1(true, [&] { rs_p(q); }); }
                     }
                 }
+                grp_first = grp_sh = 0;
                 pp_lo = p;
                 pp_n = 1;
             }

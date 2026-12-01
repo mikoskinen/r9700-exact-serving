@@ -48,6 +48,8 @@
 #define RAD_BLOCK_MOE_FP8_H
 /* qwen-amd lever P4J: MoeFP8::join_ok / join_why / join_routed_at exist (a test built against an older tree sees 0) */
 #define RAD_MOE_HAS_JOIN 1
+/* qwen-amd lever GRFP: join_routed_at takes routed_first (pf_hide bit 4's group form under P4J) */
+#define RAD_MOE_HAS_GRFP 1
 
 #include "rad_fp8.h"
 #include "rad_block_glm_router.h"
@@ -1029,7 +1031,9 @@ struct MoeFP8 {
     static constexpr int kMoeJoinMax = 4;
     bool join_ok(int64_t N, int64_t small) const;
     const char* join_why(int64_t N, int64_t small) const;
-    void join_routed_at(RadCtx* c, int64_t T, int64_t P0, int np, const int64_t* prn) const;
+    /* qwen-amd lever GRFP (01.12.2026; pf_hide bit 4 under P4J): routed_first > 0 = the group's first routed_first pieces' router
+     * GEMM + top-k already went out (pair_route_first, word for word); the call issues the other pieces' only */
+    void join_routed_at(RadCtx* c, int64_t T, int64_t P0, int np, const int64_t* prn, int routed_first = 0) const;
     /* The heat engine's handoff, after a step's last pass (step() says what it reports). */
     void route_report(RadCtx* c) const;
     bool issues_ar(int64_t T, int64_t rows) const {
@@ -3901,7 +3905,7 @@ inline const char* MoeFP8::join_why(int64_t N, int64_t small) const {
  * piece at a time where the block has one, the MXF quantiser + work list over the group's input rows, the fused gate_up into
  * mx_d with the parity tables, the down into edn, then the protected bf16 experts over the trailing offsets at the group's
  * rows. No shared arm here (each piece's goes in pair_finish, shared_here), no chain operand (join_ok refuses chain mode). */
-inline void MoeFP8::join_routed_at(RadCtx* c_, int64_t T, int64_t P0, int np, const int64_t* prn) const {
+inline void MoeFP8::join_routed_at(RadCtx* c_, int64_t T, int64_t P0, int np, const int64_t* prn, int routed_first) const {
     (void)T;
     const int64_t ne = c.n_expert, ne_all = c.n_expert_all, k = c.top_k;
     const bool inv_now = inv_ok && fn4_gather_inv_flag().load(std::memory_order_relaxed) == 1;
@@ -3911,7 +3915,7 @@ inline void MoeFP8::join_routed_at(RadCtx* c_, int64_t T, int64_t P0, int np, co
     if (xp_next && xp_next->xp.n_parts > 0)
         (void)rad_expert_prefetch(c_, &xp_next->xp, w.h.x, P0, N, g.n_embd);
     const RadOperand ecnt = brows(w.ecnt, ne);
-    for (int q = 0; q < np; ++q) {
+    for (int q = routed_first; q < np; ++q) {   /* lever GRFP: pieces [0, routed_first) went out ahead (pair_route_first) */
         RAD_ISSUE_N(c_, op_router, prn[q], brow_slice(w.h.x, pr0[q], prn[q], g.n_embd), RAD_W(w_router),
                     brow_slice(w.logits, pr0[q], prn[q], ne_all));
         RAD_ISSUE_N(c_, op_topk, prn[q], brow_slice(w.logits, pr0[q], prn[q], ne_all),
