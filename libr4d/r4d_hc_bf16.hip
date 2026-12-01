@@ -10444,7 +10444,7 @@ extern "C" int r4d_fn4_switch_fn(const char* name, int value) {
         r4d_chain_rows_mask().store(value, std::memory_order_relaxed);
         return 1;
     }
-    if (!std::strcmp(name, "sched_form")) {   /* qwen-amd sched lane (r4d_pfc.h): bit 1 lever PFC; 2..128 reserved for the lane */
+    if (!std::strcmp(name, "sched_form")) {   /* qwen-amd sched lane (r4d_pfc.h): bit 1 lever PFC; 2 PPW (the plugin), 4..64 the lane's, 128 the GEMM lane's FOLD-V (its libr4d) */
         if (value < 0 || value > kSchedFormMax) return -1;
         r4d_sched_form().store(value, std::memory_order_relaxed);
         return 1;

@@ -1160,7 +1160,7 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kMemForm,       /* qwen-mem lane (01.12.2026): libr4d, the memory-side kernels' forms (bits: 1 the MXF gate_up's SiLU table,
                                * 2 / 4 the MXF3 gate_up / down prefill forms, 8 MXF3 one launch a layer, 16 hc H3; 0 = today) */
               kSchedForm,     /* qwen-amd sched lane (01.12.2026): libr4d + the Qwen plugin, the step's launch / schedule forms (bit 1 lever PFC:
-                               * the prefill hc chain's chained launches, r4d_pfc.h; 2..128 reserved for the lane; 0 = today) */
+                               * the prefill hc chain's chained launches, r4d_pfc.h; 2 PPW, 4..64 the lane's, 128 the GEMM lane's FOLD-V; 0 = today) */
               kSwitches };
 static constexpr int kQwenFirst = kNoRoute;
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it

@@ -3286,7 +3286,7 @@ static std::atomic<int>& fn4_pfh_flag() {
 }
 /* qwen-amd sched lane (01.12.2026): the core switch sched_form (NEW, after the qwen-mem lane's mem_form; POST 0..255, start env
  * RADIANCE_FN4_SCHED_FORM; SWITCH MAP in qwen-port/QWEN-LANES-BRIEF-1201.md). Bit 1 = lever PFC (libr4d r4d_pfc.h, this plugin does
- * not read it); bit 2 = lever PPW (step_pipelined's P4J branch, below); 4..128 reserved for the lane. 0 = today. */
+ * not read it); bit 2 = lever PPW (step_pipelined's P4J branch, below); 4..64 reserved for the lane; bit 128 = the GEMM lane's FOLD-V (coordinator 01.12.). 0 = today. */
 static std::atomic<int>& fn4_schedform_flag() {
     static std::atomic<int> f{[] {
         const char* v = std::getenv("RADIANCE_FN4_SCHED_FORM");

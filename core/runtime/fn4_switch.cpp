@@ -122,7 +122,7 @@ int qwen_hi(int i) {
          : i == kDraftVconf ? 3         /* Qwen loop round 87 lever VCF: 0 half-life (today), 1 fresh scores (a wait a step), 2 lagged scores, 3 fresh x rho_s */
          : i == kHcPlane ? 4            /* Qwen loop round 88 lever HPR: PF2 weight-plane slots a (device, stream), 0 = today */
          : i == kMemForm ? 255          /* qwen-mem lane: libr4d's memory-side forms (MEM-PLAN-QWEN-1201.md), bits 1 / 2 / 4 / 8 / 16 */
-         : i == kSchedForm ? 255        /* qwen-amd sched lane: bit 1 lever PFC (libr4d r4d_pfc.h: the prefill hc chain's chained launches); 2..128 the lane's */
+         : i == kSchedForm ? 255        /* qwen-amd sched lane: bit 1 lever PFC (libr4d r4d_pfc.h: the prefill hc chain's chained launches); 2 PPW, 4..64 the lane's; 128 the GEMM lane's (FOLD-V) */
          : i == kMtpDec ? 31   /* levers MTD / MTE / W2K / W2N (Qwen loop rounds 45 / 47 / 49): the MTP draft passes' decode forms, bit 1 the EXL3 chain, bit 2 the bi_dec reads (the plugins), bit 4 mtp_enter's split-K form, bit 8 the w2a8 draft head at sk 4 / nt 0, bit 16 with 8: at sk 4 / nt 1 (libr4d) */
          : 1;   /* exl3_drz 4..7: DRZ's reading values (exl3r4d accepts 0, 1, 4..7; F43); rg_tail 0..4095: rows + 256 x lever
                     RGU's form (libr4d refuses a row field above 128 and KU code 3, Qwen loop round 36) */
