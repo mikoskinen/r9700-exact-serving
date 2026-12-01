@@ -176,6 +176,60 @@ int rv_barrier(int world) {
     return ok ? RAD_OK : RAD_E_STATE;
 }
 
+/* qwen-amd profiling (01.12.2026): SAMPLED per-phase stamps of the SP rows' raw reduce-scatter / all-gather IN THE ENGINE -- the
+ * selftest's --timeline is one traced launch (GO27: raw RS 520-570 us there vs 347 us a launch in steady state), so the kernels' own
+ * block stamps (start, push done = the handshake's arrive, the flag seen, end: r4d_ar_tl_stamp) are taken here on every Nth launch of
+ * an instance that carries the sample flag (ar_fence bit 9 = 512 -> acq bit 10, kernels ignore it) into a host-mapped ring, and each
+ * completed sample is written as one line by the launching thread at a later sample (no thread of its own, line-buffered):
+ *   SPTL <rank> <RS|AG> rows <n> nb <blocks> k <launch> push <us> wait <us> fold <us> total <us>   (push = start -> the last block's
+ *   arrive; wait = -> the last block's flag; fold = -> the last block's end; the card's wall clock).
+ * Declared by R4D_SP_TL=<N> at start (every Nth flagged launch of an instance; four-rank P2P instances), R4D_SP_TL_OUT=<pattern %d =
+ * rank> (default /tmp/sptl-r%d.txt). Timing only: the stamps are one store a block a phase on a sampled launch. */
+struct SpTl {
+    std::mutex m;
+    int every = 0, rank = 0;
+    static constexpr int kSlots = 64;
+    long long cnt = 0, k = 0;
+    long long* host = nullptr;
+    long long* dev = nullptr;
+    int op[kSlots] = {0}, nb[kSlots] = {0};
+    long rows[kSlots] = {0};
+    long long launch[kSlots] = {0};
+    bool pending[kSlots] = {false};
+    FILE* f = nullptr;
+    double us_tick = 0.01;
+};
+static constexpr size_t kSpTlSlotWords = (size_t)R4D_AR_TL_BLOCKS * R4D_AR_TL_WORDS;
+static void sptl_flush(SpTl* t, int j, bool force) {
+    if (!t->pending[j]) return;
+    const long long* v = t->host + (size_t)j * kSpTlSlotWords;
+    const int nb = t->nb[j];
+    long long t0 = -1, arr = -1, rel = -1, end = -1;
+    for (int b = 0; b < nb; ++b) {
+        const long long* w = v + (size_t)b * R4D_AR_TL_WORDS;
+        if (w[0] < 0 || w[1] < 0 || w[2] < 0 || w[3] < 0) { if (!force) return; t->pending[j] = false; return; }
+        t0 = t0 < 0 || w[0] < t0 ? w[0] : t0;
+        arr = w[1] > arr ? w[1] : arr; rel = w[2] > rel ? w[2] : rel; end = w[3] > end ? w[3] : end;
+    }
+    if (t->f && nb > 0)
+        std::fprintf(t->f, "SPTL %d %s rows %ld nb %d k %lld push %.1f wait %.1f fold %.1f total %.1f\n", t->rank,
+                     t->op[j] == 3 ? "RS" : "AG", t->rows[j], nb, t->launch[j], (arr - t0) * t->us_tick, (rel - arr) * t->us_tick,
+                     (end - rel) * t->us_tick, (end - t0) * t->us_tick);
+    t->pending[j] = false;
+}
+/* a sampled launch's stamp buffer (device view), or 0 */
+static long sptl_take(SpTl* t, int op, long rows, int nb) {
+    std::lock_guard<std::mutex> lk(t->m);
+    if (++t->cnt % t->every) return 0;
+    for (int i = 0; i < SpTl::kSlots; ++i) sptl_flush(t, i, false);
+    const int j = (int)(t->k++ % SpTl::kSlots);
+    if (t->pending[j]) return 0;   /* still in flight: skip this sample */
+    if (nb > R4D_AR_TL_BLOCKS) return 0;
+    std::memset(t->host + (size_t)j * kSpTlSlotWords, 0xFF, kSpTlSlotWords * sizeof(long long));
+    t->op[j] = op; t->rows[j] = rows; t->nb[j] = nb; t->launch[j] = t->cnt; t->pending[j] = true;
+    return (long)(uintptr_t)(t->dev + (size_t)j * kSpTlSlotWords);
+}
+
 /* One resolved instance's view of the world: its own buffers and its peers', the latter in
  * ascending global rank with this rank removed (the order libr4d's wide entry points take). */
 struct ArInst {
@@ -186,6 +240,8 @@ struct ArInst {
     /* qwen-amd lever CWE: the coded reduce-scatter's local staging (three coded regions of the longest shard), coarse-grained,
      * allocated only where RADIANCE_FN4_AR_CWE is set at start (a four-rank bf16 P2P instance); 0 = the form never applies */
     long cwe_stage = 0, cwe_stage_bytes = 0;
+    /* qwen-amd profiling: the SP rows' sampled per-phase stamps (R4D_SP_TL at start; see sptl_take), nullptr = off */
+    struct SpTl* sptl = nullptr;
     long peer_scratch[R4D_MAX_PEERS] = { 0 };
     long peer_flags  [R4D_MAX_PEERS] = { 0 };
     long slot_bytes = 0;      /* per-slot capacity, 16-byte aligned                  */
@@ -472,6 +528,32 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
             in->cwe_stage_bytes = in->cwe_stage ? sb : 0;
         }
     }
+    /* qwen-amd profiling: the SP rows' sampled stamps, declared by R4D_SP_TL=<N> */
+    if (world == 4 && !host) {
+        const char* te = std::getenv("R4D_SP_TL");
+        const int every = te && *te ? std::atoi(te) : 0;
+        if (every > 0) {
+            SpTl* t = new SpTl();
+            void* hp = nullptr;
+            if (hipHostMalloc(&hp, SpTl::kSlots * kSpTlSlotWords * sizeof(long long), hipHostMallocMapped) == hipSuccess &&
+                hipHostGetDevicePointer((void**)&t->dev, hp, 0) == hipSuccess) {
+                t->host = (long long*)hp;
+                t->every = every; t->rank = rank;
+                int dev = 0, khz = 0;
+                (void)hipGetDevice(&dev);
+                if (hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev) == hipSuccess && khz > 0) t->us_tick = 1000.0 / khz;
+                const char* oe = std::getenv("R4D_SP_TL_OUT");
+                char fn[512];
+                std::snprintf(fn, sizeof fn, oe && *oe ? oe : "/tmp/sptl-r%d.txt", rank);
+                t->f = std::fopen(fn, "a");
+                if (t->f) setvbuf(t->f, nullptr, _IOLBF, 0);
+                in->sptl = t;
+            } else {
+                if (hp) (void)hipHostFree(hp);
+                delete t;
+            }
+        }
+    }
     in->my_scratch = sc;
     in->my_flags   = fl;
     in->my_seq     = sq;
@@ -613,6 +695,12 @@ void release(ArInst* in) {
     r4d_ar_ipc_free(in->locpack);
     r4d_ar_ipc_free(in->my_stage);
     r4d_ar_ipc_free(in->cwe_stage);   /* qwen-amd lever CWE */
+    if (in->sptl) {   /* qwen-amd profiling: the last complete samples, then the ring */
+        for (int i = 0; i < SpTl::kSlots; ++i) sptl_flush(in->sptl, i, true);
+        if (in->sptl->f) std::fclose(in->sptl->f);
+        if (in->sptl->host) (void)hipHostFree(in->sptl->host);
+        delete in->sptl;
+    }
     r4d_sdma_ar_destroy(in->sdma);
     delete in;
 }
@@ -1165,7 +1253,9 @@ static std::atomic<int> g_ar_fence{-1};
 /* lever L2P (Qwen loop round 86, QUEUE Q170): the value is FORM + 16 x PUSH -- form 0..8 as above, push 0..4 the SP rows'
  * raw push words' store form (r4d_ar_wide.h r4d_ar_push16: 1 th:TH_STORE_NT, 2 scope:SCOPE_SYS, 3 NT + SYS, 4 BYPASS + SYS;
  * 0 today's store). Push 0 = every value of before this lever, byte for byte. */
-static bool ar_fence_ok(int v) { return v >= 0 && (v & 15) <= 11 && (v >> 4) <= 4; }   /* qwen-amd levers ARR: forms 9 / 10, CWE: 11 */
+static bool ar_fence_ok(int v) {   /* qwen-amd levers ARR: forms 9 / 10, CWE: 11; profiling: bit 9 = the SP rows' stamp sample flag */
+    return v >= 0 && (v & 15) <= 11 && ((v >> 4) & 7) <= 4 && (v & ~(127 | 512)) == 0;
+}
 static int ar_fence(const RadArgs* a) {
     int v = g_ar_fence.load(std::memory_order_relaxed);
     if (v < 0) {
@@ -1200,6 +1290,7 @@ static void ar_fence_apply(const RadArgs* a, ArCall* c, bool sys_push) {
         case 11: c->drain = 3; c->acq |= 512; break;
         default: break;
     }
+    if (fv & 512) c->acq |= 1024;   /* qwen-amd profiling: the SP rows' stamp sample flag (acq bit 10, read by sp_rows only) */
     /* lever L2P: the raw halves' push store form in acq bits 4-6 (only kernels whose pushes go through r4d_ar_push16 read
      * it). Under drain 7 (forms 4 / 5: no writeback before the flag) a non-temporal store may still sit in this card's L2,
      * so push 1 takes NT + SYS there. */
@@ -1758,6 +1849,15 @@ static int sp_rows(const RadArgs* a, RadStream s, int op_kind) {
     /* the raw reduce-scatter pushes interleaved over the peers where the all-reduce would (ar_xpush: fn4 ar_xpush 1 from
      * RADIANCE_FN4_AR_XPUSH_MIN elements, or the launch's `xpush`) */
     const long xp = op == 3 && ar_xpush(a, c.numel) ? 1L : 0L;
+    /* qwen-amd profiling: a sampled launch's per-phase stamps (the raw RS / AG; the launch's own `timeline` wins) */
+    long tlp = (op == 2 || op == 3 || op == 4) ? (long)r4d_geti_or(a, "timeline", 0) : 0L;
+    if (!tlp && (c.acq & 1024) && in->sptl && (op == 2 || op == 3)) {
+        const long sg = q * ((long)row / 32);
+        int nbu = c.nblocks < 1 ? 16 /* R4D_AR_NB_DESIGN (r4d_ar_wide.h) */ : c.nblocks;
+        if (nbu > sg) nbu = (int)sg;
+        if (nbu > R4D_AR_TL_BLOCKS) nbu = R4D_AR_TL_BLOCKS;   /* = R4D_AR_WIDE_MAX_BLOCKS (r4d_ar_wide.h's static_assert) */
+        tlp = sptl_take(in->sptl, op, rows, nbu);
+    }
     /* qwen-amd lever CWE: ar_fence form 11 -> the raw reduce-scatter on the lossless coded wire (a whole-card coding pre-pass into
      * this rank's coarse-grained staging (declared by RADIANCE_FN4_AR_CWE at start), the lane kernel pushes the coded bytes, the
      * owner's fold decodes: the raw form's bytes); the raw form wherever it does not apply (undeclared, not bf16 P2P, the coded
@@ -1770,8 +1870,7 @@ static int sp_rows(const RadArgs* a, RadStream s, int op_kind) {
                                         in->my_scratch, in->my_flags, in->my_seq, in->slot_bytes,
                                         c.inp, rows, (long)row, in->dtype, in->rank,
                                         (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
-                                        c.pub, early, early ? in->gate_ctr : 0L, in->cwe_stage, in->cwe_stage_bytes,
-                                        (long)r4d_geti_or(a, "timeline", 0)));
+                                        c.pub, early, early ? in->gate_ctr : 0L, in->cwe_stage, in->cwe_stage_bytes, tlp));
         if (cr) return early ? RAD_LINK_ENDED : RAD_OK;
     }
     R4D_TRY("sp_rows_4rank",
@@ -1780,8 +1879,7 @@ static int sp_rows(const RadArgs* a, RadStream s, int op_kind) {
                              in->my_scratch, in->my_flags, in->my_seq, in->slot_bytes,
                              c.inp, rows, (long)row, in->dtype, in->rank,
                              (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
-                             c.pub, early, early ? in->gate_ctr : 0L, xp,
-                             (op == 2 || op == 3 || op == 4) ? (long)r4d_geti_or(a, "timeline", 0) : 0L));
+                             c.pub, early, early ? in->gate_ctr : 0L, xp, tlp));
     return early ? RAD_LINK_ENDED : RAD_OK;
 }
 /* tp8 loop P20 round 2: the instance of a rows collective -- the all-reduce's key {rank, world, dtype, bound}, `bound`
