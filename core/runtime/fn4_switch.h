@@ -1161,6 +1161,8 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
                                * 2 / 4 the MXF3 gate_up / down prefill forms, 8 MXF3 one launch a layer, 16 hc H3; 0 = today) */
               kSchedForm,     /* qwen-amd sched lane (01.12.2026): libr4d + the Qwen plugin, the step's launch / schedule forms (bit 1 lever PFC:
                                * the prefill hc chain's chained launches, r4d_pfc.h; 2 PPW, 4..64 the lane's, 128 the GEMM lane's FOLD-V; 0 = today) */
+              kDecForm,       /* qwen-amd decode lane (01.12.2026, coordinator 23:2x: sched_form fully assigned): the Qwen plugin, the decode
+                               * step's forms (bit 1 lever MXC: libr4d's one-launch MXF decode chain wired in MoeFP8; 2..128 the lane's; 0 = today) */
               kSwitches };
 static constexpr int kQwenFirst = kNoRoute;
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it

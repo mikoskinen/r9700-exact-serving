@@ -305,7 +305,9 @@ TEST(qwen_switch_ranges_take_b3r_and_the_round_3_bi_forms) {
                       R{ "chain_rows", 511 },
                       /* qwen-amd lanes (01.12.2026, SWITCH MAP in qwen-port/QWEN-LANES-BRIEF-1201.md): the qwen-mem lane's mem_form, the
                        * sched lane's sched_form (bit 1 lever PFC) */
-                      R{ "mem_form", 255 }, R{ "sched_form", 255 } }) {
+                      R{ "mem_form", 255 }, R{ "sched_form", 255 },
+                      /* the decode lane's dec_form (bit 1 lever MXC; 01.12.2026) */
+                      R{ "dec_form", 255 } }) {
         const int i = fn4::switch_index(r.name);
         REQUIRE(i >= 0);
         fn4::requests(n0.data(), v0.data());
