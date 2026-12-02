@@ -704,7 +704,7 @@ struct HeatFixture {
  * nothing from them: the count is 0 -- the served streamed-KV case, where the prefetch had nothing to copy. CONTROL: the naive
  * criterion "a unit holds a pool slot" is nonzero there (a resident unit keeps its host copy), so it would open the prefetch. */
 TEST(xpf_pool_read_units_is_the_prefetch_start_condition) {
-    auto naive = [](const Plan& p) { int64_t n = 0; for (const MoveUnit& mu : p.units) n += mu.tier == Tier::HostPinned; return n; };
+    auto naive = [](const Plan& p) { int64_t n = 0; for (const MoveUnit& mu : p.units) n += mu.tier == Tier::HostPinned && mu.expert >= 0; return n; };
     {
         HeatFixture hf(8, 7);
         Mover m;

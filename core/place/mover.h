@@ -608,9 +608,15 @@ public:
      * plane fits its budgeted slots, so nothing is ever demoted) it has nothing to do, and the engine does not open it. */
     int64_t unit_pool_slot_for_test(int32_t u) const { return u >= 0 && (size_t)u < unit_.size() ? unit_[(size_t)u].pool_slot : -1; }
     int64_t pool_read_units() const {
+        /* EXPERT units only (MoveUnit::expert >= 0): GO-D17 (gpu02) -- the served form's 37 pool-read units were the token
+         * embedding (1) and the encoder towers (36), placed in the pinned pool by --embedding-placement / --vision-tower-placement
+         * ram, which the expert prefetch never copies; the whole expert plane was static VRAM (0 slab slots). */
         int64_t n = 0;
-        for (const UnitState& us : unit_)
-            n += (us.tier == Tier::HostPinned && us.pool_slot >= 0 && us.slab_slot < 0) ? 1 : 0;
+        for (size_t u = 0; u < unit_.size(); ++u) {
+            const UnitState& us = unit_[u];
+            const bool expert = plan_ && u < plan_->units.size() && plan_->units[u].expert >= 0;
+            n += (expert && us.tier == Tier::HostPinned && us.pool_slot >= 0 && us.slab_slot < 0) ? 1 : 0;
+        }
         return n;
     }
     /* Each class's pinned pool as the card addresses it: [lo, hi) and the unit stride. At most `max`. */
