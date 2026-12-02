@@ -1303,12 +1303,15 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
     completed_.push_back(s.req->id);
 }
 
-/* qwen-amd lane L3 lever QRD-B (core/sched/qrdb.h; start word RADIANCE_SCHED_QRDB=<ranks>): a PURE decode plan's entries in the order
+/* qwen-amd lane L3 lever QRD-B (core/sched/qrdb.h; start word RADIANCE_SCHED_QRDB=<ranks>, or in process the core word core_form bit 128 =
+ * four ranks): a PURE decode plan's entries in the order
  * that gives lever QRD's contiguous row slices equal indexer work (no row's bytes move: QRD's construction + the step's batch
  * invariance). Called after the decode-first partition and the row cap, before anything reads the rows' order (the card's row
  * descriptors, the build). Returns whether the order changed; the caller rewrites the entry indices. */
 static bool qrdb_apply(StepPlan& p, int64_t* n_steps, int64_t* n_moved) {
-    const int R = qrdb_ranks();
+    /* in process (03.12.2026): the core word core_form bit 128 = QRD-B at four ranks (A / B blocks on one start; core-only, read a step) */
+    int R = qrdb_ranks();
+    if (R <= 0 && (fn4::core_form() & 128)) R = 4;
     if (R <= 0) return false;
     for (const StepEntry& e : p.e) if (e.is_prefill || e.home >= 0) return false;
     const int n = (int)p.e.size();
