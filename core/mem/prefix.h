@@ -254,6 +254,14 @@ public:
     /* Tokens one entry covers: the lcm of the cached groups' block sizes. Hits, publishes and
      * checkpoint keys are whole entries. */
     int64_t block_size() const { return block_size_; }
+    /* qwen-amd lever PCE (port of tp8 loop D110, RADIANCE_PREFIX_ENTRY_TOKENS): the groups' lcm, the entry an N-token entry replaced
+     * (= block_size() unset) */
+    int64_t entry_lcm() const { return pce_lcm_ > 0 ? pce_lcm_ : block_size_; }
+    /* qwen-amd lever PCM (RADIANCE_PREFIX_CHAIN_MEMO=<chains>): chain_all's memo counters -- calls, calls that reused a chain,
+     * entries reused, entries hashed */
+    struct MemoCounts { int64_t calls = 0, hits = 0, reused = 0, hashed = 0; };
+    const MemoCounts& memo_counts() const { return memo_ctr_; }
+    int memo_chains() const { return memo_cap_; }
     int64_t checkpoint_interval() const { return interval_; }
     const std::vector<int32_t>& cached_groups() const { return groups_; }
     /* Whether the host tier can hold this cache's entries. False when a cached group streams: its
@@ -771,6 +779,17 @@ private:
 
     mutable std::unordered_map<BlockHash, Entry, BlockHashHash> map_;
     mutable std::list<BlockHash> lru_;    /* front = oldest; resident entries only */
+    int64_t  pce_lcm_ = 0;                /* qwen-amd lever PCE (port of tp8 loop D110) */
+    /* qwen-amd lever PCM (RADIANCE_PREFIX_CHAIN_MEMO=<chains>, 0 / unset = off): the last chains chain_all computed, each with the
+     * tokens it hashed. A call reuses a chain's hashes over the longest whole-entry prefix whose tokens are EQUAL (compared, not
+     * assumed) and hashes only the rest -- the same hashes, since an entry's hash is a function of its parent, its tokens and its
+     * position. Not used with multimodal keys. A request's admission (restore, lookup, keep_own), its chunk publishes and its close
+     * each re-hash the whole context today; the next turn of a conversation shares the previous turn's chain. */
+    struct ChainMemo { std::vector<int32_t> toks; std::vector<BlockHash> hs; uint64_t used = 0; };
+    mutable std::vector<ChainMemo> memo_;
+    mutable uint64_t memo_tick_ = 0;
+    mutable MemoCounts memo_ctr_;
+    int memo_cap_ = 0;
     /* Clean entries a sequence was still reading at drop_clean's last pass, and the pool's
      * sequence-free count then. They are rechecked only once that count moves. */
     std::vector<BlockHash> drop_wait_;

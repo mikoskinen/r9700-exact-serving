@@ -4774,6 +4774,12 @@ int Engine::configure_kv() {
             /* Policy on rank 0 (a session is not sharded); every rank moves its own shard. */
             IdleTiers& T = ranks_[0]->tiers;
             RAD_TRY(T.configure(tc));
+            if (T.host_on() && ranks_[0]->prefix.block_size() != ranks_[0]->prefix.entry_lcm()) {
+                /* qwen-amd lever PCE (tp8 loop D110's 9747ad69): the tier's copy staging is budgeted above at the groups' lcm entry */
+                RAD_ERR("kv tiers: a host tier (--prefix-cache-mib) with RADIANCE_PREFIX_ENTRY_TOKENS=%lld (lever PCE) is not supported: "
+                        "start without one of them", (long long)ranks_[0]->prefix.block_size());
+                return RAD_E_UNSUPPORTED;
+            }
             T.set_model(meta_.name && meta_.name[0] ? meta_.name : "(unnamed)");
             if (T.host_on()) {
                 /* A conversation longer than the tier keeps only its start on the host; the rest

@@ -252,6 +252,10 @@ struct IPrefixCache {
      * falls. */
     virtual int64_t evictions() const = 0;
     virtual int64_t ckpt_evictions() const = 0;
+    /* qwen-amd lever PCE (port of tp8 loop D110): the entry in tokens, and the groups' lcm it replaced (equal unless
+     * RADIANCE_PREFIX_ENTRY_TOKENS); 0: unknown (a fake cache) */
+    virtual int64_t entry_tokens() const { return 0; }
+    virtual int64_t entry_lcm() const { return 0; }
     /* ckpt_evictions by reason, and reservations that found nothing to give up
      * (PrefixCache::Stats). */
     struct CkptCounts { int64_t retired = 0, lru = 0, refused = 0; };
@@ -584,6 +588,8 @@ struct PCBinding final : IPrefixCache {
     }
     int64_t evictions() const override { return m->stats().evictions; }
     int64_t ckpt_evictions() const override { return m->stats().ckpt_evictions; }
+    int64_t entry_tokens() const override { return m->block_size(); }   /* qwen-amd lever PCE */
+    int64_t entry_lcm() const override { return m->entry_lcm(); }
     CkptCounts ckpt_counts() const override {
         const auto& st = m->stats();
         return { st.ckpt_retired, st.ckpt_lru, st.ckpt_refused };

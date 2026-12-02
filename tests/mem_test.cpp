@@ -10156,3 +10156,243 @@ TEST(ideas_sdt_wb_copies_only_settled_snapshots_and_keeps_one_used_while_copied)
     CHECK_EQ(f.pc.stats().sdt_fetched, 1ll);
     ::unlink(tmpl);
 }
+
+/* qwen-amd lever PCE (port of tp8 loop D110, RADIANCE_PREFIX_ENTRY_TOKENS=N at start) on QWEN's geometry: two 4-token paged groups
+ * (lcm 4) + a linear group, snapshots every 2,048 and fine tails on the 64-row chunk quantum. 16- / 32- / 64-token entries give every
+ * follow-up lookup the SAME resume as the 4-token cache -- the same snapshot (position and slot), so the same rows recomputed -- with
+ * follow-ups that leave or extend a cached prompt at 1 / 7 / 63 / 64 / 65 / 127 / 2,047 / 2,049 / 4,095 / 4,097 tokens from its end; the
+ * attention hit is the 4-token one floored to N (it ends on a snapshot either way). Values off the lcm / above 4096 keep today's entry. */
+static int qpce_build(Fixture& g, const char* pce) {
+    if (pce) setenv("RADIANCE_PREFIX_ENTRY_TOKENS", pce, 1); else unsetenv("RADIANCE_PREFIX_ENTRY_TOKENS");
+    g.cfg.vram_kv_mib = 64;
+    g.cfg.checkpoint_interval = 2048;
+    g.cfg.checkpoint_slots = 64;
+    g.cfg.max_seqs = 64;
+    std::vector<KVGroupInfo> gs;
+    gs.push_back(null_group());
+    for (int k = 0; k < 2; ++k) {
+        KVGroupInfo x; x.name = k ? "kv_qsa" : "kv_attn"; x.decl.kind = RAD_KV_FULL; x.decl.dtype = RAD_BF16; x.decl.n_head_kv = 1;
+        x.decl.head_dim = 8; x.block_size = 4; x.layers = { 2 * k, 2 * k + 1 }; gs.push_back(x);
+    }
+    { KVGroupInfo x; x.name = "gdn"; x.decl.kind = RAD_KV_LINEAR; x.decl.dtype = RAD_F32; x.decl.n_head_kv = 1;
+      x.decl.state_dim[0] = 4; x.decl.state_dim[1] = 4; x.layers = { 4 }; gs.push_back(x); }
+    const int rc = g.build_groups(gs);
+    unsetenv("RADIANCE_PREFIX_ENTRY_TOKENS");
+    return rc;
+}
+static BlockHash qpce_key_at(const std::vector<int32_t>& t, int64_t pos, int64_t bs) {
+    BlockHash h;
+    for (int64_t b = 0; b < pos / bs; ++b) h = chain_block_hash(h, t.data() + b * bs, (int32_t)bs, nullptr, 0, b * bs);
+    return h;
+}
+/* publish a prompt with snapshots every 2048 and a tail one on the 64-row quantum (as plan_chunk / lever G / TIF place them) */
+static void qpce_run(Fixture& f, uint64_t id, const std::vector<int32_t>& t, int64_t tail) {
+    CHECK_OK(f.kv.add_sequence(id));
+    CHECK_OK(f.kv.ensure(id, (int64_t)t.size()));
+    const int64_t bs = f.pc.block_size();
+    std::vector<int64_t> at;
+    for (int64_t p = 2048; p < (int64_t)t.size(); p += 2048) at.push_back(p);
+    if (tail > 0) at.push_back(tail);
+    for (int64_t p : at) {
+        int32_t slot = -1;
+        const BlockHash h = qpce_key_at(t, p, bs);
+        if (f.pc.reserve_checkpoint(id, p, h, &slot) >= 0 && slot >= 0) f.pc.commit_checkpoint(h);
+    }
+    std::vector<std::vector<int32_t>> bt;
+    for (int32_t g : f.pc.cached_groups()) bt.push_back(f.kv.block_table(id, g));
+    CHECK_OK(f.pc.insert(id, t, {}, bt, (int64_t)t.size()));
+    f.kv.free_sequence(id);
+}
+TEST(qwen_pce_entries_of_16_32_64_tokens_resume_where_4_token_entries_do) {
+    Fixture A, R1, R2, R3;
+    REQUIRE_EQ(qpce_build(A, nullptr), RAD_OK);
+    CHECK_EQ(A.pc.block_size(), 4);
+    CHECK_EQ(A.pc.entry_lcm(), 4);
+    REQUIRE_EQ(qpce_build(R1, "6"), RAD_OK);      /* not a multiple of the lcm: today's */
+    CHECK_EQ(R1.pc.block_size(), 4);
+    REQUIRE_EQ(qpce_build(R2, "8192"), RAD_OK);   /* above 4096: today's */
+    CHECK_EQ(R2.pc.block_size(), 4);
+    REQUIRE_EQ(qpce_build(R3, "4"), RAD_OK);      /* the lcm itself: today's */
+    CHECK_EQ(R3.pc.block_size(), 4);
+    const auto root = tok_run(1, 3000);
+    auto conv = [&](int32_t base, int64_t n) {
+        std::vector<int32_t> p(root.begin(), root.end());
+        const auto rest = tok_run(base, (int)(n - (int64_t)root.size()));
+        p.insert(p.end(), rest.begin(), rest.end());
+        return p;
+    };
+    const std::vector<std::pair<int32_t, int64_t>> convs = { { 100000, 9001 }, { 200000, 12345 }, { 300000, 5003 } };
+    for (const char* N : { "16", "32", "64" }) {
+        Fixture A4, B;
+        REQUIRE_EQ(qpce_build(A4, nullptr), RAD_OK);
+        REQUIRE_EQ(qpce_build(B, N), RAD_OK);
+        const int64_t n = std::atoi(N);
+        CHECK_EQ(B.pc.block_size(), n);
+        CHECK_EQ(B.pc.entry_lcm(), 4);
+        uint64_t id = 10;
+        for (const auto& c : convs) {
+            const auto t = conv(c.first, c.second);
+            const int64_t tail = (c.second - 37) / 64 * 64;
+            qpce_run(A4, id, t, tail);
+            qpce_run(B, id, t, tail);
+            ++id;
+        }
+        int checked = 0, resumed = 0, deep = 0;
+        for (const auto& c : convs) {
+            const auto t = conv(c.first, c.second);
+            for (int64_t cut : { 1, 7, 63, 64, 65, 127, 2047, 2049, 4095, 4097 }) {
+                if (cut >= (int64_t)t.size()) continue;
+                for (int extend = 0; extend < 2; ++extend) {
+                    std::vector<int32_t> q(t.begin(), t.end() - (extend ? 0 : cut));
+                    const auto more = tok_run(900000 + (int32_t)cut * 7, (int)(extend ? cut + 5 : 3));
+                    q.insert(q.end(), more.begin(), more.end());
+                    const CacheHit ha = A4.pc.lookup(q, {});
+                    const CacheHit hb = B.pc.lookup(q, {});
+                    CHECK_EQ(ha.n_linear_tokens, hb.n_linear_tokens);          /* the same snapshot: the same rows recomputed */
+                    CHECK_EQ(ha.checkpoint_slot >= 0, hb.checkpoint_slot >= 0);
+                    CHECK(hb.n_attn_tokens % n == 0);
+                    CHECK(hb.n_attn_tokens <= ha.n_attn_tokens && ha.n_attn_tokens - hb.n_attn_tokens < n);
+                    CHECK(hb.n_attn_tokens >= hb.n_linear_tokens);
+                    CHECK_EQ(ha.branch_at / n * n, hb.branch_at / n * n);
+                    resumed += ha.n_linear_tokens > 0 ? 1 : 0;
+                    deep += ha.n_linear_tokens > 2048 && ha.n_linear_tokens % 2048 != 0 ? 1 : 0;   /* at a fine tail */
+                    ++checked;
+                }
+            }
+        }
+        CHECK_EQ(checked, 3 * 10 * 2 - 0);
+        CHECK(resumed >= 40);
+        CHECK(deep >= 6);
+        CHECK(A4.pc.size() >= (n / 4 - 1) * B.pc.size());
+        std::printf("    qwen pce N=%s: %d follow-up lookups (%d resume at a snapshot, %d at a fine tail) resume at the same snapshot as "
+                    "4-token entries; %lld entries vs %lld\n", N, checked, resumed, deep, (long long)B.pc.size(), (long long)A4.pc.size());
+    }
+    {   /* the controls: 48-token entries do not divide the 2,048 checkpoint interval -> configure refuses them; 128-token entries
+         * divide it but NOT the 64-row quantum -> the fine tails on the 64 grid are lost (the reason Scheduler::init refuses such an N) */
+        Fixture R48;
+        CHECK_EQ(qpce_build(R48, "48"), (int)RAD_E_INVAL);
+        Fixture A4, C;
+        REQUIRE_EQ(qpce_build(A4, nullptr), RAD_OK);
+        REQUIRE_EQ(qpce_build(C, "128"), RAD_OK);
+        CHECK_EQ(C.pc.block_size(), 128);
+        uint64_t id = 10;
+        for (const auto& c : convs) {
+            const auto t = conv(c.first, c.second);
+            const int64_t tail = (c.second - 37) / 64 * 64;
+            qpce_run(A4, id, t, tail);
+            qpce_run(C, id, t, tail);
+            ++id;
+        }
+        int differ = 0;
+        for (const auto& c : convs) {
+            const auto t = conv(c.first, c.second);
+            for (int64_t cut : { 1, 7, 63, 64, 65, 127, 2047, 2049, 4095, 4097 }) {
+                std::vector<int32_t> q(t.begin(), t.end() - cut);
+                const auto more = tok_run(900000 + (int32_t)cut * 7, 3);
+                q.insert(q.end(), more.begin(), more.end());
+                differ += A4.pc.lookup(q, {}).n_linear_tokens != C.pc.lookup(q, {}).n_linear_tokens ? 1 : 0;
+            }
+        }
+        CHECK(differ > 0);
+        std::printf("    qwen pce controls: N=48 refused by configure; N=128 (off the 64-row quantum): %d of 30 follow-ups resume elsewhere than the 4-token cache\n", differ);
+    }
+}
+
+/* qwen-amd lever PCM (RADIANCE_PREFIX_CHAIN_MEMO=<chains>): with the memo on, every lookup / probe / publish sees the SAME hashes as
+ * without it -- a conversation's turns (each the previous turn + its answer + a new message), a second conversation interleaved, a
+ * request that shares a prefix and then DIFFERS by one token in the middle (the memo must not reuse past it), a shorter re-send, at
+ * 4- and 64-token entries: equal hits (attention, linear, slot, branch), equal probes, equal entry counts; the memo reports reuse.
+ * Mutation -DRAD_PCM_MUT=1 (reuse without comparing past the first entry) must FAIL. */
+TEST(qwen_pcm_chain_memo_gives_the_same_hashes) {
+    for (const char* N : { (const char*)nullptr, "64" }) {
+        Fixture A, B;
+        REQUIRE_EQ(qpce_build(A, N), RAD_OK);
+        setenv("RADIANCE_PREFIX_CHAIN_MEMO", "4", 1);
+        REQUIRE_EQ(qpce_build(B, N), RAD_OK);
+        unsetenv("RADIANCE_PREFIX_CHAIN_MEMO");
+        CHECK_EQ(A.pc.memo_chains(), 0);
+        CHECK_EQ(B.pc.memo_chains(), 4);
+        std::vector<int32_t> t1 = tok_run(1, 5000), u1 = tok_run(500000, 4100);
+        uint64_t id = 100;
+        int checked = 0;
+        auto same = [&](const std::vector<int32_t>& q) {
+            const CacheHit ha = A.pc.lookup(q, {}), hb = B.pc.lookup(q, {});
+            CHECK_EQ(ha.n_attn_tokens, hb.n_attn_tokens);
+            CHECK_EQ(ha.n_linear_tokens, hb.n_linear_tokens);
+            CHECK_EQ(ha.checkpoint_slot >= 0, hb.checkpoint_slot >= 0);
+            CHECK_EQ(ha.branch_at, hb.branch_at);
+            CHECK_EQ(A.pc.probe(q, {}), B.pc.probe(q, {}));
+            ++checked;
+        };
+        for (int turn = 0; turn < 6; ++turn) {
+            const int64_t tail1 = ((int64_t)t1.size() - 37) / 64 * 64, tailu = ((int64_t)u1.size() - 37) / 64 * 64;
+            qpce_run(A, id, t1, tail1); qpce_run(B, id, t1, tail1); ++id;
+            qpce_run(A, id, u1, tailu); qpce_run(B, id, u1, tailu); ++id;
+            CHECK_EQ(A.pc.size(), B.pc.size());
+            /* the next turn: the previous + an answer + a new message */
+            const auto ans = tok_run(700000 + turn * 1000, 300 + 37 * turn), msg = tok_run(800000 + turn * 1000, 900 + 11 * turn);
+            t1.insert(t1.end(), ans.begin(), ans.end()); t1.insert(t1.end(), msg.begin(), msg.end());
+            same(t1);
+            /* a request sharing t1's prefix that differs by one token in its middle, and a shorter re-send */
+            std::vector<int32_t> d(t1); d[d.size() / 2] += 13; same(d);
+            /* ... and published: its entries past the changed token must be indexed under ITS chain (a memo that reused t1's hashes
+             * there would index them under t1's keys -- the lookups' token check hides that, the later lookups of d and t1 do not) */
+            { const int64_t taild = ((int64_t)d.size() - 37) / 64 * 64;
+              qpce_run(A, id, d, taild); qpce_run(B, id, d, taild); ++id;
+              CHECK_EQ(A.pc.size(), B.pc.size());
+              std::vector<int32_t> d2(d); const auto dm = tok_run(820000 + turn * 1000, 700); d2.insert(d2.end(), dm.begin(), dm.end());
+              same(d2); same(t1); }
+            std::vector<int32_t> s(t1.begin(), t1.begin() + (t1.size() * 2) / 3); same(s);
+            const auto um = tok_run(810000 + turn * 1000, 500);
+            u1.insert(u1.end(), um.begin(), um.end());
+            same(u1);
+        }
+        const auto& mc = B.pc.memo_counts();
+        CHECK(mc.hits > 0);
+        CHECK(mc.reused > mc.hashed);
+        std::printf("    qwen pcm (entries %lld): %d lookups + probes equal with the memo; memo %lld calls, %lld reused a chain, entries reused "
+                    "%lld / hashed %lld\n", (long long)B.pc.block_size(), checked, (long long)mc.calls, (long long)mc.hits,
+                    (long long)mc.reused, (long long)mc.hashed);
+    }
+}
+
+/* qwen-amd levers PCE + PCM: the step thread's prefix-cache cost at AgentX depth (timing only, no gate): a 200k-token conversation
+ * (snapshots every 2,048 + a tail) published, then 4 turns, each the previous + ~2k tokens: the admission's lookup and the turn's whole
+ * publish (as a close), ms, at 4- vs 64-token entries, without / with the chain memo. */
+TEST(qwen_pce_pcm_host_cost_at_agentx_depth) {
+    for (const char* N : { (const char*)nullptr, "64" })
+        for (int memo = 0; memo < 2; ++memo) {
+            Fixture F;
+            if (memo) setenv("RADIANCE_PREFIX_CHAIN_MEMO", "64", 1);
+            const int rc = [&] { F.cfg.vram_kv_mib = 256; return qpce_build(F, N); }();
+            unsetenv("RADIANCE_PREFIX_CHAIN_MEMO");
+            REQUIRE_EQ(rc, RAD_OK);
+            std::vector<int32_t> t = tok_run(1, 200000);
+            uint64_t id = 1000;
+            qpce_run(F, id++, t, (int64_t)(t.size() - 37) / 64 * 64);
+            double lk = 0, pub = 0; int n = 0;
+            for (int turn = 0; turn < 4; ++turn) {
+                const auto more = tok_run(3000000 + turn * 5000, 2000 + 37 * turn);
+                t.insert(t.end(), more.begin(), more.end());
+                auto t0 = std::chrono::steady_clock::now();
+                const CacheHit h = F.pc.lookup(t, {});
+                lk += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                CHECK(h.n_attn_tokens > 190000);
+                {   /* the turn's whole publish (a close): only PrefixCache::insert timed */
+                    const uint64_t sid = id++;
+                    CHECK_OK(F.kv.add_sequence(sid));
+                    CHECK_OK(F.kv.ensure(sid, (int64_t)t.size()));
+                    std::vector<std::vector<int32_t>> bt;
+                    for (int32_t g : F.pc.cached_groups()) bt.push_back(F.kv.block_table(sid, g));
+                    t0 = std::chrono::steady_clock::now();
+                    CHECK_OK(F.pc.insert(sid, t, {}, bt, (int64_t)t.size()));
+                    pub += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    F.kv.free_sequence(sid);
+                }
+                ++n;
+            }
+            std::printf("    qwen host cost at ~200k tokens: entries %lld, chain memo %s -- lookup %.2f ms, a turn's whole publish (insert) %.2f ms, "
+                        "%lld entries\n", (long long)F.pc.block_size(), memo ? "on" : "off", lk / n, pub / n,
+                        (long long)F.pc.size());
+        }
+}

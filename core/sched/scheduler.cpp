@@ -381,6 +381,15 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
      * must use the resolved interval, never the raw flag, so chunks split in one place. */
     if (geo) geo_ = *geo;
     else RAD_TRY(chunk_geometry_resolve(prog, cfg, &geo_));
+    /* qwen-amd lever PCE (port of tp8 loop D110): an entry past the groups' lcm must divide the chunk quantum, where every snapshot
+     * lands, or a snapshot would sit off the entry grid and never hit */
+    if (pc_ && cfg.prefix_cache && pc_->entry_tokens() > 0 && pc_->entry_tokens() > pc_->entry_lcm() && geo_.quantum > 0 &&
+        geo_.quantum % pc_->entry_tokens() != 0) {
+        RAD_ERR("scheduler: RADIANCE_PREFIX_ENTRY_TOKENS=%lld does not divide the chunk quantum %lld, where every snapshot lands: "
+                "start without it, or with a divisor of %lld that is a multiple of %lld (lever PCE)",
+                (long long)pc_->entry_tokens(), (long long)geo_.quantum, (long long)geo_.quantum, (long long)pc_->entry_lcm());
+        return RAD_E_INVAL;
+    }
     /* lever DST: the flag and the shared budget the switches start from (fn4 sched_interleave / sched_mixed_tok) */
     fn4::sched_register((int)cfg.prefill_interleave, geo_.shared_tok, cfg.prefill_span > 1, geo_.quantum, cfg.max_tok);
     il_now_ = cfg.prefill_interleave;
@@ -1097,6 +1106,7 @@ void Scheduler::trim_prefix_cache() {
         const int64_t bs = kvgeom_.g[(size_t)g].block_size;
         if (bs > 0) entry = entry > 0 ? std::lcm(entry, bs) : bs;
     }
+    if (pc_ && pc_->entry_tokens() > 0) entry = pc_->entry_tokens();   /* qwen-amd lever PCE (tp8 loop D110's 9747ad69): the cache's own entry */
     /* qfn-on-ds lever PCR (RADIANCE_PC_KEEP / 4, the DS line's P82 R): the reserve as a share of the pool -- a quarter (0, today),
      * an eighth, a sixteenth, a thirty-second, or none (4: entries go only when an admission or a growth needs the room) */
     static const int kPcrDiv[5] = { 4, 8, 16, 32, 0 };
@@ -3737,6 +3747,7 @@ int64_t Scheduler::fresh_prefill_short_entries(const SchedReq& s) const {
         const int64_t bs = kvgeom_.g[(size_t)g].block_size;
         if (bs > 0) entry = entry > 0 ? std::lcm(entry, bs) : bs;
     }
+    if (pc_ && pc_->entry_tokens() > 0) entry = pc_->entry_tokens();   /* qwen-amd lever PCE (tp8 loop D110's 9747ad69): the cache's own entry */
     int64_t short_by = 0;
     for (size_t g = 0; g < kvgeom_.g.size(); ++g) {
         const KVGeom::G& gg = kvgeom_.g[g];

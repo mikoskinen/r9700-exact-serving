@@ -204,6 +204,37 @@ int PrefixCache::configure(const Config& cfg, KVManager* kv, int64_t checkpoint_
         RAD_WARN("%s", report_.c_str());
         return RAD_OK;
     }
+    /* qwen-amd lever PCE (port of tp8 loop D110, ds41-pp-dev 00e089a1; RADIANCE_PREFIX_ENTRY_TOKENS=N at start; unset = the lcm as
+     * today): an entry of N tokens, a multiple of the lcm. Qwen's paged groups' lcm is 4 tokens, so a 200k-token prompt is 50k
+     * entries and every lookup, touch, publish and close walks them one hash-map entry at a time on the step thread (GO-APP: the
+     * host lead before a deep append's first step grows ~17 ms per 100k prompt tokens). A hit with linear state ends on a
+     * snapshot, and the scheduler places every snapshot on its chunk quantum (64 on Qwen: intervals of 2,048, lever G / TIF tails
+     * on 64-row grids, the resume grid 2,048 + 4,096 k), so N dividing the quantum keeps every snapshot on the entry grid: the same
+     * hits (Scheduler::init refuses an N that does not divide its quantum). Evictions and the free reserve move in N-token entries. */
+    pce_lcm_ = block_size_;
+    if (const char* e = std::getenv("RADIANCE_PREFIX_ENTRY_TOKENS"); e && *e) {
+        char* end = nullptr;
+        const long long v = std::strtoll(e, &end, 10);
+        if (end && !*end && v > block_size_ && v <= 4096 && v % block_size_ == 0) {
+            block_size_ = (int64_t)v;
+            RAD_INFO("prefix cache: RADIANCE_PREFIX_ENTRY_TOKENS=%lld (lever PCE, port of tp8 loop D110) -- %lld-token entries instead of the "
+                     "groups' lcm %lld: %lldx fewer entries to publish, look up, touch and evict", v, (long long)block_size_,
+                     (long long)pce_lcm_, (long long)(block_size_ / pce_lcm_));
+        } else if (!(end && !*end && v == block_size_)) {
+            RAD_WARN("prefix cache: RADIANCE_PREFIX_ENTRY_TOKENS=%s is not taken (a multiple of the groups' lcm %lld above it, at most "
+                     "4096): %lld-token entries as today (lever PCE)", e, (long long)block_size_, (long long)block_size_);
+        }
+    }
+    /* qwen-amd lever PCM (RADIANCE_PREFIX_CHAIN_MEMO=<chains>, 1..256; unset / 0 = off, today): chain_all's memo (prefix.h) */
+    memo_.clear(); memo_tick_ = 0; memo_ctr_ = MemoCounts{}; memo_cap_ = 0;
+    if (const char* e = std::getenv("RADIANCE_PREFIX_CHAIN_MEMO"); e && *e) {
+        const long v = std::strtol(e, nullptr, 10);
+        if (v > 0) {
+            memo_cap_ = (int)std::min<long>(v, 256);
+            RAD_INFO("prefix cache: RADIANCE_PREFIX_CHAIN_MEMO=%d (lever PCM) -- the last %d hash chains kept with their tokens: a call "
+                     "re-hashes only past the longest equal whole-entry prefix (compared token for token)", memo_cap_, memo_cap_);
+        }
+    }
     std::string skipped, split;
     for (const auto& p : kv->plans()) {
         if (!p.paged()) continue;
@@ -296,12 +327,66 @@ std::vector<BlockHash> PrefixCache::chain_all(const std::vector<int32_t>& tokens
                                               const std::vector<MMContentKey>& mm,
                                               int64_t n_blocks) const {
     std::vector<BlockHash> hs;
-    hs.reserve((size_t)n_blocks);
+    hs.reserve((size_t)std::max<int64_t>(n_blocks, 0));
     BlockHash parent;
-    for (int64_t b = 0; b < n_blocks; ++b) {
+    int64_t from = 0;
+    /* qwen-amd lever PCM: reuse the longest equal whole-entry prefix of a remembered chain (prefix.h) */
+    ChainMemo* best = nullptr;
+    const bool memo = memo_cap_ > 0 && mm.empty() && n_blocks > 0 && block_size_ > 0 &&
+                      (int64_t)tokens.size() >= n_blocks * block_size_;
+    if (memo) {
+        ++memo_ctr_.calls;
+        const size_t bs = (size_t)block_size_;
+        for (ChainMemo& m : memo_) {
+            const int64_t lim = std::min<int64_t>(n_blocks, (int64_t)m.hs.size());
+            if (lim <= from) continue;
+            const int32_t* a = tokens.data();
+            const int32_t* b = m.toks.data();
+            /* the first entry decides cheaply; then the common token prefix, in whole entries */
+            if (std::memcmp(a, b, bs * sizeof(int32_t)) != 0) continue;
+            const size_t n = (size_t)lim * bs;
+#ifndef RAD_PCM_MUT
+            const size_t eq = (size_t)(std::mismatch(a, a + n, b).first - a);
+#else       /* the host test's mutation control: reuse without comparing past the first entry */
+            const size_t eq = n;
+#endif
+            const int64_t k = (int64_t)(eq / bs);
+            if (k > from) { from = k; best = &m; }
+        }
+        if (best) {
+            hs.assign(best->hs.begin(), best->hs.begin() + from);
+            parent = hs.back();
+            ++memo_ctr_.hits;
+            memo_ctr_.reused += from;
+        }
+        memo_ctr_.hashed += n_blocks - from;
+    }
+    for (int64_t b = from; b < n_blocks; ++b) {
         parent = chain_block_hash(parent, tokens.data() + b * block_size_, (int32_t)block_size_,
                                   mm.data(), (int32_t)mm.size(), b * block_size_);
         hs.push_back(parent);
+    }
+    if (memo) {
+        /* remember this chain: over the chain it extended (when this one is at least as long), else in the least recently used
+         * slot (or a new one under the cap) */
+        ChainMemo* dst = (best && n_blocks >= (int64_t)best->hs.size()) ? best : nullptr;
+        if (!dst) {
+            if ((int)memo_.size() < memo_cap_) { memo_.emplace_back(); dst = &memo_.back(); }
+            else {
+                dst = &memo_[0];
+                for (ChainMemo& m : memo_) if (m.used < dst->used) dst = &m;
+            }
+        }
+        if (dst != best || (int64_t)dst->hs.size() < n_blocks) {
+            dst->toks.assign(tokens.begin(), tokens.begin() + n_blocks * block_size_);
+            dst->hs = hs;
+        }
+        dst->used = ++memo_tick_;
+        if ((memo_ctr_.calls & 4095) == 0)
+            RAD_INFO("prefix cache: lever PCM: %lld chain calls, %lld reused a remembered chain; entries reused %lld, hashed %lld (%.1f %% "
+                     "hashed)", (long long)memo_ctr_.calls, (long long)memo_ctr_.hits, (long long)memo_ctr_.reused,
+                     (long long)memo_ctr_.hashed,
+                     100.0 * (double)memo_ctr_.hashed / (double)std::max<int64_t>(1, memo_ctr_.hashed + memo_ctr_.reused));
     }
     return hs;
 }
