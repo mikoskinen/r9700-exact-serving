@@ -15,6 +15,7 @@
 #include "device/device.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -22,6 +23,21 @@
 #include <cstring>
 #include <string>
 #include <vector>
+
+/* qwen-amd decode-fusion lane PROBE TC (02.12.2026; RADIANCE_AQL_STAMP_CORE=1 with RADIANCE_AQL_STAMP_LIVE): the engine thread's own
+ * launches around the drafter's passes (step_advance ACCEPT / HIST / ROUND / TAKE, collect_issue's id copy, the slots' copy) in stamp
+ * windows of their own, so card 0's stamps show what fills the trunk -> head-pass-0 gap (GO-D20: 146 / 219 / 341 us at c8 / c16 / c32
+ * with no stamped dispatch in it). Phases in <STAMP_OUT>.passes.csv: 90 ACCEPT + collect, 91 HIST, 92 ROUND, 93 TAKE + copies.
+ * Unset: nothing (no window, no stamp). Measurement only. */
+static bool tc_probe_on() {
+    static const bool on = [] { const char* e = std::getenv("RADIANCE_AQL_STAMP_CORE"); return e && *e && *e != '0'; }();
+    return on;
+}
+struct TcWin {
+    bool on;
+    TcWin(int phase, int n_seq, int n_tok) : on(tc_probe_on()) { if (on) rad_dev_stamp_live(1, phase, n_seq, n_tok); }
+    ~TcWin() { if (on) rad_dev_stamp_live(0, 0, 0, 0); }
+};
 
 namespace rad {
 
@@ -727,8 +743,11 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
         return RAD_OK;
     }
 
-    RAD_TRY(advance_all(ADV_ACCEPT, 0, false));
-    RAD_TRY(collect_issue(so, /*fence=*/true));
+    {
+        TcWin tw(90, (int)ranks_.size(), 0);   /* probe TC */
+        RAD_TRY(advance_all(ADV_ACCEPT, 0, false));
+        RAD_TRY(collect_issue(so, /*fence=*/true));
+    }
 
     int rounds = drafter_.depth;
     serial_row_.resize((size_t)cfg_.max_seqs);
@@ -759,7 +778,10 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
          * (RadBatch::draft_out_ids), so it ends in the lm_head over those rows. Round r >= 2 embeds
          * round r-1's proposal, which the advance takes from the proposal buffer on the card. */
         const int drafted = rd == 0 ? (int)db->n_draft_out : n;
-        RAD_TRY(advance_all(rd == 0 ? ADV_HIST : ADV_ROUND, rd, rd > 0));
+        {
+            TcWin tw(rd == 0 ? 91 : 92, (int)db->n_seq, (int)db->n_tok);   /* probe TC */
+            RAD_TRY(advance_all(rd == 0 ? ADV_HIST : ADV_ROUND, rd, rd > 0));
+        }
         const auto tB = std::chrono::steady_clock::now();
 
         /* Greedy, not the request's sampler: the target verifies against its own draw
@@ -823,6 +845,7 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
     /* The last round's proposal into the slots, then rank 0's slots back to the host. Only the
      * drafting rows: at depth 1 the last pass is the history pass, whose later rows only carried
      * history (Scheduler::serial_batch). */
+    TcWin tw93(93, n, 0);   /* probe TC: to the function's end (ADV_TAKE, the couple / slots copies, the VCF event) */
     RAD_TRY(advance_all(ADV_TAKE, serial_done_, true, n));
     Rank& r0 = *ranks_[0];
     if (mtp_couple_) {

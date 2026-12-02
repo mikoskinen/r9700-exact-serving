@@ -959,9 +959,15 @@ void Engine::rank_loop(int index) {
                 /* The sampler chain goes on the same stream behind the model with no host sync
                  * (spec §13). */
                 if (bst >= 0) {
+                    /* qwen-amd decode-fusion lane PROBE TC (RADIANCE_AQL_STAMP_CORE=1, measurement only): card 0's sampler chain in a
+                     * stamp window of its own (phase 89); unset: nothing */
+                    static const bool tc_on = [] { const char* e = std::getenv("RADIANCE_AQL_STAMP_CORE"); return e && *e && *e != '0'; }();
+                    const bool tcw = tc_on && index == 0;
+                    if (tcw) rad_dev_stamp_live(1, 89, (int)b->n_seq, (int)b->n_tok);
                     /* The scored rows first: the sampler may rewrite a row in place. */
                     if (b->draft_pass == 0 && !score_rows_.empty()) s = issue_scored_rows(r);
                     if (s >= 0) s = r.smp().run(&r.cx(), r.program.logits_buf, r.tok_buf);
+                    if (tcw) rad_dev_stamp_live(0, 0, 0, 0);
                     if (s < 0) {
                         RAD_ERR("rank %d step %d: sampler: %s", index, b->step, rad_strerror(s));
                         step_status_.store(s, std::memory_order_release);
