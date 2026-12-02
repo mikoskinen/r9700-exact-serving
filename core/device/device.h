@@ -69,6 +69,19 @@ enum : int {
     RAD_HTL_HW_WAKE    = 31,   /* ... and wakes */
     RAD_HTL_COPY       = 40,   /* a copy issued as a blit kernel: a = card, b = kind (16 + : 2-D, 32 + : ranges) + src loc * 4 + dst loc
                                 * (0 this card, 1 a peer, 2 pinned host, 3 pageable), c = bytes (ranges in card memory: -1 - n) */
+    /* qwen-mem kit GO22b: a collective op's issue window on its rank thread (Ctx::issue_body): B = 50 + class (0 all-reduce, 1 the SP
+     * rows' reduce-scatter, 2 the SP rows' all-gather, 3 an all-gather / gather, 4 other), a = card, b = the tape record index at its start
+     * while the pass is recorded (else -1), c = the message bytes (the op's ranged numel x operand 0's wire element width); E = 59, b = the
+     * record index at its end (else -1), c = world size. Every kernel the op issued lies between B and E on that card (live) or in the
+     * tape's records [B.b, E.b) (played: the tape's serial in the played stamps' 'tape' column). */
+    RAD_HTL_COLL_AR    = 50,
+    RAD_HTL_COLL_RS    = 51,
+    RAD_HTL_COLL_AG    = 52,
+    RAD_HTL_COLL_GATHER = 53,
+    RAD_HTL_COLL_OTHER = 54,
+    RAD_HTL_COLL_E     = 59,
+    RAD_HTL_TAPE_B     = 60,   /* a capture opens on this thread (a_tape_begin) */
+    RAD_HTL_TAPE_E     = 61,   /* ... and closes kept: a = card, b = records, c = the tape's serial (the played stamps' 'tape' column) */
 };
 extern "C" void rad_dev_htl(int kind, int a, int b, long long c);
 extern "C" int  rad_dev_htl_on(void);

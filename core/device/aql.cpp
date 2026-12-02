@@ -1199,6 +1199,7 @@ struct TapeRec {
 
 struct Tape {
     uint64_t             magic = kTapeMagic;
+    uint64_t             serial = 0;        /* qwen-mem kit GO22b: assigned when kept (a_tape_end), the played stamps' 'tape' column */
     std::vector<TapeRec> rec;
     std::vector<unsigned char> karg_host;   /* the argument blocks, kept to compare tapes by */
     char*                karg = nullptr;    /* placed at the end of the capture */
@@ -2371,6 +2372,7 @@ int a_tape_begin(void) {
     if (t_tape) { device_set_error("rad tape: a capture is already open on this thread"); return RAD_E_STATE; }
     t_tape = new (std::nothrow) Tape();
     t_tape_pause = 0;
+    if (htl_on()) htl_note(RAD_HTL_TAPE_B, -1, 0, 0);   /* qwen-mem kit GO22b */
     return t_tape ? RAD_OK : RAD_E_NOMEM;
 }
 
@@ -2459,6 +2461,11 @@ RadTape a_tape_end(int keep) {
         for (TapeRec& r : t->rec)
             if (r.kind == kTapeDispatch) r.pkt.kernarg_address = t->karg + r.karg_off;
     }
+    {   /* qwen-mem kit GO22b: the kept tape's serial (the played stamps' 'tape' column) and its close on the host timeline */
+        static std::atomic<uint64_t> serials{0};
+        t->serial = serials.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (htl_on()) htl_note(RAD_HTL_TAPE_E, ord, (int)t->rec.size(), (int64_t)t->serial);
+    }
     return t;
 }
 
@@ -2534,6 +2541,7 @@ struct StampRow {
     bool     live = false;          /* Qwen loop round 72 (RADIANCE_AQL_STAMP_LIVE): an issued (not played) dispatch */
     uint64_t issue_ns = 0;          /* ... and when the host published it (system timestamp domain, ns) */
     int      card = 0;              /* Qwen loop round 91 (RADIANCE_AQL_STAMP_RANKS): the card an issued dispatch ran on */
+    uint64_t tape = 0;              /* qwen-mem kit GO22b: a played row's tape serial */
 };
 
 /* Qwen loop round 91 (RADIANCE_AQL_STAMP_RANKS=1, with STAMP_LIVE): card 0's stamps cannot show the peers -- a gather's
@@ -2689,16 +2697,16 @@ bool stamps_file(Stamps& st) {
         return false;
     }
     std::fseek(st.out, 0, SEEK_END);
-    if (std::ftell(st.out) == 0)
-        std::fputs(st.scope ? "pass,seq,queue,kernel,ordered,chained,start_ns,end_ns,play,records,acq,rel,why\n"
-                            : "pass,seq,queue,kernel,ordered,chained,start_ns,end_ns,play,records\n", st.out);
+    if (std::ftell(st.out) == 0)   /* qwen-mem kit GO22b: + tape (the tape's serial) */
+        std::fputs(st.scope ? "pass,seq,queue,kernel,ordered,chained,start_ns,end_ns,play,records,acq,rel,why,tape\n"
+                            : "pass,seq,queue,kernel,ordered,chained,start_ns,end_ns,play,records,tape\n", st.out);
     return true;
 }
 
 /* A line's end: play and records, + Qwen loop round 62's scope columns under RADIANCE_AQL_STAMP_SCOPE. */
-void stamps_line_end(const Stamps& st, const StampRow& w, FILE* of) {   /* qwen-mem profiling kit GO22: card c's file too */
-    if (st.scope) std::fprintf(of, ",%u,%u,%d,%d,%c\n", w.play, w.records, (int)w.acq, (int)w.rel, w.why);
-    else std::fprintf(of, ",%u,%u\n", w.play, w.records);
+void stamps_line_end(const Stamps& st, const StampRow& w, FILE* of) {   /* qwen-mem profiling kit GO22: card c's file too; GO22b: + tape */
+    if (st.scope) std::fprintf(of, ",%u,%u,%d,%d,%c,%" PRIu64 "\n", w.play, w.records, (int)w.acq, (int)w.rel, w.why, w.tape);
+    else std::fprintf(of, ",%u,%u,%" PRIu64 "\n", w.play, w.records, w.tape);
 }
 
 const std::string& stamps_kernel(Stamps& st, uint64_t obj) {
@@ -2790,8 +2798,8 @@ FILE* stamps_file_c(Stamps& st, int c) {
     }
     std::fseek(f, 0, SEEK_END);
     if (std::ftell(f) == 0)
-        std::fputs(st.scope ? "pass,seq,queue,kernel,ordered,chained,start_ns,end_ns,play,records,acq,rel,why\n"
-                            : "pass,seq,queue,kernel,ordered,chained,start_ns,end_ns,play,records\n", f);
+        std::fputs(st.scope ? "pass,seq,queue,kernel,ordered,chained,start_ns,end_ns,play,records,acq,rel,why,tape\n"
+                            : "pass,seq,queue,kernel,ordered,chained,start_ns,end_ns,play,records,tape\n", f);
     st.out_c[c] = f;
     return f;
 }
@@ -3187,6 +3195,7 @@ struct StampRun {
     uint32_t play = 0;
     uint32_t records = 0;
     int      card = 0;   /* qwen-mem profiling kit GO22 (ALLCARDS): the card the tape plays on */
+    uint64_t tser = 0;   /* qwen-mem kit GO22b: the tape's serial */
     std::vector<hsa_signal_t> sig;
     size_t   used = 0;
     std::vector<StampRow> rows;
@@ -3237,6 +3246,7 @@ struct StampRun {
         play = plays++;
         records = (uint32_t)t->rec.size();
         card = ord;
+        tser = t->serial;
     }
     PlayStamp* take(PlayStamp& ps) {
         if (!on || used == sig.size()) return nullptr;
@@ -3262,6 +3272,7 @@ struct StampRun {
         w.pass = pass;
         w.kernel = r.pkt.kernel_object;
         w.card = card;   /* qwen-mem profiling kit GO22 (ALLCARDS) */
+        w.tape = tser;   /* qwen-mem kit GO22b */
         rows.push_back(w);
     }
     void end() {
