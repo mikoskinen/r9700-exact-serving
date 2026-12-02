@@ -1328,7 +1328,7 @@ void note_sched_tail_grid(const int64_t* v);
  * that row (Engine::save_checkpoints: the window pages are held through the chunk; a CONV group's window is patched from
  * the plugin's rad_ckpt_conv_src; a LINEAR state is the chunk end's, which a resume at a multiple of every ratio never
  * reads -- deepseek41's compressor tails). 0 = today (the cut). RADIANCE_SCHED_TAIL_INNER=1 at start. Qwen line: 3 TIF,
- * 4 TIF strict (F71), 5 + TMG, 6 + LGF, 7 + TIF-lone (qamd L1 lane, scheduler.h kLgfBit / kLoneBit). */
+ * 4 TIF strict (F71), 5 + TMG, 6 + LGF, 7 + TIF-lone, 8 + UPS (qamd L1 lane, scheduler.h kLgfBit / kLoneBit / kUpsBit). */
 int  sched_tail_inner();
 /* tp8 loop P44 (sched_srf): the switch once set, else RADIANCE_SCHED_SRF at start (0 = off); read at every step planned. */
 int  sched_srf();

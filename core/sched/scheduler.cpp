@@ -2293,6 +2293,18 @@ void Scheduler::cold_starts(const Request& r, int64_t target, std::vector<int64_
             if (F > 0)
                 for (int64_t p = (lastp / F + 1) * F; p + tm <= n + w; p += F) out->push_back(p);
         }
+        /* lever UPS (kUpsBit, qamd L1): every fine-grid row of a spanned chunk's FIRST piece leaving that piece more than tm rows,
+         * where the resumed plan from it has no piece of tm rows or fewer (ups_listable) -- a hit there runs today's off-grid step
+         * [row, span end) across the cold piece boundary (the straddle form) */
+        if ((r.tail_grid & kUpsBit) && (r.tail_grid & kTifBit) && I > 0 && w > I && lastp > n) {
+            const int64_t F = tail_grid_f(r.tail_grid);
+            const int64_t tm = tail_min_of(r.tail_grid);
+            if (F > 0)
+                for (int64_t p = (n / F + 1) * F; p + tm <= lastp; p += F) {
+                    if (ups_listable(r, p, end)) out->push_back(p);
+                    else ++tfl_n_[6];
+                }
+        }
         /* lever TIF-lone (kLoneBit, qamd L1): every fine-grid row of the prompt's one-interval last chunk [g, end) that leaves
          * more than tm rows -- a hit there runs [row, end) as one lone step inside the cold run's own one-pass step (plan_chunk:
          * an off-grid start runs to the cold piece's end, here the prompt's), the prompt's own TIF-lone tail inside it */
@@ -2392,7 +2404,10 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
                          tmg_inside(n_computed, n_target, tail, fine) ||
                          /* lever TIF-lone (sched_tail_inner 7, qamd L1): the fine tail inside a one-interval last chunk's lone
                           * step, staged by the plugin's one-pass TIP (lone_inside; the TLR ride drops it where the piece rides) */
-                         lone_inside(n_computed, n_target, tail, fine));
+                         lone_inside(n_computed, n_target, tail, fine) ||
+                         /* lever UPS (sched_tail_inner 8, qamd L1): a one-pass resumed step from a first-piece row across the
+                          * cold piece boundary, its tail at a 64-aligned row (one-pass TIP; ups_inside) */
+                         ups_inside(n_computed, n_target, tail, fine));
         /* (sched_tail_inner 2, Qwen loop round 22: any piece start again, R48e's rule -- for lever GPF's read: a tail one piece
          * before a last piece under kTailMinPiece rows is taken inside, and its hit runs two pieces) */
         if (ti) {
@@ -2616,6 +2631,37 @@ bool Scheduler::lone_inside(int64_t n_computed, int64_t n_target, int64_t tail, 
     if (n_target - n_computed > I || tail <= n_computed || tail >= n_target || (tail - n_computed) % 64 != 0) return false;
     const int64_t g = geo_.grid_floor(n_target - 1);
     return g > 0 && n_target - g <= I && n_computed >= g;
+}
+
+/* lever UPS (fn4 sched_tail_inner 8, latched kUpsBit; qamd L1 lane 02.12.): plan_chunk's inside tail of a ONE-PASS resumed step
+ * from a row inside a spanned chunk's first piece [g, g + I) that reaches the prompt's end past g + I (the step crosses the cold
+ * run's piece boundary: lever UPS's straddle form), at a 64-aligned row of the step (the plugin's one-pass TIP). A pipelined such
+ * step takes its tail by lever TIF's clause (the step's own last piece) or TIP's (a piece start). */
+bool Scheduler::ups_inside(int64_t n_computed, int64_t n_target, int64_t tail, int64_t fine) const {
+    const int64_t I = geo_.checkpoint_interval;
+    if (tail_inner_sw_ < 8 || (fine & kUpsBit) == 0 || (fine & kTifBit) == 0 || bi_chunk_ != 5 || lanes_ || bypass_now_ > 0 ||
+        I <= 0 || !geo_.exact)
+        return false;
+    if (n_target - n_computed > I || tail <= n_computed || tail >= n_target || (tail - n_computed) % 64 != 0) return false;
+    if (n_computed < I || geo_.on_grid(n_computed)) return false;
+    const int64_t g = geo_.grid_floor(n_computed);
+    return n_computed < g + I && n_target > g + I;
+}
+
+/* lever UPS: a first-piece row p of a spanned chunk is a resume point of `r` only where the plan from p to the span's end (or the
+ * prompt's) has every step more than tail_min_of rows and, where a step is two pieces, a second piece of more than tail_min_of
+ * rows: the Qwen line's BI-wide forms run to 128 rows (F71), which the cold run's full pieces never take */
+bool Scheduler::ups_listable(const Request& r, int64_t p, int64_t end) const {
+    const int64_t I = geo_.checkpoint_interval, tm = tail_min_of(r.tail_grid);
+    const int64_t stop = std::min<int64_t>(end, geo_.grid_floor(p) + geo_.grid);
+    int64_t n = p;
+    for (int guard = 0; n < stop && guard < 16; ++guard) {
+        int64_t ck = -1;
+        const int64_t w = plan_chunk(n, end, cfg_.max_tok, &ck, 0, &r);
+        if (w < tm || (w > I && w - I < tm)) return false;
+        n += w;
+    }
+    return n >= stop;
 }
 
 int64_t Scheduler::tail_checkpoint(int64_t target, int64_t fine) const {
@@ -3207,6 +3253,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve, int64_t w
              * the same tail whatever the switch reads later (TIF-lone: BI chunking 5's lone steps, one machine) */
             if ((r.tail_grid & kTifBit) && tail_inner_sw_ >= 6) r.tail_grid |= kLgfBit;
             if ((r.tail_grid & kTifBit) && tail_inner_sw_ >= 7 && bi_chunk_ == 5 && !lanes_) r.tail_grid |= kLoneBit;
+            if ((r.tail_grid & kTifBit) && tail_inner_sw_ >= 8 && bi_chunk_ == 5 && !lanes_) r.tail_grid |= kUpsBit;   /* lever UPS */
         }
     }
     /* lever PSK design 2: the request's targets (latched again below on every admission path; the same values) --
@@ -4664,6 +4711,19 @@ const RadBatch* Scheduler::step() {
             if (want <= 0) { ++i; continue; }
             /* qamd L1 levers LGF / TIF-lone (sched_tail_inner 6 / 7): the lone step's tail counted by form, logged at the first
              * of each and every 500 */
+            /* lever UPS: a resumed straddle step (from a first-piece row across the cold piece boundary), counted */
+            if ((r.tail_grid & kUpsBit) && geo_.checkpoint_interval > 0 && r.n_computed >= geo_.checkpoint_interval &&
+                !geo_.on_grid(r.n_computed) &&
+                r.n_computed < geo_.grid_floor(r.n_computed) + geo_.checkpoint_interval &&
+                r.n_computed + want > geo_.grid_floor(r.n_computed) + geo_.checkpoint_interval) {
+                ++tfl_n_[4];
+                if (ckpt > r.n_computed && ckpt < r.n_computed + want) ++tfl_n_[5];
+                if (tfl_n_[4] == 1 || tfl_n_[4] % 500 == 0)
+                    RAD_INFO("fn4 sched_tail_inner %d (qamd L1 lever UPS): %lld resumed steps from a first-piece row across the cold piece "
+                             "boundary (this one sequence %llu rows %lld..%lld, tail %lld), %lld with the tail inside, %lld first-piece rows "
+                             "not listed", tail_inner_sw_, (long long)tfl_n_[4], (unsigned long long)r.id, (long long)r.n_computed,
+                             (long long)(r.n_computed + want), (long long)ckpt, (long long)tfl_n_[5], (long long)tfl_n_[6]);
+            }
             if ((r.tail_grid & (kLgfBit | kLoneBit)) && ckpt > r.n_computed && ckpt < r.n_computed + want) {
                 const int64_t I = geo_.checkpoint_interval, end = (int64_t)r.prompt.size();
                 const int64_t g = geo_.grid_floor(end - 1);

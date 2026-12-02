@@ -815,9 +815,16 @@ public:
      * ride BI5's decode turn (lever TLR) rides without that snapshot (a ride stages nothing; the chunk start's grid snapshot
      * stays the tail), so the lever never turns a ride into a lone step. */
     static constexpr int32_t kLoneBit = 1 << 27;
+    /* qamd L1 lever UPS (sched_tail_inner 8 = 7 + this, latched with kTifBit; BI chunking 5, one machine): the fine rows of a
+     * spanned chunk's FIRST piece are resume points too, where the resumed plan from the row to the span's end has every piece
+     * more than tail_min_of rows; the resumed step is today's off-grid step [row, span end) -- two pieces from the row, or one
+     * pass -- which crosses the cold run's piece boundary (the 'straddle' form: rows of a piece computed in a step piece of other
+     * bounds, the piece-shape premise above 128 rows; Q116 doubted it from code, the GO-L1U chains measure it). Its tail inside:
+     * the step's last piece (TIF) or any 64-aligned row of a one-pass step (TMG's one-pass TIP). */
+    static constexpr int32_t kUpsBit = 1 << 26;
     /* the fewest rows a TIF point leaves under the request's latched grid (kTailMinPiece, + 1 with kTifStrictBit) */
     static int64_t tail_min_of(int64_t fine) { return (fine & kTifStrictBit) ? kTailMinPiece + 1 : kTailMinPiece; }
-    static int64_t tail_grid_f(int64_t fine) { return fine & ~(int64_t)(kTifBit | kTifStrictBit | kLgfBit | kLoneBit); }
+    static int64_t tail_grid_f(int64_t fine) { return fine & ~(int64_t)(kTifBit | kTifStrictBit | kLgfBit | kLoneBit | kUpsBit); }
     /* The least recompute a snapshot at a shared head (CacheHit::branch_at) must save each later
      * request for the chunk split that takes it. */
     static constexpr int64_t kSharedHeadMin = 256;
@@ -1020,9 +1027,16 @@ private:
     /* lever TIF-lone (sched_tail_inner 7, kLoneBit): a lone step of a one-interval last chunk (or the rest of one, resumed
      * inside it) takes its fine tail inside; the TLR decision drops such a snapshot where the piece rides */
     bool          lone_inside(int64_t n_computed, int64_t n_target, int64_t tail, int64_t fine) const;
-    /* lever LGF / TIF-lone counts: [0] LGF tails planned at a last piece's start, [1] TIF-lone snapshots planned inside a lone
-     * step, [2] TIF-lone snapshots dropped for a ride, [3] last-piece starts cold_starts left out (LGF guard) */
-    mutable int64_t tfl_n_[4] = {};
+    /* lever UPS (sched_tail_inner 8, kUpsBit): a resumed one-pass step from a first-piece row across the cold piece boundary takes
+     * its tail inside (one-pass TIP); ups_listable: a first-piece row whose resumed plan to the span's end has no piece of
+     * tail_min_of rows or fewer */
+    bool          ups_inside(int64_t n_computed, int64_t n_target, int64_t tail, int64_t fine) const;
+    bool          ups_listable(const Request& r, int64_t p, int64_t end) const;
+    /* lever LGF / TIF-lone / UPS counts: [0] LGF tails planned at a last piece's start, [1] TIF-lone snapshots planned inside a
+     * lone step, [2] TIF-lone snapshots dropped for a ride, [3] last-piece starts cold_starts left out (LGF guard), [4] UPS
+     * straddle steps planned (a resumed step from a first-piece row across the cold piece boundary), [5] UPS inside snapshots,
+     * [6] first-piece rows cold_starts left out (a resumed piece of <= tail_min_of rows) */
+    mutable int64_t tfl_n_[7] = {};
     int64_t       tfl_logged_ = 0;
     bool          tail_inner_ok_ = false;
     bool          tail_inner_pieces_ = false;   /* lever TIP: inside snapshots only at a piece start */
@@ -1187,7 +1201,7 @@ public:
     /* lever TLR: [0] last pieces that rode a BI5 decode turn, [1] last pieces a turn left to their lone step */
     int64_t tail_ride_count(int k) const { return k == 0 || k == 1 ? tlr_n_[k] : 0; }
     /* levers LGF / TIF-lone (sched_tail_inner 6 / 7): Scheduler::tfl_n_ */
-    int64_t tail_lone_count(int k) const { return k >= 0 && k < 4 ? tfl_n_[k] : 0; }
+    int64_t tail_lone_count(int k) const { return k >= 0 && k < 7 ? tfl_n_[k] : 0; }
     /* IDEAS lever KPC: 0 = BI5 decode turns deferred for a lone piece, 1 = turns taken under k >= 2 */
     int64_t kpiece_count(int i) const { return i >= 0 && i < 2 ? kpc_n_[i] : 0; }
     /* IDEAS lever VBA: 0 = steps allocated, 1 = drafts cut, 2 = steps left at two depths or more */
