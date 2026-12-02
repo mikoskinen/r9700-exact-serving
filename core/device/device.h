@@ -184,6 +184,9 @@ extern "C" void    rad_ride_release(void* token, RadStream after, int64_t packet
 /* `flags` RAD_XP_NO_YIELD: the list does not yield the link to a hold by a stream of this card. A
  * copy the compute stream waits on must set it, since the hold's release is behind that wait. */
 #define RAD_XP_NO_YIELD 1u
+/* `flags` RAD_XP_ENGINE0 (Qwen lane L2 lever KVX): the list goes to the card's own DMA queue on engine 0 instead of the prefetch
+ * queue (engine 1, which libr4d's SDMA-AR copies share); the same packets in the same order. A backend without one ignores it. */
+#define RAD_XP_ENGINE0 2u
 extern "C" int     rad_xp_list(int device, void* mark, int n, const uint64_t* src, const uint64_t* dst,
                                const uint64_t* bytes, uint32_t* done, uint32_t done_val,
                                unsigned flags);

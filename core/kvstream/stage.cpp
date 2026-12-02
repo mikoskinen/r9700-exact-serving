@@ -384,8 +384,19 @@ bool arm_and_submit(Ctx* c, int group, int layer, const StageSrc& s, void* mark)
     if (wtab_patch(arm, c->stream()) < 0) return false;
     /* No yield: the compute stream waits on this copy, so yielding the link to a hold whose release
      * is behind that wait would deadlock (docs/KV-STREAMING.md §6.1). */
+    /* Qwen lane L2 lever KVX (fn4 core_form bit 64, read at every list, so a tape's play follows the switch): the list goes to the
+     * card's engine-0 DMA queue instead of the prefetch queue, which shares engine 1 with libr4d's SDMA-AR copies (one engine
+     * round-robins the two queues a packet at a time). The same packets in the same order, the same `done` word and ride: timing
+     * only. Each rank thread says when its lists change engine (the kit's engagement line). */
+    const bool kvx = (fn4::core_form() & 64) != 0;
+    thread_local int kvx_last = -1;
+    if ((kvx ? 1 : 0) != kvx_last) {
+        RAD_INFO("rank %d: kv streaming: lever KVX (core_form bit 64): the stage lists now go to DMA engine %d (%s)", c->rank(),
+                 kvx ? 0 : 1, kvx ? "a queue of their own; the SDMA-AR copies keep engine 1" : "the prefetch queue, beside the SDMA-AR copies");
+        kvx_last = kvx ? 1 : 0;
+    }
     if (rad_xp_list(c->device(), mark, (int)s.len.size(), s.src.data(), s.dst.data(), s.len.data(),
-                    word, 0, RAD_XP_NO_YIELD) != RAD_OK)
+                    word, 0, RAD_XP_NO_YIELD | (kvx ? RAD_XP_ENGINE0 : 0u)) != RAD_OK)
         return false;
     g_pipe.inflight = layer;
     g_pipe.group = group;

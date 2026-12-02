@@ -3635,6 +3635,11 @@ struct DmaQueue {
 constexpr uint32_t kDmaEnds = 4096;
 DmaQueue g_dma[kMaxDevices];
 DmaQueue g_dma_xp[kMaxDevices];   /* the expert prefetch's, on the card's second engine */
+/* Qwen lane L2 lever KVX (03.12.2026): the KV stage's lists on the card's FIRST engine when a list asks (RAD_XP_ENGINE0). The prefetch
+ * queue shares engine 1 with libr4d's SDMA-AR queue (R4D_SDMA_ENGINE default 1): one engine round-robins the two queues a packet at a
+ * time, so every collective copy piece beside a stage list waits for one 4-MiB stage packet (qprof22d S1: +233..+248 us a 2.62-MB piece).
+ * Opened on first use only (never with the bit clear); the same packets as the prefetch queue's, written by a_xp_list. */
+DmaQueue g_dma_kv0[kMaxDevices];
 
 /* Minor of the render node (/dev/dri/renderD<minor>) a card's buffers are CPU-mapped through, from
  * the driver's topology entry for its gpu_id. */
@@ -3951,11 +3956,40 @@ DmaQueue* xp_queue(int ord) {
     return q.ok ? &q : nullptr;
 }
 
+/* lever KVX: card `ord`'s engine-0 KV queue, opened on first use; null (after one line) if the driver refuses. Each list ends
+ * by writing its number to a signal's value, as the prefetch queue's do. */
+DmaQueue* kv0_queue(int ord) {
+    if (ord < 0 || ord >= kMaxDevices || ord >= (int)G().dev.size()) return nullptr;
+    DmaQueue& q = g_dma_kv0[ord];
+    std::call_once(q.once, [&] {
+        std::string why;
+        Sig* g = sig_get(false);
+        if (g) {
+            hsa_signal_silent_store_relaxed(g->h, 0);
+            q.ends.reset(new uint64_t[kDmaEnds]());
+            q.ok = dma_open(ord, &q, &why, 0, false);
+            if (q.ok) q.fin = (volatile uint32_t*)(uintptr_t)sig_value_addr(g);
+            if (q.ok && dts_declared()) q.ts = dts_open(ord, 2, &q);   /* qwen-mem profiling kit GO22: queue 2 = this one */
+        } else {
+            why = "no signal could be made for its lists' numbers";
+        }
+        q.why = why;
+        q.tried.store(true, std::memory_order_release);
+        if (q.ok)
+            RAD_INFO("device: card %d: lever KVX: a KV stage DMA queue of this process's own on DMA engine 0 (the prefetch queue "
+                     "and the SDMA-AR copies keep engine 1)", ord);
+        else
+            RAD_WARN("device: card %d: lever KVX: no DMA queue on engine 0 (%s); the KV stage lists stay on the prefetch "
+                     "queue (engine 1)", ord, why.c_str());
+    });
+    return q.ok ? &q : nullptr;
+}
+
 /* Whether card `ord`'s prefetch queue has finished list `k`, or a later one: its lists finish in
  * order, so the engine is then past every packet list `k` holds. */
 bool xp_list_finished(int ord, uint32_t k) {
-    if (ord < 0 || ord >= kMaxDevices) return true;
-    const DmaQueue& q = g_dma_xp[ord];
+    if (ord < 0 || ord >= 2 * kMaxDevices) return true;
+    const DmaQueue& q = ord < kMaxDevices ? g_dma_xp[ord] : g_dma_kv0[ord - kMaxDevices];   /* lever KVX: + kMaxDevices = engine 0 */
     if (!q.fin) return true;
     return (int32_t)(*q.fin - k) >= 0;
 }
@@ -4135,7 +4169,7 @@ DmaTs* dts_open(int ord, int kind, DmaQueue* q) {
     if (hsa_amd_memory_pool_allocate(G().host_fine, bytes, 0, &p) != HSA_STATUS_SUCCESS ||
         hsa_amd_agents_allow_access(1, &G().dev[(size_t)ord].agent, nullptr, p) != HSA_STATUS_SUCCESS) {
         if (p) (void)hsa_amd_memory_pool_free(p);
-        RAD_WARN("device: RADIANCE_AQL_STAMP_DMA: card %d: no host ring for the %s queue's stamps", ord, kind ? "prefetch" : "lane");
+        RAD_WARN("device: RADIANCE_AQL_STAMP_DMA: card %d: no host ring for the %s queue's stamps", ord, kind == 2 ? "KVX engine-0" : kind ? "prefetch" : "lane");
         return nullptr;
     }
     DmaTs* r = new DmaTs();
@@ -4171,7 +4205,7 @@ DmaTs* dts_open(int ord, int kind, DmaQueue* q) {
     }
     RAD_WARN("device: RADIANCE_AQL_STAMP_DMA=1 (qwen-mem profiling kit GO22): card %d's %s queue stamps every list (reach / start / "
              "end) into %s; its engine clock calibrated: %d of %d samples, bracket %.1f us, offset %+.3f ms%s", ord,
-             kind ? "prefetch" : "lane", dts_path("dma.csv").c_str(), r->cal_n, kDtsCal, r->cal_bracket / 1000.0, r->cal_off / 1e6,
+             kind == 2 ? "KVX engine-0" : kind ? "prefetch" : "lane", dts_path("dma.csv").c_str(), r->cal_n, kDtsCal, r->cal_bracket / 1000.0, r->cal_off / 1e6,
              r->cal_ok ? "" : " -- NOT CALIBRATED");
     {
         DtsAll& a = dts_all();
@@ -4241,7 +4275,10 @@ bool dts_drain() {
  * `done`, then the list's number. RAD_XP_NO_YIELD skips the gate (rad_xp_list). */
 int a_xp_list(int ord, void* mark, int n, const uint64_t* src, const uint64_t* dst, const uint64_t* bytes,
               uint32_t* done, uint32_t done_val, unsigned flags) {
-    DmaQueue* dq = xp_queue(ord);
+    /* lever KVX: RAD_XP_ENGINE0 = the card's engine-0 KV queue (the same packets below); refused there -> the prefetch queue */
+    DmaQueue* dq = (flags & RAD_XP_ENGINE0) ? kv0_queue(ord) : nullptr;
+    const bool kv0 = dq != nullptr;
+    if (!dq) dq = xp_queue(ord);
     if (!dq) return RAD_E_UNSUPPORTED;
     Sig* in = (Sig*)mark;
     DmaQueue* lane = dma_queue_open(ord);
@@ -4270,7 +4307,7 @@ int a_xp_list(int ord, void* mark, int n, const uint64_t* src, const uint64_t* d
          * the next use, which can sit behind the stream's wait for this list. */
         if (rc == RAD_OK) {
             in->xp_list.store(dq->lists + 1, std::memory_order_relaxed);
-            in->xp_dev.store(ord, std::memory_order_release);
+            in->xp_dev.store(kv0 ? ord + kMaxDevices : ord, std::memory_order_release);   /* lever KVX: which queue's number */
         }
     }
     if (rc == RAD_OK && n > 0 && lane && lane->ever_held && lane->gate.handle &&
