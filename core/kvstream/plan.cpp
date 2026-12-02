@@ -7,6 +7,8 @@ namespace rad {
 
 int64_t kv_pool_bytes(const KVGroupPlan& p, int64_t slots, int64_t context_blocks) {
     if (!p.paged()) return p.n_states * p.bytes_per_state;
+    /* lever BKS: a dense-read group's slots, every layer (no stage, no ring maps) */
+    if (p.bks) return kv_ring_bytes(p, slots);
     const int64_t ring = kv_ring_bytes(p, slots);
     if (slots <= 0 || slots >= context_blocks) return ring;
     /* fn4 kvs_apart; lever CST: the stage at its fixed capacity (kvstream_stage_blocks), not the id space */

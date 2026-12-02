@@ -3,6 +3,7 @@
 
 #include <sys/mman.h>
 
+#include "kvstream/carve.h"
 #include "kvstream/plan.h"
 
 #include <algorithm>
@@ -97,7 +98,18 @@ KVStreamCost KVStreamStore::cost(const std::vector<KVGroupPlan>& plans, int64_t 
         c.map_bytes  += kvstream_map_bytes(blocks, slots, p.n_layers);
         ++c.groups;
     }
+    /* lever BKS: a dense-read group's host copy (its whole id space) */
+    for (const auto& p : plans) {
+        if (kvstream_bks_tokens() <= 0 || !kvstream_dense(p, plans, *this)) continue;
+        const int64_t blocks = context_blocks(p, max_ctx, max_seqs);
+        if (kvstream_bks_blocks(p.block_size, blocks) < blocks) c.host_bytes += blocks * p.bytes_per_block;
+    }
     return c;
+}
+
+const KVBksHost* KVStreamStore::bks_host(int32_t group) const {
+    if (group < 0 || (size_t)group >= bks_.size() || !bks_[(size_t)group].host) return nullptr;
+    return &bks_[(size_t)group];
 }
 
 int KVStreamStore::alloc(const std::vector<KVGroupPlan>& plans, int64_t max_ctx, int64_t max_seqs,
@@ -146,6 +158,27 @@ int KVStreamStore::alloc(const std::vector<KVGroupPlan>& plans, int64_t max_ctx,
         m.ctl        = reinterpret_cast<int32_t*>(at + lay.ctl);
         set_map(p.index, m);
     }
+    /* lever BKS: the dense-read group's host copy. A row is never read before its block's write-back wrote it (a load reads
+     * only a block that left its slot), so it is not zeroed. */
+    for (const auto& p : plans) {
+        if (kvstream_bks_tokens() <= 0 || !kvstream_dense(p, plans, *this) || p.index < 0) continue;
+        const int64_t blocks = context_blocks(p, max_ctx, max_seqs);
+        const int64_t slots  = kvstream_bks_blocks(p.block_size, blocks);
+        if (slots >= blocks || p.n_layers <= 0) continue;
+        KVBksHost h;
+        h.blocks       = blocks;
+        h.layer_stride = blocks * p.layer_bytes_per_block();
+        h.bytes        = blocks * p.bytes_per_block;
+        h.host = static_cast<uint8_t*>(host_alloc.alloc(h.bytes, RAD_MEM_HOST_MAPPED));
+        if (!h.host) {
+            RAD_ERR("KV group '%s' (lever BKS): the host copy of %s (%lld blocks; %lld device slots) could not be "
+                    "allocated", p.name.c_str(), humanb(h.bytes).c_str(), (long long)blocks, (long long)slots);
+            release(host_alloc);
+            return RAD_E_NOMEM;
+        }
+        if ((size_t)p.index >= bks_.size()) bks_.resize((size_t)p.index + 1);
+        bks_[(size_t)p.index] = h;
+    }
     return RAD_OK;
 }
 
@@ -181,6 +214,11 @@ void KVStreamStore::release(MemAllocator& host_alloc) {
         host_alloc.free(m.host, RAD_MEM_HOST_MAPPED);
         /* Cleared, so a second call is a no-op. */
         m = Map{};
+    }
+    for (auto& h : bks_) {
+        if (!h.host) continue;
+        host_alloc.free(h.host, RAD_MEM_HOST_MAPPED);
+        h = KVBksHost{};
     }
 }
 

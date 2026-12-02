@@ -25,7 +25,9 @@ int64_t kvstream_dense_charged(const std::vector<KVGroupPlan>& plans, const KVSt
     int64_t bytes = 0;
     for (const auto& p : plans) {
         if (!kvstream_dense(p, plans, st)) continue;
-        bytes += align_up(kv_context_blocks(p.block_size, max_ctx, max_seqs) * p.bytes_per_block,
+        /* lever BKS: the device backs the slots, not the id space (kvstream_bks_blocks; the id space today) */
+        bytes += align_up(kvstream_bks_blocks(p.block_size, kv_context_blocks(p.block_size, max_ctx, max_seqs)) *
+                              p.bytes_per_block,
                           RAD_ALIGN_UNIT);
     }
     return bytes;
@@ -46,7 +48,8 @@ void kvstream_split_windows(const std::vector<KVGroupPlan>& plans, const KVStrea
     for (const auto& p : plans) {
         if (!kvstream_dense(p, plans, st)) continue;
         const int64_t blocks = kv_context_blocks(p.block_size, max_ctx, max_seqs);
-        *remaining -= align_up(blocks * p.bytes_per_block, RAD_ALIGN_UNIT);
+        /* lever BKS: the id space is the context's, the bytes are the slots' */
+        *remaining -= align_up(kvstream_bks_blocks(p.block_size, blocks) * p.bytes_per_block, RAD_ALIGN_UNIT);
         (*out)[p.index] = blocks;
     }
 }
@@ -104,6 +107,10 @@ int kvstream_apply(std::vector<KVGroupPlan>& plans, const KVStreamStore& st,
             /* A ring that covers the context never reaches here (kvstream_ring), so the group has a
              * stage. */
             p.depth    = p.streamed() ? 1 : 0;
+        } else if (kvstream_dense(p, plans, st) && kvstream_bks_tokens() > 0) {
+            /* lever BKS: the device pool backs the slots of the id space (kvstream/bks.h) */
+            p.n_slots = kvstream_bks_blocks(p.block_size, p.n_blocks);
+            p.bks     = p.n_slots < p.n_blocks;
         } else {
             p.n_slots = p.n_blocks;
         }

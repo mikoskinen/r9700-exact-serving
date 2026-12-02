@@ -5,6 +5,7 @@
 #include "derive.h"
 #include "device/device.h"
 #include "kvstream/bind.h"
+#include "kvstream/bks.h"
 #include "kvstream/plan.h"
 #include "kvstream/slotc.h"
 
@@ -760,6 +761,8 @@ int BatchBuilder::build_groups(const StepPlan& plan, const IKVManager& kv, Set& 
     for (size_t gi = 0; gi < s.groups.size(); ++gi) {
         Group& g = s.groups[gi];
         const KVGeom::G& L = kvgeom_.g[gi];
+        /* lever BKS (kvstream/bks.h): this group's table entries and flat slots name the blocks' slots, not their ids */
+        const KVBks* const bks = kvbks_on() && kvbks().group() == (int32_t)gi && L.paged ? &kvbks() : nullptr;
 
         /* This step's pitch, set by build() before it sized the span and passed in
          * RadKVGroupBatch. A new pitch moves every row, invalidating the mirror. */
@@ -810,6 +813,17 @@ int BatchBuilder::build_groups(const StepPlan& plan, const IKVManager& kv, Set& 
                         : has_win ? kvgeom_.slot_ring((int)gi, bt, first, pos, win)
                                   : kvgeom_.slot((int)gi, bt, first, pos);
                 }
+                if (bks) {
+                    for (int32_t j = 0; j < e.n_tokens; ++j) {
+                        const int32_t f = bks->translate_flat(g.h_slot[t + j]);
+                        if (f < -1) {
+                            RAD_ERR("step batch: lever BKS: sequence %llu's position %lld names a block of group %d that is "
+                                    "not on the card", (unsigned long long)e.seq, (long long)(e.ctx_len + j), (int)gi);
+                            return RAD_E_STATE;
+                        }
+                        g.h_slot[t + j] = f;
+                    }
+                }
                 /* tp8 prefill P0: under lanes a fixed window row from its first query's window (win_row); the slots
                  * above are the manager's table's, the row and its `first` below the rebased view of the same blocks */
                 const WinRow wr = has_win ? WinRow{ 0, bt_len } : win_row(L, e, first, bt_len);
@@ -847,6 +861,11 @@ int BatchBuilder::build_groups(const StepPlan& plan, const IKVManager& kv, Set& 
                     /* Guarded: an empty table's data() may be null, and memcpy's source must
                      * not be, even for zero bytes. */
                     if (nc > 0) std::memcpy(w, bt_row + lo, (size_t)nc * sizeof(int32_t));
+                    if (bks && nc > 0 && !bks->translate_row(w, nc)) {
+                        RAD_ERR("step batch: lever BKS: sequence %llu's table of group %d names a block that is not pinned "
+                                "on the card", (unsigned long long)e.seq, (int)gi);
+                        return RAD_E_STATE;
+                    }
                     std::fill(w + nc, w + (hi - lo), -1);
                     stage(g.bt_fix + i * pitch + lo, np, hi - lo);
                     np += hi - lo;
@@ -1407,6 +1426,17 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     RadCopyRange* const rng = reinterpret_cast<RadCopyRange*>(ring_.host + off + rng_at);
     if (n_rng > 0) std::memcpy(rng, ranges_.data(), (size_t)n_rng * sizeof(RadCopyRange));
     const int64_t used = align_up(rng_at + n_rng * (int64_t)sizeof(RadCopyRange), k_carve_align);
+
+    /* lever BKS (kvstream/bks.h): the block-key copies the KV manager's decisions since the last build queued -- write-backs of
+     * the slots taken, then the loads of the blocks pinned back -- on every rank's compute stream before the upload: after every
+     * pass issued before this build (which read the slots as they were), before every pass of this build */
+    if (kvbks_on()) {
+        if (const int st = kvbks().issue(); st < 0) {
+            forget_tables();
+            RAD_ERR("step batch: lever BKS: the block-key copies -> %s", rad_strerror(st));
+            return nullptr;
+        }
+    }
 
     /* ---------------------------------------------------------- one copy per rank
      *

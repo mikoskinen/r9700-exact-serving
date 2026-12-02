@@ -98,6 +98,32 @@ inline int64_t kvstream_stage_blocks(int64_t block_size, int64_t context_blocks)
     return b < context_blocks ? b : context_blocks;
 }
 
+/* Qwen KV-capacity step L3, lever BKS (02.12.2026, qwen-cstruct LOG [KV-L3]; RADIANCE_FN4_KVS_BKS=<tokens> at start, a
+ * start-time knob since it sizes an allocation; unset / 0 = today in every pass, byte for byte): a dense-read group beside a
+ * streamed sibling (the QSA block keys, kv_qsa_bkey) keeps its id space (the sibling's: RADIANCE_FN4_KVS_CTX, which the
+ * allocator, refcounts, block tables and prefix cache count) but its device pool backs only <tokens> of whole blocks
+ * (SLOTS). A block a sequence holds is resident and never moves; a block only the prefix cache holds may leave its slot for
+ * a pinned host copy (written back when its slot is taken) and is copied back when a sequence adopts it again. The block
+ * table the architecture reads names slots (core/kvstream/bks.h). */
+inline std::atomic<int64_t>& kvstream_bks_test() {   /* tests: tokens in place of the environment (0 off), -1 = the environment */
+    static std::atomic<int64_t> v{-1};
+    return v;
+}
+inline int64_t kvstream_bks_tokens() {
+    if (const int64_t t = kvstream_bks_test().load(std::memory_order_relaxed); t >= 0) return t;
+    static const int64_t v = [] { const char* e = std::getenv("RADIANCE_FN4_KVS_BKS");
+                                  const long long t = e && *e ? std::atoll(e) : 0; return t > 0 ? (int64_t)t : (int64_t)0; }();
+    return v;
+}
+/* The device depth in blocks of a dense-read group of `block_size` tokens a block whose id space is `context_blocks`: the
+ * id space today, the lever's slots (whole blocks, at most the id space) with RADIANCE_FN4_KVS_BKS. */
+inline int64_t kvstream_bks_blocks(int64_t block_size, int64_t context_blocks) {
+    const int64_t t = kvstream_bks_tokens();
+    if (t <= 0 || block_size <= 0) return context_blocks;
+    const int64_t b = (t + block_size - 1) / block_size;
+    return b < context_blocks ? b : context_blocks;
+}
+
 /* Bytes of the ring view: `slots` blocks, every layer. Inline so that a caller that only lays out a
  * view (kvstream/bind.cpp, linked by tests with weak device fakes) need not link KVManager. */
 inline int64_t kv_ring_bytes(const KVGroupPlan& p, int64_t slots) {

@@ -37,6 +37,7 @@ using IqrGpuRelayout = int (*)(const void*, void*, int64_t, int64_t, uint32_t, u
 #include "runtime/kvbind.h"
 #include "kvstream/slotc.h"
 #include "kvstream/cst.h"
+#include "kvstream/bks.h"
 #include "kvstream/bind.h"
 #include "kvstream/plan.h"
 #include "runtime/xprefetch.h"
@@ -5257,6 +5258,93 @@ int Engine::start() {
                  "when the turn fits, any other build past the capacity is refused", (long long)ct,
                  ranks_[0]->program.kv_groups[(size_t)g].name.c_str(), (long long)cap, (long long)(cap * bs),
                  humanb(ranks_[0]->ctx.kv_binding(g)->stage.bytes).c_str(), (long long)gp0->n_blocks);
+    }
+
+    /* Qwen KV-capacity step L3, lever BKS (RADIANCE_FN4_KVS_BKS, core/kvstream/bks.h): the dense-read block keys beside the
+     * streamed group backed by fixed device slots; the carve sized them (kvstream_bks_blocks) and every rank took its host copy
+     * (alloc_stream). Here the residency is armed: rank 0's manager reports every reference change of the group, the builder
+     * translates the group's tables and issues the copies. Unset: nothing here runs. */
+    if (const int64_t bt = kvstream_bks_tokens(); bt > 0) {
+        const char* why = nullptr;
+        int32_t g = -1, dense = -1;
+        bool streams = false;
+        const KVGroupPlan* gp0 = nullptr;
+        for (const KVGroupPlan& p : ranks_[0]->kv.plans()) {
+            if (p.streamed()) streams = true;
+            if (p.paged() && p.dense_read && dense < 0) dense = p.index;
+            if (p.bks && g < 0) { g = p.index; gp0 = &p; }
+        }
+        const char* unrest = std::getenv("RADIANCE_PREFIX_UNREST");
+        if (!streams) why = "no KV group streams (--kv-resident): the lever's group is the dense-read sibling of a streamed one";
+        else if (dense < 0) why = "the model declares no dense-read KV group (rad_kv_group_dense_read)";
+        else if (pp_on()) why = "a two-node pipeline (the follower's builds are the leader's)";
+        else if (LaneSet::bg1m_env()) why = "a second lane (RADIANCE_BG_LANE_1M): its builder's tables are not the bindings'";
+        /* the rule A argument rests on the architecture's ops addressing the group through its block table alone (qwen4exp_fp8's
+         * QSA indexer: qsa_work / qsa_block_key / qsa_score / qsa_score_part) */
+        else if (const char* aid = ranks_[0]->program.meta.arch_id; !aid || std::strcmp(aid, "qwen4exp_fp8") != 0)
+            why = "only architecture 'qwen4exp_fp8' is known to address its block keys through the block table alone";
+        else if (unrest && std::atoi(unrest) == 2)
+            why = "RADIANCE_PREFIX_UNREST=2 compares cached blocks' bytes at their ids (Engine::prefix_same_bytes)";
+        if (!why && g < 0) {
+            const KVGroupPlan* d = ranks_[0]->kv.plan(dense);
+            RAD_INFO("lever BKS (RADIANCE_FN4_KVS_BKS=%lld): group '%s' -- %lld tokens cover its whole %lld-token id space, so "
+                     "every block stays on the card (today's path)", (long long)bt, d ? d->name.c_str() : "?", (long long)bt,
+                     (long long)(d ? d->n_blocks * d->block_size : 0));
+        } else {
+            const int64_t bs = gp0 ? gp0->block_size : 0;
+            const int64_t max_ctx = cfg_.max_ctx > 0 ? cfg_.max_ctx : ranks_[0]->program.meta.n_ctx_train;
+            /* one full-length sequence, its draft lookahead included, must fit the slots (a lone prompt must run) */
+            const int64_t one = bs > 0 ? (max_ctx + 2 * (1 + std::max<int64_t>(cfg_.n_spec, 0)) + 2 * bs - 1) / bs + 1 : 0;
+            if (!why && gp0 && gp0->n_slots < std::min<int64_t>(one, gp0->n_blocks))
+                why = "the slots are under one full-length table (--max-model-len): a lone prompt would not fit";
+            std::vector<KVBksRank> io;
+            for (auto& r : ranks_) {
+                if (why) break;
+                const KVGroupPlan* p = r->kv.plan(g);
+                const KVBksHost* h = r->kv.bks_host(g);
+                if (!p || !p->bks || !p->base || p->n_slots != gp0->n_slots || p->n_blocks != gp0->n_blocks ||
+                    p->n_layers != gp0->n_layers || p->bytes_per_block != gp0->bytes_per_block) {
+                    why = "a rank's carve of the group differs from rank 0's";
+                    break;
+                }
+                if (!h || !h->host || h->blocks != p->n_blocks) { why = "a rank has no host copy of the group"; break; }
+                KVBksRank x;
+                x.device = r->device;
+                x.stream = r->ctx.stream();
+                x.dev = static_cast<uint8_t*>(p->base);
+                x.dev_layer_stride = p->layer_stride();
+                x.host = h->host;
+                x.host_layer_stride = h->layer_stride;
+                io.push_back(x);
+            }
+            if (why) {
+                RAD_ERR("lever BKS (RADIANCE_FN4_KVS_BKS=%lld) refused: %s", (long long)bt, why);
+                return RAD_E_INVAL;
+            }
+            /* each card's copy-list queue set up now (an empty list does only that), not at the first reload mid-serving */
+            for (size_t i = 0; i < ranks_.size(); ++i) {
+                RAD_TRY(rad_dev_set(ranks_[i]->device));
+                if (const int st = rad_memcpy_list_async(nullptr, 0, 0u, io[i].stream); st < 0) {
+                    (void)rad_dev_set(ranks_[0]->device);
+                    RAD_ERR("lever BKS (RADIANCE_FN4_KVS_BKS=%lld) refused: rank %d's copy lists -> %s (%s)", (long long)bt,
+                            ranks_[i]->index, rad_strerror(st), rad_dev_last_error());
+                    return RAD_E_INVAL;
+                }
+            }
+            (void)rad_dev_set(ranks_[0]->device);
+            RAD_TRY(kvbks().configure(g, gp0->n_blocks, gp0->n_slots, gp0->n_layers, gp0->layer_bytes_per_block(), bs));
+            kvbks().set_ranks(io);
+            ranks_[0]->kv.set_bks(&kvbks(), g);
+            const KVBksHost* h0 = ranks_[0]->kv.bks_host(g);
+            RAD_INFO("lever BKS (RADIANCE_FN4_KVS_BKS=%lld): group '%s' -- %lld device slots (%lld tokens, %s a card) for its "
+                     "%lld-block id space (%lld tokens; today %s a card); a block a sequence holds is pinned in its slot, one only "
+                     "the prefix cache holds leaves it for the pinned host copy (%s a rank) when a pin needs the slot and is copied "
+                     "back when a hit adopts it (rule A: today's bytes at other addresses)", (long long)bt,
+                     gp0->name.c_str(), (long long)gp0->n_slots, (long long)(gp0->n_slots * bs),
+                     humanb(gp0->n_slots * gp0->bytes_per_block).c_str(), (long long)gp0->n_blocks,
+                     (long long)(gp0->n_blocks * bs), humanb(gp0->n_blocks * gp0->bytes_per_block).c_str(),
+                     humanb(h0 ? h0->bytes : 0).c_str());
+        }
     }
 
     /* ---- the loan: the cache's idle blocks, lent to the expert slab in place -----------------

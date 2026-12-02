@@ -3,6 +3,7 @@
 #include "kvstream/slotc.h"
 
 #include "kvstream/carve.h"
+#include "kvstream/bks.h"
 #include "kvstream/plan.h"
 
 #include <algorithm>
@@ -329,6 +330,8 @@ int64_t KVManager::ceiling(int64_t ctx) const {
          * max_seqs full contexts. A resident pool (nothing streams) is never capped by the budget. */
         if (stream_.windowed(p.index) || kvstream_dense(p, plans_, stream_))
             blocks = std::min(blocks, kv_context_blocks(p.block_size, ctx, max_seqs_));
+        /* lever BKS: a dense-read group's device bytes are its slots' (kvstream_bks_blocks; the id space today) */
+        if (kvstream_dense(p, plans_, stream_)) blocks = kvstream_bks_blocks(p.block_size, blocks);
         need += kv_ceiling_bytes(p, blocks, stream_.resident_blocks(p));
     }
     /* The streamed groups' maps come out of this pool too (kvstream/carve.h). */
@@ -720,6 +723,11 @@ int KVManager::grab_block(int32_t g, int32_t* out) {
      * they do not recall per block. */
     if (free_usable_[(size_t)g] <= 0) (void)grow_for(g, 1);
     if (free_usable_[(size_t)g] <= 0) return RAD_E_FULL;
+    /* lever BKS: a new block is pinned into a slot (callers checked the room: available_blocks) */
+    if (bks_group(g) && bks_room() <= 0) {
+        RAD_ERR("KV group '%s' (lever BKS): a block was asked for with every slot pinned", plans_[(size_t)g].name.c_str());
+        return RAD_E_FULL;
+    }
     while (!fl.empty()) {
         std::pop_heap(fl.begin(), fl.end(), std::greater<int32_t>());
         const int32_t b = fl.back();
@@ -737,6 +745,7 @@ int KVManager::grab_block(int32_t g, int32_t* out) {
         refcount_[(size_t)g][(size_t)b] = 1;
         --free_usable_[(size_t)g];
         note_held(g, b, +1);
+        if (bks_group(g)) (void)bks_note(g, b);
         *out = b;
         return RAD_OK;
     }
@@ -750,7 +759,9 @@ void KVManager::drop_block(int32_t g, int32_t b) {
         if (rc == 2) ++cache_only_[(size_t)g];
         else if (rc == 1) { --cache_only_[(size_t)g]; cached_[(size_t)g][(size_t)b] = 0; }
     }
-    if (--rc != 0) return;
+    --rc;
+    if (bks_group(g)) (void)bks_note(g, b);   /* lever BKS: unpinned (only the cache holds it) or freed */
+    if (rc != 0) return;
     auto& fl = free_blocks_[(size_t)g];
     fl.push_back(b);
     std::push_heap(fl.begin(), fl.end(), std::greater<int32_t>());
@@ -765,6 +776,39 @@ void KVManager::add_ref(size_t g, int32_t b) {
     auto& rc = refcount_[g][(size_t)b];
     if (rc == 1 && cached_[g][(size_t)b]) --cache_only_[g];
     ++rc;
+    if (bks_group((int32_t)g)) (void)bks_note((int32_t)g, b);   /* lever BKS: a sequence's reference pins it */
+}
+
+/* ------------------------------------------------------------------ lever BKS (kvstream/bks.h) */
+
+int KVManager::bks_note(int32_t g, int32_t b) {
+    const int32_t rc = refcount_[(size_t)g][(size_t)b];
+    const int32_t held = rc - (cached_[(size_t)g][(size_t)b] ? 1 : 0);
+    return bks_->note(b, rc, held);
+}
+
+int64_t KVManager::bks_room() const { return bks_ ? bks_->room() : INT64_MAX; }
+
+/* A hit's references: under the lever the blocks still on the card first (pinned where they are), then the others (each takes a
+ * slot, evicting the least recently unpinned), so a pin never evicts a block the same hit pins next. Otherwise today's loop. */
+void KVManager::bks_adopt_refs(int32_t g, const std::vector<int32_t>& blocks) {
+    if (!bks_group(g)) {
+        for (int32_t b : blocks) add_ref((size_t)g, b);
+        return;
+    }
+    std::vector<int32_t> off;
+    for (int32_t b : blocks) {
+        if (bks_->slot_of(b) >= 0) add_ref((size_t)g, b);
+        else off.push_back(b);
+    }
+    for (int32_t b : off) add_ref((size_t)g, b);
+}
+
+int64_t KVManager::bks_unpinned(const std::vector<int32_t>& blocks) const {
+    int64_t n = 0;
+    if (!bks_) return 0;
+    for (int32_t b : blocks) if (b >= 0 && !bks_->pinned(b)) ++n;
+    return n;
 }
 
 /* Maintains held_hist_ (see kv.h). */
@@ -835,7 +879,10 @@ int64_t KVManager::available_blocks(int32_t g) const {
     const KVGroupPlan* p = plan(g);
     if (!p || !p->paged()) return 0;
     const int64_t lent = p->n_blocks - live_blocks(g);
-    return free_blocks(g) + (lent > 0 ? lent : 0);
+    const int64_t avail = free_blocks(g) + (lent > 0 ? lent : 0);
+    /* lever BKS: a new block also takes a slot, of which room() are not pinned */
+    if (bks_group(g)) return std::min<int64_t>(avail, bks_room());
+    return avail;
 }
 
 bool KVManager::lendable(int32_t g) const {
@@ -843,7 +890,7 @@ bool KVManager::lendable(int32_t g) const {
     /* A streamed group never lends: its pool is the ring, and a lent block would leave fewer
      * slots than one launch's selection needs. */
     return p && p->kind == RAD_KV_FULL && p->n_blocks > 0 && p->block_size > 0 &&
-           p->bytes_per_block > 0 && !p->streamed();
+           p->bytes_per_block > 0 && !p->streamed() && !p->bks;   /* lever BKS: its pool is slots, not the ids a loan names */
 }
 
 int64_t KVManager::lent_blocks(size_t i, int64_t tokens) const {
@@ -1001,7 +1048,9 @@ bool KVManager::can_ever_fit(int64_t n_tokens) const {
     for (const auto& p : plans_) {
         /* Both kinds are tested explicitly: the null group at handle 0 is neither and holds no
          * states, so a bare `else` would refuse every sequence. */
-        if (p.paged())         { if (blocks_for(p.index, n_tokens) > p.n_blocks) return false; }
+        if (p.paged())         { if (blocks_for(p.index, n_tokens) > p.n_blocks) return false;
+                                 /* lever BKS: a sequence's blocks are all pinned while it runs */
+                                 if (p.bks && blocks_for(p.index, n_tokens) > p.n_slots) return false; }
         else if (p.stateful()) { if (p.n_states < 1) return false; }
     }
     return true;
@@ -1164,7 +1213,12 @@ int KVManager::rejoin(uint64_t id, int32_t g, const std::vector<int32_t>& whole)
     if (!p || !p->paged()) return RAD_E_INVAL;
     if ((int64_t)whole.size() != s->kept_whole / p->block_size) return RAD_E_INVAL;
     for (int32_t b : whole) if (b < 0 || b >= p->n_blocks) return RAD_E_INVAL;
-    for (int32_t b : whole) add_ref((size_t)g, b);
+    /* lever BKS: as adopt */
+    if (bks_group(g) && bks_unpinned(whole) > bks_room()) {
+        bks_->note_refused();
+        return RAD_E_FULL;
+    }
+    bks_adopt_refs(g, whole);
     std::vector<int32_t>& bt = s->blocks[(size_t)g];
     bt.insert(bt.begin(), whole.begin(), whole.end());
     s->dirty_from[(size_t)g] = 0;
@@ -1349,10 +1403,12 @@ int KVManager::reserve_specific_block(int32_t g, int32_t b) {
      * 0 picks below its own mark, so a refusal here means this rank's loan is deeper. */
     if (b >= live_[(size_t)g]) return RAD_E_STATE;
     if (refcount_[(size_t)g][(size_t)b] != 0) return RAD_E_STATE;
+    if (bks_group(g) && bks_room() <= 0) return RAD_E_FULL;   /* lever BKS: pinned into a slot */
     /* The heap entry is left behind; grab_block skips it. */
     refcount_[(size_t)g][(size_t)b] = 1;
     --free_usable_[(size_t)g];
     note_held(g, b, +1);
+    if (bks_group(g)) (void)bks_note(g, b);
     return RAD_OK;
 }
 
@@ -1366,6 +1422,7 @@ int KVManager::retain_block(int32_t g, int32_t b) {
     }
     add_ref((size_t)g, b);
     cached_[(size_t)g][(size_t)b] = 1;     /* at two or more: shared, so not counted */
+    if (bks_group(g)) (void)bks_note(g, b);   /* lever BKS: the cache's reference pins nothing */
     return RAD_OK;
 }
 
@@ -1375,6 +1432,7 @@ void KVManager::cache_reserved_block(int32_t g, int32_t b) {
     if (refcount_[(size_t)g][(size_t)b] <= 0) return;
     uint8_t& mark = cached_[(size_t)g][(size_t)b];
     if (!mark) { mark = 1; if (refcount_[(size_t)g][(size_t)b] == 1) ++cache_only_[(size_t)g]; }
+    if (bks_group(g)) (void)bks_note(g, b);   /* lever BKS: a reservation handed to the cache is unpinned */
 }
 
 /* Releasing a marked block releases the cache's reference, so the mark goes with it; other
@@ -1576,10 +1634,15 @@ int KVManager::adopt(uint64_t id, int32_t g, const std::vector<int32_t>& blocks,
     if (!s->blocks[(size_t)g].empty()) return RAD_E_STATE;
     if (s->n_tokens != 0 && s->n_tokens != n_tokens) return RAD_E_INVAL;
 
-    for (int32_t b : blocks) {
+    for (int32_t b : blocks)
         if (b < 0 || b >= p->n_blocks) return RAD_E_INVAL;
-        add_ref((size_t)g, b);
+    /* lever BKS: the hit's blocks are pinned (copied back where they left the card); refused before any reference moves when
+     * the slots cannot hold them */
+    if (bks_group(g) && bks_unpinned(blocks) > bks_room()) {
+        bks_->note_refused();
+        return RAD_E_FULL;
     }
+    bks_adopt_refs(g, blocks);
     s->blocks[(size_t)g] = blocks;
     s->dirty_from[(size_t)g] = 0;
     s->n_tokens = n_tokens;

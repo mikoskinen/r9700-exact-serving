@@ -215,6 +215,23 @@ fits the capacity: lever TLR's pieces ride BI5's decode turn only then, and any 
 capacity is refused by the builder. Tests: `kvcst_test` (the byte model and its mutations),
 `sched_test` `lever_cst_...` (the slab and the twin), `runtime_test` `lever_cst_...` (the view).
 
+### 3.5.3 Block keys for the active set only (lever BKS, `RADIANCE_FN4_KVS_BKS`)
+
+The dense-read sibling (`kv_qsa_bkey`, 0.8125 KiB a token a card on Flash-Next) is carved for the
+whole id space today, so it grows with `RADIANCE_FN4_KVS_CTX` like the stage did. With
+`RADIANCE_FN4_KVS_BKS=<tokens>` its device pool backs that many tokens of whole blocks (slots) while
+its id space stays the sibling's, and `core/kvstream/bks.h` keeps a block resident while a sequence
+holds it (pinned: its slot never moves, so a block-table row the card holds stays valid). A block
+only the prefix cache holds keeps its slot until a pin needs one; its bytes then go to the group's
+pinned host copy (laid out like the pool over the id space, each rank its own), and a hit that
+adopts it again copies them back. Rank 0's manager reports every reference change; the builder
+translates the group's table entries and flat slots and issues the queued copies (write-backs, then
+loads) on every rank's compute stream before its upload. The kernels address the group only through
+its block table, so a translated pass reads today's bytes at other addresses. The slots bound the
+group's `available_blocks` and a hit's adopt (refused before any reference moves when the slots
+cannot hold it). Tests: `kvbks_test` (the byte model and its mutations), `sched_test`
+`lever_bks_...` (the slab's translated rows).
+
 ### 3.6 The ABI surface
 
 `RadKVStream` (`abi/rad_runtime.h`) is one group's fixed view: the mirror, the per-layer residency

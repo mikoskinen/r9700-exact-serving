@@ -33,6 +33,16 @@ struct KVStreamStats {
     uint64_t bytes_in = 0;      /* bytes those placements copied from the host mirror */
 };
 
+/* lever BKS (kvstream/bks.h): a dense-read group's pinned host copy, laid out like the pool over the whole id space (the
+ * streamed group's mirror's rule): layer l's row of block id b at host + l * layer_stride + b * (bytes a block a layer). It
+ * holds a block's bytes from the block's write-back on, while the block is off its slot or clean. Each rank its own. */
+struct KVBksHost {
+    uint8_t* host = nullptr;
+    int64_t  blocks = 0;         /* the id space */
+    int64_t  layer_stride = 0;   /* blocks * one layer's block bytes */
+    int64_t  bytes = 0;          /* blocks * every layer's block bytes */
+};
+
 /* Bytes of one streamed group's maps: the residency map (one entry a block, per layer), the
  * ring's reverse map and slot state (per layer), and the shared control block. */
 int64_t kvstream_map_bytes(int64_t blocks, int64_t slots, int64_t layers);
@@ -84,6 +94,10 @@ public:
     /* Free the mirrors; the maps go with the KV pool. Safe twice and after a failed bring-up. */
     void release(MemAllocator& host_alloc);
 
+    /* lever BKS: a dense-read group's host copy (alloc() takes it beside the mirrors, cost() counts it); null when the group
+     * has none (the lever off, or slots covering the id space). */
+    const KVBksHost* bks_host(int32_t group) const;
+
     KVStreamStats stats(const std::vector<KVGroupPlan>& plans) const;
 
     /* Charged by the engine, which reads the resolve's counters where a step has drained. Atomic
@@ -97,6 +111,7 @@ public:
 private:
     std::vector<int64_t> resident_tokens_;   /* by group handle: its pool's depth in tokens */
     std::vector<Map>     maps_;              /* set_map(), by group handle */
+    std::vector<KVBksHost> bks_;             /* lever BKS, by group handle */
     std::atomic<uint64_t> misses_{0};        /* note_traffic() */
     std::atomic<uint64_t> bytes_in_{0};
 };

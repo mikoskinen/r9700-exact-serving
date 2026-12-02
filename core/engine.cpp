@@ -96,7 +96,7 @@ bool kv_test_snapshot(RankT& rank, uint64_t seq, int32_t group, int64_t prefix_t
                       int64_t* first_block_pos, std::vector<int32_t>* logical,
                       std::vector<int32_t>* physical, std::vector<uint8_t>* bytes) {
     const KVGroupPlan* p = rank.kv.plan(group);
-    if (!p || p->zero || !p->paged() || p->kind != RAD_KV_FULL || p->streamed() ||
+    if (!p || p->zero || !p->paged() || p->kind != RAD_KV_FULL || p->streamed() || p->bks ||   /* lever BKS: slots */
         p->n_layers <= 0 || p->block_size <= 0 || !p->base) return false;
     const auto& table = rank.kv.block_table(seq, group);
     const int64_t first_pos = rank.kv.first_block_pos(seq, group);
@@ -201,7 +201,7 @@ void kv_test_prepare(const StepPlan& plan, int step, Ranks& ranks) {
         const int64_t prefix = entry.ctx_len;
         for (int32_t g = 0; g < ranks[0]->kv.n_groups(); ++g) {
             const KVGroupPlan* p = ranks[0]->kv.plan(g);
-            if (!p || p->kind != RAD_KV_FULL || p->zero || p->streamed() ||
+            if (!p || p->kind != RAD_KV_FULL || p->zero || p->streamed() || p->bks ||
                 prefix < p->block_size) continue;
             KVRollbackTestEvidence candidate;
             candidate.report_path = path;
@@ -3143,6 +3143,8 @@ int64_t Engine::prefix_same_bytes(const std::vector<int32_t>& a, const std::vect
             const KVGroupPlan* p = r->kv.plan(cg[k]);
             if (!p) { st = RAD_E_STATE; break; }
             if (p->zero || !p->paged()) continue;    /* no bytes of this group on this rank */
+            /* lever BKS: the group's bytes are at slots, not ids (the lever refuses RADIANCE_PREFIX_UNREST=2 at start) */
+            if (p->bks) { st = RAD_E_STATE; break; }
             const int64_t L = std::max<int64_t>(1, p->n_layers);
             auto bad_id = [&](int32_t x) { return x < 0 || (int64_t)x >= p->n_blocks; };
             if (p->streamed()) {

@@ -11,6 +11,7 @@
 #include "runtime/fn4_switch.h"
 #include "sched/advance_impl.h"
 #include "kvstream/plan.h"
+#include "kvstream/bks.h"
 #include "sched/derive.h"
 #include "server/sink.h"
 
@@ -19169,4 +19170,115 @@ TEST(lever_cst_builds_name_translated_slots_keep_riding_ids_and_the_twin_follows
     bb.fini();
     kvcst() = KVCstState{};
     kvstream_ride_test().store(-1);
+}
+
+/* Qwen KV-capacity step L3, lever BKS (core/kvstream/bks.h): the builder names the lever group's SLOTS in its block-table rows
+ * and flat slots (read back from the slab: the fakes copy synchronously), where today's names ids; a shared prefix block is one
+ * slot; a row the next build restages only partly keeps the slots it holds (a pinned block never moves) and its new entry is
+ * a slot too; a table naming a block that is not pinned fails the build (never an id read as a slot). The byte model of the
+ * residency and its copies is kvbks_test. */
+TEST(lever_bks_builds_name_the_group_s_slots_in_tables_and_flat_slots) {
+    struct Off { ~Off() { kvbks().reset(); } } off;
+    Fixture f;
+    f.build();
+    ChunkGeometry geo;
+    CHECK_OK(chunk_geometry_resolve(f.prog, f.cfg, &geo));
+    KVGeom kvg = KVGeom::of(f.prog.kv_groups);
+    for (size_t i = 0; i < kvg.g.size(); ++i) {
+        const int64_t w = f.kv.state_index_width((int32_t)i);
+        if (w > 0) kvg.g[i].sidx_width = w;
+    }
+    alignas(16) static char pool0[0x200];
+    const int64_t BS = 16;
+    KVBks& k = kvbks();
+    k.reset();
+    REQUIRE_EQ(k.configure(0, f.kv.total_blocks(0), 200, 1, 64, BS), RAD_OK);
+    BatchBuilder bb;
+    std::vector<BatchBuilder::RankIO> rio;
+    rio.push_back({ 0, nullptr, &f.prog, pool0 });
+    CHECK_OK(bb.init(f.prog, f.cfg, geo, kvg, rio));
+    for (uint64_t id = 1; id <= 4; ++id) CHECK_OK(f.kv.add_sequence(id));
+    CHECK_OK(f.kv.ensure(1, 100));
+    CHECK_OK(f.kv.ensure(2, 200));
+    CHECK_OK(f.kv.ensure(3, 64));
+    {
+        const std::vector<int32_t>& t2 = f.kv.block_table(2, 0);
+        CHECK_OK(f.kv.adopt(4, 0, std::vector<int32_t>(t2.begin(), t2.begin() + 2), 2 * BS));
+        CHECK_OK(f.kv.ensure(4, 60));
+    }
+    /* rank 0's manager would report these pins; 37 other blocks take the low slots first, so no slot equals its id */
+    const int32_t top = (int32_t)f.kv.total_blocks(0) - 1;
+    for (int32_t d = 0; d < 37; ++d) CHECK_OK(k.note(top - d, 1, 1));
+    for (uint64_t s = 1; s <= 4; ++s)
+        for (int32_t id : f.kv.block_table(s, 0)) CHECK_OK(k.note(id, 1, 1));
+    auto entry = [&](uint64_t seq, int card, int32_t ctx, int32_t n, bool prefill) {
+        StepEntry e;
+        e.seq = seq; e.card = card; e.ctx_len = ctx; e.n_tokens = n; e.is_prefill = prefill;
+        return e;
+    };
+    int64_t moved = 0;
+    auto check_row = [&](const RadBatch* b, int64_t row, uint64_t seq, int64_t tok0, int32_t ctx, int32_t n) {
+        const int64_t pitch = b->kv[0].block_table_pitch;
+        const int32_t* T = b->kv[0].block_table;
+        const std::vector<int32_t>& tab = f.kv.block_table(seq, 0);
+        for (int64_t j = 0; j < pitch; ++j) {
+            if (j < (int64_t)tab.size()) {
+                CHECK_EQ(T[row * pitch + j], k.slot_of(tab[(size_t)j]));
+                moved += T[row * pitch + j] != tab[(size_t)j];
+            } else {
+                CHECK_EQ(T[row * pitch + j], -1);
+            }
+        }
+        for (int32_t q = 0; q < n; ++q) {
+            const int64_t pos = ctx + q;
+            CHECK_EQ(b->kv[0].slot_mapping[tok0 + q], (int32_t)(k.slot_of(tab[(size_t)(pos / BS)]) * BS + pos % BS));
+        }
+    };
+    /* (A) a prefill step of 2 and 4 (4 shares 2's first two blocks) beside 1's decode */
+    {
+        StepPlan p;
+        p.reset();
+        p.phase = RAD_PHASE_MIXED;
+        p.e.push_back(entry(1, 0, 99, 1, false));
+        p.e.push_back(entry(2, 1, 180, 20, true));
+        p.e.push_back(entry(4, 2, 40, 20, true));
+        p.n_tok = 41; p.n_seq_decode = 1; p.n_tok_decode = 1;
+        const RadBatch* b = bb.build(p, f.kv, 0);
+        REQUIRE(b != nullptr);
+        check_row(b, 0, 1, 0, 99, 1);
+        check_row(b, 1, 2, 1, 180, 20);
+        check_row(b, 2, 4, 21, 40, 20);
+        const int64_t pitch = b->kv[0].block_table_pitch;
+        CHECK_EQ(b->kv[0].block_table[pitch], b->kv[0].block_table[2 * pitch]);   /* the shared block: one slot */
+        CHECK(moved > 0);
+        CHECK(!k.queued());   /* fresh pins copy nothing */
+    }
+    /* (B) the same rows again, 2 one block longer: the builder restages its new entry only; every entry is its slot */
+    {
+        CHECK_OK(f.kv.ensure(2, 220));
+        CHECK_OK(k.note(f.kv.block_table(2, 0).back(), 1, 1));
+        StepPlan p;
+        p.reset();
+        p.phase = RAD_PHASE_MIXED;
+        p.e.push_back(entry(1, 0, 100, 1, false));
+        p.e.push_back(entry(2, 1, 200, 20, true));
+        p.e.push_back(entry(4, 2, 59, 1, false));
+        p.n_tok = 22; p.n_seq_decode = 1; p.n_tok_decode = 1;
+        const RadBatch* b = bb.build(p, f.kv, 1);
+        REQUIRE(b != nullptr);
+        check_row(b, 0, 1, 0, 100, 1);
+        check_row(b, 1, 2, 1, 200, 20);
+        check_row(b, 2, 4, 21, 59, 1);
+    }
+    /* (C) a table naming a block that is not pinned (3's second block, unpinned as when only the cache holds it): refused */
+    {
+        CHECK_OK(k.note(f.kv.block_table(3, 0)[1], 1, 0));
+        StepPlan p;
+        p.reset();
+        p.phase = RAD_PHASE_PREFILL;
+        p.e.push_back(entry(3, 0, 48, 16, true));
+        p.n_tok = 16;
+        CHECK(bb.build(p, f.kv, 2) == nullptr);
+    }
+    bb.fini();
 }

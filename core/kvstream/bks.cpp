@@ -1,0 +1,286 @@
+/* bks.cpp -- see bks.h, which states the residency rules and why a translated table reads today's bytes. */
+#include "kvstream/bks.h"
+
+#include "rad_internal.h"
+
+#include <algorithm>
+#include <functional>
+
+namespace rad {
+
+KVBks& kvbks() {
+    static KVBks b;
+    return b;
+}
+
+std::atomic<int>& KVBks::test_mutation() {
+    static std::atomic<int> m{0};
+    return m;
+}
+
+int KVBks::configure(int32_t group, int64_t n_ids, int64_t n_slots, int64_t n_layers, int64_t layer_bytes,
+                     int64_t block_size) {
+    if (group < 0 || n_ids <= 0 || n_slots <= 0 || n_slots > n_ids || n_ids > INT32_MAX || n_layers <= 0 ||
+        layer_bytes <= 0 || block_size <= 0)
+        return RAD_E_INVAL;
+    group_ = group;
+    n_ids_ = n_ids; n_slots_ = n_slots; n_layers_ = n_layers; lbb_ = layer_bytes; bs_ = block_size;
+    slot_.assign((size_t)n_ids, -1);
+    st_.assign((size_t)n_ids, 0);
+    id_.assign((size_t)n_slots, -1);
+    free_.resize((size_t)n_slots);
+    for (int64_t s = 0; s < n_slots; ++s) free_[(size_t)s] = (int32_t)s;   /* ascending: a valid min-heap */
+    prev_.assign((size_t)n_slots, -1);
+    next_.assign((size_t)n_slots, -1);
+    in_lru_.assign((size_t)n_slots, 0);
+    head_ = tail_ = -1;
+    pinned_ = 0;
+    wb_.clear(); ld_.clear();
+    stats_ = Stats{};
+    stamp_.assign((size_t)n_slots, 0u);
+    cur_ = 0;
+    return RAD_OK;
+}
+
+void KVBks::reset() {
+    *this = KVBks{};
+}
+
+void KVBks::lru_push(int32_t s) {
+    if (in_lru_[(size_t)s]) return;
+    in_lru_[(size_t)s] = 1;
+    prev_[(size_t)s] = tail_;
+    next_[(size_t)s] = -1;
+    if (tail_ >= 0) next_[(size_t)tail_] = s; else head_ = s;
+    tail_ = s;
+}
+
+void KVBks::lru_drop(int32_t s) {
+    if (!in_lru_[(size_t)s]) return;
+    in_lru_[(size_t)s] = 0;
+    const int32_t p = prev_[(size_t)s], n = next_[(size_t)s];
+    if (p >= 0) next_[(size_t)p] = n; else head_ = n;
+    if (n >= 0) prev_[(size_t)n] = p; else tail_ = p;
+    prev_[(size_t)s] = next_[(size_t)s] = -1;
+}
+
+int32_t KVBks::take_slot() {
+    if (!free_.empty()) {
+        std::pop_heap(free_.begin(), free_.end(), std::greater<int32_t>());
+        const int32_t t = free_.back();
+        free_.pop_back();
+        return t;
+    }
+    if (head_ < 0) return -1;
+    const int mut = test_mutation().load(std::memory_order_relaxed);
+    const int32_t t = head_;
+    lru_drop(t);
+    const int32_t v = id_[(size_t)t];
+    if (v >= 0) {
+        uint8_t& fv = st_[(size_t)v];
+        /* the evicted block's bytes go to its host row unless the row already holds them (it was loaded from there: a whole
+         * cached block is never written again) */
+        if (!(fv & kClean)) {
+            if (mut != 2) wb_.emplace_back(t, v);
+            fv |= kClean;
+            ++stats_.writebacks;
+        } else {
+            ++stats_.clean_evictions;
+        }
+        if (fv & kPinned) {   /* only under mutation 3 */
+            fv &= (uint8_t)~kPinned;
+            --pinned_;
+        }
+        slot_[(size_t)v] = -1;
+        ++stats_.evictions;
+    }
+    id_[(size_t)t] = -1;
+    return t;
+}
+
+int KVBks::note(int32_t id, int32_t rc, int32_t held) {
+    if (group_ < 0) return RAD_OK;
+    if (id < 0 || (int64_t)id >= n_ids_) return RAD_E_INVAL;
+    const int mut = test_mutation().load(std::memory_order_relaxed);
+    uint8_t& f = st_[(size_t)id];
+    const int32_t s = slot_[(size_t)id];
+    if (rc <= 0) {
+        /* freed: its slot back, nothing copied (no one reads the block again) */
+        if (s >= 0) {
+            lru_drop(s);
+            if (f & kPinned) --pinned_;
+            id_[(size_t)s] = -1;
+            slot_[(size_t)id] = -1;
+            free_.push_back(s);
+            std::push_heap(free_.begin(), free_.end(), std::greater<int32_t>());
+            ++stats_.frees;
+        }
+        f = mut == 5 ? (uint8_t)(f & kClean) : (uint8_t)0;
+        return RAD_OK;
+    }
+    const bool fresh = !(f & kLive);
+    f |= kLive;
+    if (held > 0) {
+        if (f & kPinned) return RAD_OK;
+        if (s >= 0) {
+            /* resident and evictable: pinned where it is */
+            if (mut != 3) lru_drop(s);
+            f |= kPinned;
+            ++pinned_;
+            ++stats_.pins;
+            stats_.max_pinned = std::max(stats_.max_pinned, pinned_);
+            return RAD_OK;
+        }
+        if (pinned_ >= n_slots_) {
+            ++stats_.full;
+            RAD_ERR("lever BKS: block %d of KV group %d must be pinned and all %lld slots are pinned -- the room check "
+                    "(KVManager available_blocks / adopt) let it through: an engine bug", (int)id, (int)group_,
+                    (long long)n_slots_);
+            return RAD_E_FULL;
+        }
+        const int32_t t = take_slot();
+        if (t < 0) {
+            ++stats_.full;
+            RAD_ERR("lever BKS: no slot for block %d of KV group %d with %lld of %lld pinned", (int)id, (int)group_,
+                    (long long)pinned_, (long long)n_slots_);
+            return RAD_E_FULL;
+        }
+        slot_[(size_t)id] = t;
+        id_[(size_t)t] = id;
+        if (!fresh) {
+            /* a live block off the card: its bytes are in its host row since its write-back */
+            if (!(f & kClean))
+                RAD_ERR("lever BKS: block %d of KV group %d left its slot without its bytes in the host copy: an engine bug",
+                        (int)id, (int)group_);
+            if (mut != 1) ld_.emplace_back(id, t);
+            ++stats_.loads;
+        } else {
+            /* handed out fresh: its sequence writes it before anything reads it, and its host row is stale */
+            f &= mut == 5 ? (uint8_t)0xff : (uint8_t)~kClean;
+            ++stats_.fresh;
+        }
+        f |= kPinned;
+        ++pinned_;
+        ++stats_.pins;
+        stats_.max_pinned = std::max(stats_.max_pinned, pinned_);
+        return RAD_OK;
+    }
+    /* only the prefix cache holds it: evictable, least recently unpinned first */
+    if (s >= 0) {
+        if (f & kPinned) {
+            f &= (uint8_t)~kPinned;
+            --pinned_;
+        }
+        lru_push(s);
+    }
+    return RAD_OK;
+}
+
+bool KVBks::translate_row(int32_t* w, int64_t n) const {
+    for (int64_t k = 0; k < n; ++k) {
+        const int32_t id = w[k];
+        if (id < 0) continue;
+        if ((int64_t)id >= n_ids_) return false;
+        const int32_t s = slot_[(size_t)id];
+        if (s < 0 || !(st_[(size_t)id] & kPinned)) return false;
+        w[k] = s;
+    }
+    return true;
+}
+
+int32_t KVBks::translate_flat(int32_t flat) const {
+    if (flat < 0) return flat;
+    const int64_t id = (int64_t)flat / bs_, off = (int64_t)flat % bs_;
+    if (id >= n_ids_) return -2;
+    const int32_t s = slot_[(size_t)id];
+    if (s < 0) return -2;
+    return (int32_t)((int64_t)s * bs_ + off);
+}
+
+void KVBks::lists(const KVBksRank& r, std::vector<RadCopySeg>* wb, std::vector<RadCopySeg>* ld) const {
+    wb->clear();
+    ld->clear();
+    /* write-backs: runs of consecutive (slot, id), one segment a layer a run */
+    for (size_t i = 0; i < wb_.size();) {
+        size_t j = i + 1;
+        while (j < wb_.size() && wb_[j].first == wb_[j - 1].first + 1 && wb_[j].second == wb_[j - 1].second + 1) ++j;
+        const int64_t n = (int64_t)(j - i);
+        for (int64_t l = 0; l < n_layers_; ++l)
+            wb->push_back(RadCopySeg{ r.dev + l * r.dev_layer_stride + (int64_t)wb_[i].first * lbb_,
+                                      r.host + l * r.host_layer_stride + (int64_t)wb_[i].second * lbb_, n * lbb_ });
+        i = j;
+    }
+    /* loads: those still current (the block is still at that slot), once a slot */
+    if (++cur_ == 0) {
+        std::fill(stamp_.begin(), stamp_.end(), 0u);
+        cur_ = 1;
+    }
+    std::vector<std::pair<int32_t, int32_t>> cur;
+    cur.reserve(ld_.size());
+    for (const auto& x : ld_) {
+        if (slot_[(size_t)x.first] != x.second || stamp_[(size_t)x.second] == cur_) continue;
+        stamp_[(size_t)x.second] = cur_;
+        cur.push_back(x);
+    }
+    for (size_t i = 0; i < cur.size();) {
+        size_t j = i + 1;
+        while (j < cur.size() && cur[j].first == cur[j - 1].first + 1 && cur[j].second == cur[j - 1].second + 1) ++j;
+        const int64_t n = (int64_t)(j - i);
+        for (int64_t l = 0; l < n_layers_; ++l)
+            ld->push_back(RadCopySeg{ r.host + l * r.host_layer_stride + (int64_t)cur[i].first * lbb_,
+                                      r.dev + l * r.dev_layer_stride + (int64_t)cur[i].second * lbb_, n * lbb_ });
+        i = j;
+    }
+}
+
+void KVBks::clear_queue() {
+    wb_.clear();
+    ld_.clear();
+}
+
+int KVBks::issue() {
+    if (group_ < 0 || !queued()) return RAD_OK;
+    const bool loads_first = test_mutation().load(std::memory_order_relaxed) == 4;
+    std::vector<RadCopySeg> wb, ld;
+    int64_t nwb = 0, nld = 0;
+    for (const KVBksRank& r : ranks_) {
+        lists(r, &wb, &ld);
+        nwb = (int64_t)wb.size();
+        nld = (int64_t)ld.size();
+        const std::vector<RadCopySeg>& a = loads_first ? ld : wb;
+        const std::vector<RadCopySeg>& b = loads_first ? wb : ld;
+        if (!a.empty()) {
+            const int st = rad_memcpy_list_async(a.data(), (int)a.size(), 0u, r.stream);
+            if (st < 0) {
+                RAD_ERR("lever BKS: rank on card %d: the %s copy list (%zu segments) -> %s", r.device,
+                        loads_first ? "load" : "write-back", a.size(), rad_strerror(st));
+                return st;
+            }
+        }
+        if (!b.empty()) {
+            const int st = rad_memcpy_list_async(b.data(), (int)b.size(), 0u, r.stream);
+            if (st < 0) {
+                RAD_ERR("lever BKS: rank on card %d: the %s copy list (%zu segments) -> %s", r.device,
+                        loads_first ? "write-back" : "load", b.size(), rad_strerror(st));
+                return st;
+            }
+        }
+    }
+    ++stats_.issues;
+    stats_.wb_segs += nwb;
+    stats_.ld_segs += nld;
+    stats_.max_wb = std::max<int64_t>(stats_.max_wb, (int64_t)wb_.size());
+    stats_.max_ld = std::max<int64_t>(stats_.max_ld, (int64_t)ld_.size());
+    if (stats_.issues == 1 || stats_.issues % 256 == 0)
+        RAD_INFO("lever BKS: %lld copy builds: %lld blocks loaded back (%lld segments a rank), %lld written back (%lld "
+                 "segments), %lld evictions of which %lld clean, %lld fresh pins; most pinned %lld of %lld slots, most "
+                 "loaded / written back in one build %lld / %lld; %lld hits refused for room, %lld pins with no slot",
+                 (long long)stats_.issues, (long long)stats_.loads, (long long)stats_.ld_segs, (long long)stats_.writebacks,
+                 (long long)stats_.wb_segs, (long long)stats_.evictions, (long long)stats_.clean_evictions,
+                 (long long)stats_.fresh, (long long)stats_.max_pinned, (long long)n_slots_, (long long)stats_.max_ld,
+                 (long long)stats_.max_wb, (long long)stats_.refused, (long long)stats_.full);
+    clear_queue();
+    return RAD_OK;
+}
+
+}  /* namespace rad */

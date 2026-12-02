@@ -32,6 +32,8 @@
 
 namespace rad {
 
+class KVBks;   /* kvstream/bks.h: lever BKS's residency of a dense-read group's blocks */
+
 /* ------------------------------------------------------------------ group sizing */
 /* Layer bundling compared with vLLM. vLLM splits a hybrid model's layers into equal-sized groups
  * and pads each bundle to a multiple of that size with real memory: on a 48 linear / 16 full /
@@ -148,6 +150,10 @@ struct KVGroupPlan {
     /* rad_kv_group_dense_read: read over the whole history every step, so it cannot stream; while a
      * sibling streams its carve is a floor of max_seqs full contexts (kvstream/carve.h). */
     bool        dense_read = false;
+    /* Qwen KV-capacity step L3, lever BKS (kvstream/plan.h kvstream_bks_tokens, kvstream/bks.h): a dense-read group whose
+     * device pool backs `n_slots` of its `n_blocks` ids; a held block is resident at a slot the batch's block table names.
+     * Not streamed(): no ring, maps, stage or mirror view of the streamed kind. Set by carve() (kvstream_apply). */
+    bool        bks = false;
     /* rad_kv_group_replicated: every rank holds the same bytes, so a tier slot carries this
      * group once, in a window at its front that rank 0 writes and every rank reads
      * (TierExec::slot_layout). The pool is carved as for any group. */
@@ -172,7 +178,7 @@ struct KVGroupPlan {
      * `n_blocks`. */
     int64_t     pool_blocks() const { return n_slots > 0 ? n_slots : n_blocks; }
     /* The pool holds fewer blocks than the group addresses; a residency map says which. */
-    bool        streamed() const { return paged() && n_slots > 0 && n_slots < n_blocks; }
+    bool        streamed() const { return paged() && !bks && n_slots > 0 && n_slots < n_blocks; }
 
     /* The pool is layer-major, as the ABI requires: a RAD_OPK_KV operand carries the layer as its
      * offset and resolves to `base + layer * layer_stride` (RadOperand in rad_runtime.h,
@@ -711,6 +717,23 @@ private:
     bool slot_hook_ = false;
 public:
     void set_slot_hook(bool on) { slot_hook_ = on; }
+    /* Qwen KV-capacity step L3, lever BKS (kvstream/bks.h): this manager hands out the ids every rank uses (rank 0's), so it
+     * reports every reference change of the lever's group to `b` (null: off). The room b leaves bounds what the group can
+     * hand out (available_blocks, can_ever_fit) and what a hit can adopt. */
+    void set_bks(KVBks* b, int32_t group) { bks_ = b; bks_g_ = b ? group : -1; }
+    /* the group's host copy on this rank (kvstream/mirror.h KVBksHost); null when the group has none */
+    const KVBksHost* bks_host(int32_t group) const { return stream_.bks_host(group); }
+private:
+    KVBks*  bks_ = nullptr;
+    int32_t bks_g_ = -1;
+    bool bks_group(int32_t g) const { return bks_ && g == bks_g_; }
+    /* the block's references reported to the lever (refcount, and those not the cache's mark) */
+    int  bks_note(int32_t g, int32_t b);
+    /* the lever's room for a pin; and how many of `blocks` are not pinned now (a hit's adopt pins them) */
+    int64_t bks_room() const;
+    int64_t bks_unpinned(const std::vector<int32_t>& blocks) const;
+    /* adopt / rejoin's references: under the lever, the blocks on the card first */
+    void bks_adopt_refs(int32_t g, const std::vector<int32_t>& blocks);
 private:
     /* Increments a held block's refcount and keeps the cache-only count in step. */
     void add_ref(size_t g, int32_t b);
