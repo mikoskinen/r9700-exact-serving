@@ -698,6 +698,42 @@ struct HeatFixture {
 
 }  /* namespace */
 
+/* qwen-amd decode lane (02.12.2026): the expert prefetch's start condition (Engine bringup: xp_open only when
+ * Mover::pool_read_units() > 0). A tiered plan that pools experts reads them from the pinned pool: the count is the plan's
+ * host-tier units. The same model with room for every expert has pinned pools (the class pools are made at load) but reads
+ * nothing from them: the count is 0 -- the served streamed-KV case, where the prefetch had nothing to copy. CONTROL: the naive
+ * criterion "a unit holds a pool slot" is nonzero there (a resident unit keeps its host copy), so it would open the prefetch. */
+TEST(xpf_pool_read_units_is_the_prefetch_start_condition) {
+    auto naive = [](const Plan& p) { int64_t n = 0; for (const MoveUnit& mu : p.units) n += mu.tier == Tier::HostPinned; return n; };
+    {
+        HeatFixture hf(8, 7);
+        Mover m;
+        MoverConfig mc;
+        CHECK_OK(m.init(hf.f.prog, hf.plan, mc));
+        uint64_t lo[16], hi[16], st[16];
+        const int n = m.pool_ranges(lo, hi, st, 16);
+        const int64_t pr = m.pool_read_units(), want = naive(hf.plan);
+        std::printf("  tiered (7 MiB of VRAM): %d pinned pool(s), %lld unit(s) read from them, plan host-tier units %lld\n", n,
+                    (long long)pr, (long long)want);
+        CHECK(n > 0);
+        CHECK(pr > 0);
+        CHECK_EQ(pr, want);
+    }
+    {
+        HeatFixture hf(8, 64);
+        Mover m;
+        MoverConfig mc;
+        CHECK_OK(m.init(hf.f.prog, hf.plan, mc));
+        uint64_t lo[16], hi[16], st[16];
+        const int n = m.pool_ranges(lo, hi, st, 16);
+        int64_t pooled = 0;
+        for (int32_t u = 0; u < (int32_t)hf.plan.units.size(); ++u) pooled += m.unit_pool_slot_for_test(u) >= 0;
+        std::printf("  resident (64 MiB of VRAM): %d pinned pool(s), %lld unit(s) read from them; CONTROL units holding a pool slot %lld\n",
+                    n, (long long)m.pool_read_units(), (long long)pooled);
+        CHECK_EQ(m.pool_read_units(), (int64_t)0);
+    }
+}
+
 TEST(heat_promotes_a_hot_pooled_expert) {
     HeatFixture hf;
     HeatEngine h;

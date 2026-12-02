@@ -5488,7 +5488,15 @@ int Engine::start() {
             RAD_TRY(rad_dev_set(r->device));
             uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];
             const int n = r->mover.pool_ranges(lo, hi, st, kXpMaxPools);
-            if (n > 0) r->ctx.xp_open(lo, hi, st, n);
+            /* qwen-amd decode lane (02.12.2026, GO-D13 / D14): only where some unit is read from those pools. The served streamed-KV
+             * form has pinned pools with every expert VRAM-resident; the prefetch then copies nothing useful while its predictor rides
+             * every routed layer and the compute stream waits for it (decode c1 29.5 -> 14.2 ms with it off). RADIANCE_XPREFETCH=0
+             * stays the switch; this is the start condition. */
+            const int64_t pr = n > 0 ? r->mover.pool_read_units() : 0;
+            if (n > 0 && pr > 0) r->ctx.xp_open(lo, hi, st, n);
+            else if (n > 0 && r->index == 0)
+                RAD_INFO("rank %d: expert prefetch off: %d pinned pool(s) but no unit is read from them (every expert VRAM-resident)",
+                         r->index, n);
         }
     /* Lever XR (ds41-etp-xr): every rank's pinned host pools, to the kernel plugins that place by them (exl3r4d's
      * gate_up map form reads them only under the fn4 switch exl3_xr; 0, the default, runs as before). The pools are

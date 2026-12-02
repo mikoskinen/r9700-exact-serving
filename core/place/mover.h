@@ -603,6 +603,16 @@ public:
     /* Whether idle ticks keep the turnover slots filled; the engine holds them through a prompt
      * and the few steps after it (Engine::tiering_dispatch). */
     void hold_turnover(bool held) { hold_turnover_ = held; }
+    /* qwen-amd decode lane (02.12.2026): the units a GEMM reads from a pinned pool right now -- on the host tier with a pool slot
+     * and no slab slot. The next-layer expert prefetch copies only such units; with none (every expert VRAM-resident: the whole
+     * plane fits its budgeted slots, so nothing is ever demoted) it has nothing to do, and the engine does not open it. */
+    int64_t unit_pool_slot_for_test(int32_t u) const { return u >= 0 && (size_t)u < unit_.size() ? unit_[(size_t)u].pool_slot : -1; }
+    int64_t pool_read_units() const {
+        int64_t n = 0;
+        for (const UnitState& us : unit_)
+            n += (us.tier == Tier::HostPinned && us.pool_slot >= 0 && us.slab_slot < 0) ? 1 : 0;
+        return n;
+    }
     /* Each class's pinned pool as the card addresses it: [lo, hi) and the unit stride. At most `max`. */
     int pool_ranges(uint64_t* lo, uint64_t* hi, uint64_t* stride, int max) const {
         int n = 0;
