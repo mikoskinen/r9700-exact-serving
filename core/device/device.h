@@ -40,6 +40,38 @@ extern "C" void rad_dev_host_wrote(void);
  * its batch's phase / n_seq / n_tok) or closes (begin 0); in every Nth window each dispatch the thread issues on card 0 (not
  * played from a tape) is timestamped. A no-op elsewhere and unset. */
 extern "C" void rad_dev_stamp_live(int begin, int phase, int n_seq, int n_tok);
+/* qwen-mem profiling kit GO22 (RADIANCE_HOST_TL=1 on the AQL backend): a point event on the calling thread's host timeline --
+ * a kind (below), two ints and a 64-bit argument -- stamped in the system timestamp domain in ns (the AQL stamps' clock); lines
+ * into RADIANCE_HOST_TL_OUT (default <RADIANCE_AQL_STAMP_OUT>.host.csv). rad_dev_htl_on: whether RADIANCE_HOST_TL is set (read
+ * once). A no-op elsewhere and unset. Timing only. */
+enum : int {
+    RAD_HTL_ENG_PHASE  = 1,    /* the step thread's phase_mark: a = phase (PH_*: the phase that ENDS here), b = step */
+    RAD_HTL_ENG_REL_B  = 2,    /* the step thread arrives at the release barrier (a = 0 fresh issue, 1 issued ahead; b = step) */
+    RAD_HTL_ENG_REL_E  = 3,    /* ... and is through it (the ranks are released) */
+    RAD_HTL_ENG_JOIN_B = 4,    /* the step thread arrives at the join barrier (waits for the ranks' issue) */
+    RAD_HTL_ENG_JOIN_E = 5,    /* ... and is through it */
+    RAD_HTL_ENG_AHEAD_B = 6,   /* issue_ahead (the next step's pass issued before this step's readback): b = step */
+    RAD_HTL_ENG_AHEAD_E = 7,
+    RAD_HTL_ENG_FIN_B  = 8,    /* finish_step (collect = the device wait, commit, the drafter's finish): b = step */
+    RAD_HTL_ENG_FIN_E  = 9,
+    RAD_HTL_ENG_DRAFT_B = 10,  /* the drafter's passes issued behind the step (issue_serial / block_drafter): b = step */
+    RAD_HTL_ENG_DRAFT_E = 11,
+    RAD_HTL_ENG_STEP   = 12,   /* a planned step: a = phase (RAD_PHASE_*), b = step, c = n_tok | n_seq << 32 */
+    RAD_HTL_RK_PARK    = 20,   /* a rank thread arrives at a barrier: a = rank, b = 0 the release wait, 1 the join */
+    RAD_HTL_RK_WAKE    = 21,   /* ... and is through it */
+    RAD_HTL_RK_ISSUE_B = 22,   /* a rank thread's run_step (it issues the pass): a = rank, b = step, c = n_tok | draft_pass << 32 */
+    RAD_HTL_RK_ISSUE_E = 23,
+    RAD_HTL_RK_BWAIT_B = 24,   /* a rank thread waits for the sampler's host staging (build_cv): a = rank, b = step */
+    RAD_HTL_RK_BWAIT_E = 25,
+    RAD_HTL_RK_SMP_B   = 26,   /* a rank thread issues the sampler chain: a = rank, b = step */
+    RAD_HTL_RK_SMP_E   = 27,
+    RAD_HTL_HW_ENTER   = 30,   /* the backend's host wait blocks (the signal not yet 0): c = the signal handle's low bits */
+    RAD_HTL_HW_WAKE    = 31,   /* ... and wakes */
+    RAD_HTL_COPY       = 40,   /* a copy issued as a blit kernel: a = card, b = kind (16 + : 2-D, 32 + : ranges) + src loc * 4 + dst loc
+                                * (0 this card, 1 a peer, 2 pinned host, 3 pageable), c = bytes (ranges in card memory: -1 - n) */
+};
+extern "C" void rad_dev_htl(int kind, int a, int b, long long c);
+extern "C" int  rad_dev_htl_on(void);
 /* qwen-amd decode-fusion lane fix TC-a (02.12.2026): rad_memcpy_async + rad_event_record(e, s) where the record RIDES on the copy's own
  * dispatch (its completion signal at system release scope) instead of a barrier packet of its own -- GO-F2: the tok_end_ record's
  * barrier with a system release held the next dispatch ~27 us at every decode load. The same ordering: the copy's packet keeps its
@@ -394,6 +426,9 @@ struct DeviceBackend {
     /* qwen-amd decode-fusion lane fix TC-a: see rad_memcpy_async_rec (last, so the positional initializers leave it null). Null
      * on a backend without it: the wrapper then copies and records as two calls. */
     int     (*memcpy_rec)(void* dst, const void* src, int64_t bytes, RadStream s, RadEvent e);
+    /* qwen-mem profiling kit GO22: see rad_dev_htl (last, so the positional initializers leave it null). Null on a backend
+     * without it: the wrapper is then a no-op. */
+    void    (*htl)(int kind, int a, int b, long long c);
 };
 
 

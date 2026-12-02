@@ -91,6 +91,9 @@ void         live_note(hsa_signal_t h, bool own, uint32_t queue, uint64_t kernel
                        uint64_t issue_ns);
 void         live_miss();
 uint64_t     live_sys_ns();
+/* qwen-mem profiling kit GO22 (RADIANCE_HOST_TL=1): the host timeline's point events, defined with the stamps */
+bool         htl_on();
+void         htl_note(int kind, int a, int b, int64_t c);
 }
 
 namespace aql {
@@ -1638,6 +1641,10 @@ uint64_t& seen_age(uint32_t ev) {
 
 int host_wait(hsa_signal_t sig) {
     if (hsa_signal_load_scacquire(sig) != 0) {
+        /* qwen-mem profiling kit GO22 (RADIANCE_HOST_TL): the thread blocks here (HW_ENTER) and wakes (HW_WAKE, after the loop) */
+        const bool htl = htl_on();
+        if (htl) htl_note(RAD_HTL_HW_ENTER, -1, 1, (int64_t)(sig.handle & 0x7fffffffffffull));
+        struct HtlWake { bool on; uint64_t h; ~HtlWake() { if (on) htl_note(RAD_HTL_HW_WAKE, -1, 1, (int64_t)(h & 0x7fffffffffffull)); } } htl_wake{ htl, sig.handle };
         if (!interrupts(sig)) {
             device_set_error("a host wait on a signal that raises no interrupt");
             return RAD_E_DEVICE;
@@ -2578,6 +2585,14 @@ struct Stamps {
     /* Qwen loop round 91 (RADIANCE_AQL_STAMP_RANKS=1): every rank's own card; card c > 0 into <STAMP_OUT>.c<c>.live.csv /
      * .c<c>.passes.csv (lout_c the drain thread's, pout_c under mu, as lout / pout) */
     bool         ranks = false;
+    /* qwen-mem profiling kit GO22 (RADIANCE_AQL_STAMP_ALLCARDS=1, with RADIANCE_AQL_STAMP=N): every card's played passes, each card
+     * counting its own (card c > 0: passes_c / tape_c / play_c, into <STAMP_OUT>.c<c>.csv = out_c, the format of card 0's file) */
+    bool         allcards = false;
+    uint64_t     passes_c[kStampCards] = {};
+    const Tape*  tape_c[kStampCards] = {};
+    uint32_t     play_c[kStampCards] = {};
+    FILE*        out_c[kStampCards] = {};
+    bool         out_c_failed[kStampCards] = {};
     FILE*        lout_c[kStampCards] = {};
     bool         lout_c_failed[kStampCards] = {};
     FILE*        pout_c[kStampCards] = {};
@@ -2636,6 +2651,12 @@ Stamps& stamps() {
             if (x->every)
                 RAD_WARN("device: RADIANCE_AQL_STAMP times every dispatch of one pass in %d on card 0, "
                          "into %s", x->every, x->path.c_str());
+            const char* ac = std::getenv("RADIANCE_AQL_STAMP_ALLCARDS");   /* qwen-mem profiling kit GO22 */
+            x->allcards = x->every && ac && std::atoi(ac) > 0;
+            if (x->allcards)
+                RAD_WARN("device: RADIANCE_AQL_STAMP_ALLCARDS=1 (qwen-mem profiling kit GO22) -- EVERY card's played passes are "
+                         "stamped (one in %d of each card's own), card c > 0 into %s.c<c>.csv (card 0's file as before); pool %zu "
+                         "signals, drain thread on", x->every, x->path.c_str(), kStampSignals * 4);
             const char* sc = std::getenv("RADIANCE_AQL_STAMP_SCOPE");   /* Qwen loop round 62: before the drain thread */
             x->scope = sc && std::atoi(sc) > 0;
             if (x->scope)
@@ -2644,7 +2665,7 @@ Stamps& stamps() {
                          "reason (f forced, l lap, e host epoch)");
             /* tp8 loop D43: the reading off the plays' thread (the thread never calls stamps(): it is given x) */
             const char* d = std::getenv("RADIANCE_AQL_STAMP_DRAIN");
-            x->drain_th = (d && std::atoi(d) > 0) || x->ranks;   /* Qwen loop round 91: RANKS reads off every rank's thread */
+            x->drain_th = (d && std::atoi(d) > 0) || x->ranks || x->allcards;   /* Qwen loop round 91: RANKS reads off every rank's thread */
             if (x->drain_th) {
                 x->th = std::thread(stamps_drain_loop, x);
                 RAD_WARN("device: RADIANCE_AQL_STAMP_DRAIN=1 -- a thread of its own reads the stamps' signals and writes the "
@@ -2675,9 +2696,9 @@ bool stamps_file(Stamps& st) {
 }
 
 /* A line's end: play and records, + Qwen loop round 62's scope columns under RADIANCE_AQL_STAMP_SCOPE. */
-void stamps_line_end(const Stamps& st, const StampRow& w) {
-    if (st.scope) std::fprintf(st.out, ",%u,%u,%d,%d,%c\n", w.play, w.records, (int)w.acq, (int)w.rel, w.why);
-    else std::fprintf(st.out, ",%u,%u\n", w.play, w.records);
+void stamps_line_end(const Stamps& st, const StampRow& w, FILE* of) {   /* qwen-mem profiling kit GO22: card c's file too */
+    if (st.scope) std::fprintf(of, ",%u,%u,%d,%d,%c\n", w.play, w.records, (int)w.acq, (int)w.rel, w.why);
+    else std::fprintf(of, ",%u,%u\n", w.play, w.records);
 }
 
 const std::string& stamps_kernel(Stamps& st, uint64_t obj) {
@@ -2749,8 +2770,35 @@ void stamps_lflush(Stamps& st) {   /* Qwen loop round 91: card 0's live file and
 
 /* The agent whose clock a row's times are read through: an issued row's own card under RANKS (round 91), else card 0. */
 hsa_agent_t stamps_agent(const StampRow& w) {
-    const size_t c = w.live && w.card > 0 && (size_t)w.card < G().dev.size() ? (size_t)w.card : 0;
+    /* qwen-mem profiling kit GO22: a played row's card is 0 unless ALLCARDS stamped it on card c */
+    const size_t c = w.card > 0 && (size_t)w.card < G().dev.size() ? (size_t)w.card : 0;
     return G().dev[c].agent;
+}
+
+/* qwen-mem profiling kit GO22 (ALLCARDS): card c > 0's played file <STAMP_OUT>.c<c>.csv, opened as out is (the drain thread's alone) */
+FILE* stamps_file_c(Stamps& st, int c) {
+    if (c <= 0 || c >= kStampCards) return nullptr;
+    if (st.out_c[c]) return st.out_c[c];
+    if (st.out_c_failed[c]) return nullptr;
+    const std::string p = fmt("%s.c%d.csv", st.path.c_str(), c);
+    FILE* f = std::fopen(p.c_str(), "a");
+    if (!f) {
+        st.out_c_failed[c] = true;
+        RAD_WARN("device: RADIANCE_AQL_STAMP_ALLCARDS: %s cannot be opened (%s); card %d's played times are dropped", p.c_str(),
+                 std::strerror(errno), c);
+        return nullptr;
+    }
+    std::fseek(f, 0, SEEK_END);
+    if (std::ftell(f) == 0)
+        std::fputs(st.scope ? "pass,seq,queue,kernel,ordered,chained,start_ns,end_ns,play,records,acq,rel,why\n"
+                            : "pass,seq,queue,kernel,ordered,chained,start_ns,end_ns,play,records\n", f);
+    st.out_c[c] = f;
+    return f;
+}
+void stamps_pflush(Stamps& st) {   /* card 0's played file and every card's (GO22) */
+    if (st.out) std::fflush(st.out);
+    for (int c = 1; c < kStampCards; ++c)
+        if (st.out_c[c]) std::fflush(st.out_c[c]);
 }
 
 /* One finished row's line: a played dispatch's into `out` (the format as before), an issued one's (round 72) into `lout`
@@ -2765,12 +2813,19 @@ int stamps_write(Stamps& st, const StampRow& w, bool timed, const hsa_amd_profil
         else std::fputs(",\n", lf);
         return 2;
     }
-    if (!stamps_file(st)) return 0;
-    std::fprintf(st.out, "%" PRIu64 ",%d,%u,%s,%d,%d,", w.pass, w.seq, w.queue,
+    FILE* of = nullptr;
+    if (w.card > 0) {   /* qwen-mem profiling kit GO22 (ALLCARDS): card c's played row into its own file */
+        of = stamps_file_c(st, w.card);
+    } else {
+        if (!stamps_file(st)) return 0;
+        of = st.out;
+    }
+    if (!of) return 0;
+    std::fprintf(of, "%" PRIu64 ",%d,%u,%s,%d,%d,", w.pass, w.seq, w.queue,
                  stamps_kernel(st, w.kernel).c_str(), (int)w.ordered, (int)w.chained);
-    if (timed) std::fprintf(st.out, "%" PRIu64 ",%" PRIu64, stamps_ns(t.start), stamps_ns(t.end));
-    else std::fputc(',', st.out);
-    stamps_line_end(st, w);
+    if (timed) std::fprintf(of, "%" PRIu64 ",%" PRIu64, stamps_ns(t.start), stamps_ns(t.end));
+    else std::fputc(',', of);
+    stamps_line_end(st, w, of);
     return 1;
 }
 
@@ -2795,7 +2850,7 @@ void stamps_read(Stamps& st, bool wait) {
         wrote = wrote || f == 1;
         lwrote = lwrote || f == 2;
     }
-    if (wrote) std::fflush(st.out);
+    if (wrote) stamps_pflush(st);
     if (lwrote) stamps_lflush(st);
 }
 
@@ -2841,7 +2896,7 @@ void stamps_drain_loop(Stamps* sp) {
         }
         for (const StampRow& w : got)
             if (!w.own) stamp_hold(w.h, false);
-        if (wrote) std::fflush(st.out);
+        if (wrote) stamps_pflush(st);
         if (lwrote) stamps_lflush(st);
     }
 }
@@ -2864,6 +2919,9 @@ void stamps_at_exit() {
     st.pout = nullptr;
     st.pout_failed = true;
     for (int c = 1; c < kStampCards; ++c) {   /* Qwen loop round 91 (RANKS) */
+        if (st.out_c[c]) std::fclose(st.out_c[c]);   /* qwen-mem profiling kit GO22 (ALLCARDS) */
+        st.out_c[c] = nullptr;
+        st.out_c_failed[c] = true;
         if (st.lout_c[c]) std::fclose(st.lout_c[c]);
         st.lout_c[c] = nullptr;
         st.lout_c_failed[c] = true;
@@ -2874,13 +2932,133 @@ void stamps_at_exit() {
 }
 
 /* Qwen loop round 91 (RANKS): the signal pool's size (4x under RANKS: four cards' windows draw from one pool). */
-size_t stamps_cap(const Stamps& st) { return st.ranks ? kStampSignals * 4 : kStampSignals; }
+size_t stamps_cap(const Stamps& st) { return st.ranks || st.allcards ? kStampSignals * 4 : kStampSignals; }
 
 /* ---- Qwen loop round 72 (RADIANCE_AQL_STAMP_LIVE): the issuing side. */
 uint64_t live_sys_ns() {
     uint64_t t = 0;
     hsa_system_get_info(HSA_SYSTEM_INFO_TIMESTAMP, &t);
     return stamps_ns(t);
+}
+
+/* ---- qwen-mem profiling kit GO22 (RADIANCE_HOST_TL=1, measurement only): the host timeline. The engine's step thread and
+ * rank threads (engine.cpp, through rad_dev_htl) and this backend's own host waits (host_wait) and copy issues note point
+ * events -- a kind (RAD_HTL_*, device.h), two ints, one 64-bit argument -- stamped in the system timestamp domain in ns (the
+ * AQL stamps' clock), into a thread-local block handed to the profiling writer thread when 512 events or 20 ms old. Lines go to
+ * RADIANCE_HOST_TL_OUT (default <RADIANCE_AQL_STAMP_OUT>.host.csv, else /tmp/radiance-htl-<pid>.csv):  t_ns,tid,kind,a,b,c
+ * Timing only; unset: no event, no thread. The profiling writer also drains RADIANCE_AQL_STAMP_DMA's rings (dts_drain). */
+struct HtlEv { uint64_t t; int32_t tid, kind, a, b; int64_t c; };
+struct HtlState {
+    std::mutex mu;
+    std::vector<std::vector<HtlEv>> full;
+    FILE* f = nullptr;
+    bool f_tried = false;
+};
+std::string htl_path() {
+    const char* o = std::getenv("RADIANCE_HOST_TL_OUT");
+    if (o && *o) return o;
+    const char* s = std::getenv("RADIANCE_AQL_STAMP_OUT");
+    return s && *s ? fmt("%s.host.csv", s) : fmt("/tmp/radiance-htl-%d.csv", (int)getpid());
+}
+bool htl_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_HOST_TL");
+        const bool v = e && *e && std::atoi(e) > 0;
+        if (v)
+            RAD_WARN("device: RADIANCE_HOST_TL=1 (qwen-mem profiling kit GO22) -- the host timeline: the step / rank threads' phases, "
+                     "barriers and issue windows, every host wait (enter / wake) and every issued copy's bytes, on the AQL stamps' "
+                     "clock, into %s", htl_path().c_str());
+        return v;
+    }();
+    return on;
+}
+HtlState& htl_state() { static HtlState* h = new HtlState(); return *h; }
+void prof_writer_start();
+struct HtlLocal {
+    std::vector<HtlEv> ev;
+    uint64_t t_push = 0;
+    int32_t tid = 0;
+    void push() {
+        if (ev.empty()) return;
+        HtlState& h = htl_state();
+        std::lock_guard<std::mutex> lk(h.mu);
+        h.full.emplace_back(std::move(ev));
+        ev = std::vector<HtlEv>();
+        ev.reserve(512);
+    }
+    ~HtlLocal() { push(); }
+};
+thread_local HtlLocal t_htl;
+void htl_note(int kind, int a, int b, int64_t c) {
+    if (!htl_on() || !G().ts_freq) return;
+    const uint64_t t = live_sys_ns();
+    HtlLocal& L = t_htl;
+    if (!L.tid) {
+        L.tid = (int32_t)syscall(SYS_gettid);
+        L.ev.reserve(512);
+        L.t_push = t;
+        prof_writer_start();
+    }
+    L.ev.push_back(HtlEv{ t, L.tid, kind, a, b, c });
+    if (L.ev.size() >= 512 || t - L.t_push > 20000000ull) {
+        L.push();
+        L.t_push = t;
+    }
+}
+bool htl_write() {
+    HtlState& h = htl_state();
+    std::vector<std::vector<HtlEv>> got;
+    {
+        std::lock_guard<std::mutex> lk(h.mu);
+        got.swap(h.full);
+    }
+    if (got.empty()) return false;
+    if (!h.f && !h.f_tried) {
+        h.f_tried = true;
+        h.f = std::fopen(htl_path().c_str(), "a");
+        if (!h.f) RAD_WARN("device: RADIANCE_HOST_TL: %s cannot be opened (%s); the events are dropped", htl_path().c_str(), std::strerror(errno));
+        else {
+            std::fseek(h.f, 0, SEEK_END);
+            if (std::ftell(h.f) == 0) std::fputs("t_ns,tid,kind,a,b,c\n", h.f);
+        }
+    }
+    if (!h.f) return true;
+    for (const auto& v : got)
+        for (const HtlEv& e : v)
+            std::fprintf(h.f, "%" PRIu64 ",%d,%d,%d,%d,%" PRId64 "\n", e.t, e.tid, e.kind, e.a, e.b, e.c);
+    std::fflush(h.f);
+    return true;
+}
+bool dts_drain();
+/* The profiling writer: one thread for the host timeline's blocks and the DMA stamps' rings, every ~2 ms. */
+struct ProfW { std::mutex m; std::thread th; std::atomic<bool> stop{ false }; bool started = false; };
+ProfW& profw() { static ProfW* w = new ProfW(); return *w; }
+void prof_writer_loop() {
+    ProfW& w = profw();
+    while (!w.stop.load(std::memory_order_acquire)) {
+        bool any = dts_drain();
+        any = htl_write() || any;
+        if (!any) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+}
+void prof_at_exit() {
+    ProfW& w = profw();
+    if (w.th.joinable()) {
+        w.stop.store(true, std::memory_order_release);
+        w.th.join();
+    }
+    (void)dts_drain();   /* the exiting thread's own block was handed over by its thread_local's destructor */
+    (void)htl_write();
+    HtlState& h = htl_state();
+    if (h.f) std::fflush(h.f);
+}
+void prof_writer_start() {
+    ProfW& w = profw();
+    std::lock_guard<std::mutex> lk(w.m);
+    if (w.started) return;
+    w.started = true;
+    w.th = std::thread(prof_writer_loop);
+    std::atexit(prof_at_exit);
 }
 
 /* Unset RANKS: card 0's thread, card 0 only (t_live.card stays 0). Under RANKS (round 91) a window's card is the first card
@@ -2939,6 +3117,9 @@ void live_note(hsa_signal_t h, bool own, uint32_t queue, uint64_t kernel, bool o
     std::lock_guard<std::mutex> lk(st.mu);
     st.rows.push_back(w);
 }
+
+/* qwen-mem profiling kit GO22: rad_dev_htl (RADIANCE_HOST_TL) */
+void a_htl(int kind, int a, int b, long long c) { htl_note(kind, a, b, (int64_t)c); }
 
 /* rad_dev_stamp_live: a step window of the calling thread opens (begin 1: phase / n_seq / n_tok of its batch) or closes
  * (begin 0: its line in the passes file). Every Nth window is stamped. */
@@ -3005,20 +3186,27 @@ struct StampRun {
     uint64_t pass = 0;
     uint32_t play = 0;
     uint32_t records = 0;
+    int      card = 0;   /* qwen-mem profiling kit GO22 (ALLCARDS): the card the tape plays on */
     std::vector<hsa_signal_t> sig;
     size_t   used = 0;
     std::vector<StampRow> rows;
 
     void begin(const Tape* t, int from, int to) {
         Stamps& st = stamps();
-        if (!st.every || from >= to || t->rec[(size_t)from].s->ord != 0) return;
+        if (!st.every || from >= to) return;
+        /* qwen-mem profiling kit GO22 (ALLCARDS): card c > 0's tapes too, each card counting its own passes; unset: card 0 only */
+        const int ord = t->rec[(size_t)from].s->ord;
+        if (ord != 0 && !(st.allcards && ord > 0 && ord < kStampCards)) return;
         std::lock_guard<std::mutex> lk(st.mu);
         if (!st.drain_th) stamps_read(st, false);   /* tp8 loop D43: with the drain thread, the thread reads them */
+        uint64_t& passes = ord ? st.passes_c[ord] : st.passes;
+        const Tape*& tape = ord ? st.tape_c[ord] : st.tape;
+        uint32_t& plays = ord ? st.play_c[ord] : st.play;
         if (from == 0) {
-            st.tape = ++st.passes % (uint64_t)st.every == 0 ? t : nullptr;
-            st.play = 0;
+            tape = ++passes % (uint64_t)st.every == 0 ? t : nullptr;
+            plays = 0;
         }
-        if (!st.tape || st.tape != t) return;
+        if (!tape || tape != t) return;
         size_t n = 0;
         for (int i = from; i < to; ++i) n += t->rec[(size_t)i].kind == kTapeDispatch;
         while (sig.size() < n) {
@@ -3026,7 +3214,7 @@ struct StampRun {
             if (!st.free.empty()) {
                 h = st.free.back();
                 st.free.pop_back();
-            } else if (st.made < kStampSignals &&
+            } else if (st.made < stamps_cap(st) &&
                        hsa_amd_signal_create(1, 0, nullptr, HSA_AMD_SIGNAL_AMD_GPU_ONLY, &h) ==
                            HSA_STATUS_SUCCESS) {
                 ++st.made;
@@ -3037,17 +3225,18 @@ struct StampRun {
             sig.push_back(h);
         }
         if (sig.size() < n) {
-            st.tape = nullptr;
+            tape = nullptr;
             if (!st.full_told) {
                 st.full_told = true;
                 RAD_WARN("device: RADIANCE_AQL_STAMP: %zu signals are in flight, pass %" PRIu64
-                         " and any pass that finds them so are stamped in part", st.made, st.passes);
+                         " and any pass that finds them so are stamped in part", st.made, passes);
             }
         }
         on = true;
-        pass = st.passes;
-        play = st.play++;
+        pass = passes;
+        play = plays++;
         records = (uint32_t)t->rec.size();
+        card = ord;
     }
     PlayStamp* take(PlayStamp& ps) {
         if (!on || used == sig.size()) return nullptr;
@@ -3072,6 +3261,7 @@ struct StampRun {
         w.records = records;
         w.pass = pass;
         w.kernel = r.pkt.kernel_object;
+        w.card = card;   /* qwen-mem profiling kit GO22 (ALLCARDS) */
         rows.push_back(w);
     }
     void end() {
@@ -3269,6 +3459,7 @@ int a_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream rs) {
     const void* gs = nullptr;
     const Loc ld = locate(dst, s, &gd);
     const Loc ls = locate(src, s, &gs);
+    if (htl_on()) htl_note(RAD_HTL_COPY, s->ord, (int)ls * 4 + (int)ld, bytes);   /* qwen-mem profiling kit GO22 */
     if (ld == kPageable || ls == kPageable)
         return pageable_copy(s, ld == kPageable ? dst : (void*)gd, ld,
                              ls == kPageable ? src : gs, ls, bytes);
@@ -3295,6 +3486,7 @@ int a_memcpy_2d_async(void* dst, int64_t dpitch, const void* src, int64_t spitch
     }
     const uint8_t fence = (ls != kDevLocal ? kFenceAcquireSystem : 0) |
                           (ld != kDevLocal ? kFenceReleaseSystem : 0);
+    if (htl_on()) htl_note(RAD_HTL_COPY, s->ord, 16 + (int)ls * 4 + (int)ld, width * height);   /* qwen-mem profiling kit GO22 (2-D) */
     set_next_fence(fence);
     const int rc = rad_aql_blit_copy2d((void*)gd, (uint64_t)dpitch, gs, (uint64_t)spitch,
                                        (uint64_t)width, (uint64_t)height, s);
@@ -3329,6 +3521,12 @@ int a_memcpy_ranges_async(void* dst, const void* src, int64_t prefix, const RadC
                          "the card reaches, and both bases 16-byte aligned", dst, src,
                          (const void*)ranges);
         return RAD_E_UNSUPPORTED;
+    }
+    if (htl_on()) {   /* qwen-mem profiling kit GO22: the range list's bytes when the host can read it (else -1 - n) */
+        int64_t b = prefix;
+        if (lr == kHost) for (int i = 0; i < n; ++i) b += ranges[i].bytes;
+        else if (n > 0) b = -1 - (int64_t)n;
+        htl_note(RAD_HTL_COPY, s->ord, 32 + (int)ls * 4 + (int)ld, b);
     }
     set_next_fence((ls != kDevLocal || lr != kDevLocal ? kFenceAcquireSystem : 0) |
                    (ld != kDevLocal ? kFenceReleaseSystem : 0));
@@ -3421,6 +3619,7 @@ struct DmaQueue {
     uint32_t            lists = 0;               /* lists handed over; list k ends at ends[k % kDmaEnds] */
     uint64_t            seen = 0;                /* the most the room check has known read, under the lock */
     std::unique_ptr<uint64_t[]> ends;
+    struct DmaTs*       ts = nullptr;            /* qwen-mem profiling kit GO22 (RADIANCE_AQL_STAMP_DMA): null = off */
 };
 constexpr uint32_t kDmaEnds = 4096;
 DmaQueue g_dma[kMaxDevices];
@@ -3623,6 +3822,10 @@ inline uint64_t sig_value_addr(const Sig* g) {
     return (uint64_t)g->h.handle + offsetof(amd_signal_t, value);
 }
 
+/* qwen-mem profiling kit GO22 (RADIANCE_AQL_STAMP_DMA): defined with a_xp_list */
+bool dts_declared();
+DmaTs* dts_open(int ord, int kind, DmaQueue* q);
+
 /* The card's queue, opened on first use; null (after one warning) if the driver refuses. */
 DmaQueue* dma_queue(int ord) {
     if (ord < 0 || ord >= kMaxDevices || ord >= (int)G().dev.size()) return nullptr;
@@ -3646,6 +3849,7 @@ DmaQueue* dma_queue(int ord) {
                 q.fin = (volatile uint32_t*)(uintptr_t)sig_value_addr(f);
             }
         }
+        if (q.ok && dts_declared()) q.ts = dts_open(ord, 0, &q);   /* qwen-mem profiling kit GO22 */
         if (q.ok)
             RAD_INFO("device: card %d copy lists go to DMA engine 0 on a queue of this process's own "
                      "(%.1f ms to open)", ord,
@@ -3723,6 +3927,7 @@ DmaQueue* xp_queue(int ord) {
             q.ends.reset(new uint64_t[kDmaEnds]());
             q.ok = dma_open(ord, &q, &why, 1, false);
             if (q.ok) q.fin = (volatile uint32_t*)(uintptr_t)sig_value_addr(g);
+            if (q.ok && dts_declared()) q.ts = dts_open(ord, 1, &q);   /* qwen-mem profiling kit GO22 */
         } else {
             why = "no signal could be made for its lists' numbers";
         }
@@ -3864,6 +4069,162 @@ int64_t a_gate_room(RadStream rs) {
     return std::max<int64_t>(0, std::min(cap, lap));
 }
 
+/* ---- qwen-mem profiling kit GO22 (RADIANCE_AQL_STAMP_DMA=1, measurement only): the DMA lane's and the expert prefetch's
+ * own timelines. Their copies are SDMA packets, not kernels, so no dispatch stamp shows them. Each list carries three SDMA
+ * TIMESTAMP packets (op 13, sub-op 2 GET_GLOBAL_TIMESTAMP): reach (before its first POLL: its turn on the engine), start (after
+ * the POLL / the first gate: the copies may begin), end (after the last COPY). The stamps land in a host-pool ring a queue, a
+ * record a list; the profiling writer converts them through the card's agent to the system timestamp domain in ns, less the
+ * engine counter's offset (calibrated once on the fresh queue: 64 lone stamps bracketed by host time; libr4d-prof's xeon proof
+ * found the counter ~8.9 ms ahead of the dispatch stamps after the agent's conversion) and writes a line a list into
+ * <RADIANCE_AQL_STAMP_OUT>.dma.csv (default /tmp/radiance-dma-<pid>.csv):
+ *   card,queue,list,nseg,bytes,h2d,d2h,d2d,submit_ns,reach_ns,start_ns,end_ns,drops   (queue 0 the lane, 1 the prefetch)
+ * and the calibration into <...>.dma.cal. The copies, polls, fences and their order are today's. Unset: no packet, no ring. */
+constexpr uint32_t kSdmaTimestamp = 13u | (2u << 8);   /* TIMESTAMP, sub-op GET_GLOBAL_TIMESTAMP */
+constexpr int kDtsRecs = 4096, kDtsN = 3, kDtsWords = 4, kDtsCal = 64;
+struct DtsMeta { uint32_t list = 0; int nseg = 0; uint64_t bytes = 0, h2d = 0, d2h = 0, d2d = 0, submit_ns = 0; bool bad = false; };
+struct DmaTs {
+    int ord = 0, kind = 0;
+    uint64_t* host = nullptr;                    /* (kDtsRecs * kDtsN + kDtsCal) * kDtsWords words in the host pool */
+    DtsMeta* meta = nullptr;
+    std::atomic<uint8_t>* state = nullptr;       /* 0 free, 1 being written, 2 submitted */
+    std::atomic<uint64_t> head{ 0 };
+    uint64_t tail = 0;
+    std::atomic<uint64_t> drops{ 0 };
+    bool cal_ok = false;
+    int cal_n = 0;
+    long long cal_bracket = -1, cal_off = 0;
+};
+bool dts_declared() {
+    static const bool on = [] { const char* e = std::getenv("RADIANCE_AQL_STAMP_DMA"); return e && *e && std::atoi(e) > 0; }();
+    return on;
+}
+std::string dts_path(const char* ext) {
+    const char* o = std::getenv("RADIANCE_AQL_STAMP_OUT");
+    return o && *o ? fmt("%s.%s", o, ext) : fmt("/tmp/radiance-dma-%d.%s", (int)getpid(), ext);
+}
+struct DtsAll { std::mutex m; std::vector<DmaTs*> rings; FILE* f = nullptr; bool f_tried = false; };
+DtsAll& dts_all() { static DtsAll* a = new DtsAll(); return *a; }
+void prof_writer_start();
+uint64_t dts_conv(DmaTs* r, uint64_t tick, bool raw) {   /* a GPU tick -> system ns (less the calibrated offset unless raw); 0 = none */
+    if (!tick || !G().ts_freq) return 0;
+    uint64_t sys = 0;
+    if (hsa_amd_profiling_convert_tick_to_system_domain(G().dev[(size_t)r->ord].agent, tick, &sys) != HSA_STATUS_SUCCESS) return 0;
+    const uint64_t ns = (uint64_t)((unsigned __int128)sys * 1000000000u / G().ts_freq);
+    return raw || !r->cal_ok ? ns : (uint64_t)((long long)ns - r->cal_off);
+}
+int dts_put_ts(DmaQueue* q, const uint64_t* addr) {
+    const uint64_t a = (uint64_t)(uintptr_t)addr;
+    const uint32_t p[3] = { kSdmaTimestamp, (uint32_t)a, (uint32_t)(a >> 32) };
+    return dma_put(q, p, 3);
+}
+/* A fresh queue's ring (queue lock not needed: the queue is not handed out yet), calibrated on the idle engine. */
+DmaTs* dts_open(int ord, int kind, DmaQueue* q) {
+    const size_t bytes = ((size_t)kDtsRecs * kDtsN + kDtsCal) * kDtsWords * sizeof(uint64_t);
+    void* p = nullptr;
+    if (hsa_amd_memory_pool_allocate(G().host_fine, bytes, 0, &p) != HSA_STATUS_SUCCESS ||
+        hsa_amd_agents_allow_access(1, &G().dev[(size_t)ord].agent, nullptr, p) != HSA_STATUS_SUCCESS) {
+        if (p) (void)hsa_amd_memory_pool_free(p);
+        RAD_WARN("device: RADIANCE_AQL_STAMP_DMA: card %d: no host ring for the %s queue's stamps", ord, kind ? "prefetch" : "lane");
+        return nullptr;
+    }
+    DmaTs* r = new DmaTs();
+    r->ord = ord; r->kind = kind;
+    r->host = (uint64_t*)p;
+    std::memset(r->host, 0, bytes);
+    r->meta = new DtsMeta[kDtsRecs];
+    r->state = new std::atomic<uint8_t>[kDtsRecs];
+    for (int i = 0; i < kDtsRecs; ++i) r->state[i].store(0, std::memory_order_relaxed);
+    uint64_t* cal = r->host + (size_t)kDtsRecs * kDtsN * kDtsWords;
+    for (int i = 0; i < kDtsCal; ++i) {
+        uint64_t* w = cal + (size_t)i * kDtsWords;
+        __atomic_store_n(w, 0ull, __ATOMIC_RELEASE);
+        const uint64_t h0 = live_sys_ns();
+        {
+            std::lock_guard<std::mutex> lk(q->mu);
+            if (dts_put_ts(q, w) != RAD_OK) break;
+            dma_kick(q);
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        while (__atomic_load_n(w, __ATOMIC_ACQUIRE) == 0 && std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(50)) _mm_pause();
+        const uint64_t h1 = live_sys_ns();
+        const uint64_t s = dts_conv(r, __atomic_load_n(w, __ATOMIC_ACQUIRE), true);
+        if (!s || !h0 || !h1) continue;
+        ++r->cal_n;
+        const long long br = (long long)(h1 - h0);
+        if (r->cal_bracket < 0 || br < r->cal_bracket) { r->cal_bracket = br; r->cal_off = (long long)s - (long long)(h0 + (h1 - h0) / 2); }
+    }
+    r->cal_ok = r->cal_n > 0;
+    if (FILE* f = std::fopen(dts_path("dma.cal").c_str(), "a")) {
+        std::fprintf(f, "card,queue,samples,bracket_ns,offset_ns\n%d,%d,%d,%lld,%lld\n", ord, kind, r->cal_n, r->cal_bracket, r->cal_off);
+        std::fclose(f);
+    }
+    RAD_WARN("device: RADIANCE_AQL_STAMP_DMA=1 (qwen-mem profiling kit GO22): card %d's %s queue stamps every list (reach / start / "
+             "end) into %s; its engine clock calibrated: %d of %d samples, bracket %.1f us, offset %+.3f ms%s", ord,
+             kind ? "prefetch" : "lane", dts_path("dma.csv").c_str(), r->cal_n, kDtsCal, r->cal_bracket / 1000.0, r->cal_off / 1e6,
+             r->cal_ok ? "" : " -- NOT CALIBRATED");
+    {
+        DtsAll& a = dts_all();
+        std::lock_guard<std::mutex> lk(a.m);
+        a.rings.push_back(r);
+    }
+    prof_writer_start();
+    return r;
+}
+int dts_take(DmaTs* r) {
+    const uint64_t h = r->head.load(std::memory_order_relaxed);
+    const size_t j = (size_t)(h % kDtsRecs);
+    uint8_t want = 0;
+    if (!r->state[j].compare_exchange_strong(want, 1, std::memory_order_acq_rel)) { r->drops.fetch_add(1, std::memory_order_relaxed); return -1; }
+    r->meta[j] = DtsMeta{};
+    return (int)j;
+}
+void dts_commit(DmaTs* r, int j, uint32_t list, bool bad) {
+    r->meta[j].list = list;
+    r->meta[j].bad = bad;
+    r->meta[j].submit_ns = live_sys_ns();
+    r->state[j].store(2, std::memory_order_release);
+    r->head.fetch_add(1, std::memory_order_acq_rel);
+}
+/* every ring's finished lists in order (the profiling writer's) */
+bool dts_drain() {
+    DtsAll& a = dts_all();
+    std::lock_guard<std::mutex> lk(a.m);
+    bool wrote = false;
+    for (DmaTs* r : a.rings) {
+        const uint64_t hd = r->head.load(std::memory_order_acquire);
+        while (r->tail < hd) {
+            const size_t j = (size_t)(r->tail % kDtsRecs);
+            if (r->state[j].load(std::memory_order_acquire) != 2) break;
+            uint64_t* st = r->host + j * (size_t)kDtsN * kDtsWords;
+            const DtsMeta& m = r->meta[j];
+            const uint64_t t0 = __atomic_load_n(&st[0], __ATOMIC_ACQUIRE), t1 = __atomic_load_n(&st[kDtsWords], __ATOMIC_ACQUIRE),
+                           t2 = __atomic_load_n(&st[2 * kDtsWords], __ATOMIC_ACQUIRE);
+            if (!m.bad && (!t0 || !t1 || !t2)) break;
+            if (!m.bad) {
+                if (!a.f && !a.f_tried) {
+                    a.f_tried = true;
+                    a.f = std::fopen(dts_path("dma.csv").c_str(), "a");
+                    if (a.f) {
+                        std::fseek(a.f, 0, SEEK_END);
+                        if (std::ftell(a.f) == 0) std::fputs("card,queue,list,nseg,bytes,h2d,d2h,d2d,submit_ns,reach_ns,start_ns,end_ns,drops\n", a.f);
+                    }
+                }
+                if (a.f) {
+                    std::fprintf(a.f, "%d,%d,%u,%d,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
+                                 r->ord, r->kind, m.list, m.nseg, m.bytes, m.h2d, m.d2h, m.d2d, m.submit_ns, dts_conv(r, t0, false),
+                                 dts_conv(r, t1, false), dts_conv(r, t2, false), (uint64_t)r->drops.load(std::memory_order_relaxed));
+                    wrote = true;
+                }
+            }
+            std::memset(st, 0, (size_t)kDtsN * kDtsWords * sizeof(uint64_t));
+            r->state[j].store(0, std::memory_order_release);
+            ++r->tail;
+        }
+    }
+    if (wrote) std::fflush(a.f);
+    return wrote;
+}
+
 /* Waits for the mark, then for the card's link gate if a collective has ever held it (under TP
  * the all-reduce shares the link and the step waits on it, not on these copies), copies, writes
  * `done`, then the list's number. RAD_XP_NO_YIELD skips the gate (rad_xp_list). */
@@ -3875,7 +4236,17 @@ int a_xp_list(int ord, void* mark, int n, const uint64_t* src, const uint64_t* d
     DmaQueue* lane = dma_queue_open(ord);
     std::lock_guard<std::mutex> lk(dq->mu);
     int rc = RAD_OK;
-    if (in) {
+    /* qwen-mem profiling kit GO22 (RADIANCE_AQL_STAMP_DMA): this list's record, -1 = not stamped */
+    DmaTs* dts = dq->ts;
+    const int drec = dts ? dts_take(dts) : -1;
+    uint64_t* dtsp = drec >= 0 ? dts->host + (size_t)drec * kDtsN * kDtsWords : nullptr;
+    if (dtsp) {
+        DtsMeta& m = dts->meta[drec];
+        m.nseg = n;
+        for (int i = 0; i < n; ++i) { m.bytes += bytes[i]; m.h2d += bytes[i]; }   /* the prefetch moves host experts to the card */
+        rc = dts_put_ts(dq, dtsp);
+    }
+    if (in && rc == RAD_OK) {
         const uint64_t ia = sig_value_addr(in);
         const uint32_t poll[6] = { kSdmaPoll | (3u << 28) /* equal */ | (1u << 31) /* memory */,
                                    (uint32_t)ia, (uint32_t)(ia >> 32), 0u, 0xffffffffu,
@@ -3899,6 +4270,7 @@ int a_xp_list(int ord, void* mark, int n, const uint64_t* src, const uint64_t* d
                                    10u /* interval */ | (0xfffu << 16) /* retry forever */ };
         rc = dma_put(dq, gate, 6);
     }
+    if (dtsp && rc == RAD_OK) rc = dts_put_ts(dq, dtsp + kDtsWords);
     for (int i = 0; rc == RAD_OK && i < n; ++i)
         for (uint64_t o = 0; rc == RAD_OK && o < bytes[i]; o += kSdmaMaxCopy) {
             const uint64_t len = std::min(kSdmaMaxCopy, bytes[i] - o);
@@ -3907,6 +4279,7 @@ int a_xp_list(int ord, void* mark, int n, const uint64_t* src, const uint64_t* d
                                      (uint32_t)da, (uint32_t)(da >> 32) };
             rc = dma_put(dq, cp, 7);
         }
+    if (dtsp && rc == RAD_OK) rc = dts_put_ts(dq, dtsp + 2 * kDtsWords);
     if (rc == RAD_OK && done) {
         const uint64_t a = (uint64_t)(uintptr_t)done;
         const uint32_t fence[4] = { kSdmaFence | (3u << 16) /* uncached */, (uint32_t)a, (uint32_t)(a >> 32),
@@ -3924,6 +4297,7 @@ int a_xp_list(int ord, void* mark, int n, const uint64_t* src, const uint64_t* d
         }
     }
     dma_kick(dq);
+    if (drec >= 0) dts_commit(dts, drec, dq->lists, rc != RAD_OK);
     return rc;
 }
 
@@ -4027,11 +4401,31 @@ int a_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
         }
         {
             std::lock_guard<std::mutex> lk(dq->mu);
+            /* qwen-mem profiling kit GO22 (RADIANCE_AQL_STAMP_DMA): this list's record, -1 = not stamped */
+            DmaTs* dts = dq->ts;
+            const int drec = dts ? dts_take(dts) : -1;
+            uint64_t* dtsp = drec >= 0 ? dts->host + (size_t)drec * kDtsN * kDtsWords : nullptr;
             const uint64_t ia = sig_value_addr(in), oa = sig_value_addr(out);
             const uint32_t poll[6] = { kSdmaPoll | (3u << 28) /* equal */ | (1u << 31) /* memory */,
                                        (uint32_t)ia, (uint32_t)(ia >> 32), 0u, 0xffffffffu,
                                        10u /* interval */ | (0xfffu << 16) /* retry forever */ };
-            rc = dma_put(dq, poll, 6);
+            if (dtsp) {
+                DtsMeta& m = dts->meta[drec];
+                m.nseg = (int)dma.size();
+                for (const Dma& c : dma) {
+                    const uint64_t b = (uint64_t)c.seg->bytes;
+                    m.bytes += b;
+                    const void* g0 = nullptr;
+                    const void* g1 = nullptr;
+                    const Loc cd = locate(c.seg->dst, s, &g0), cs = locate(c.seg->src, s, &g1);
+                    if (cs == kHost && cd == kDevLocal) m.h2d += b;
+                    else if (cs == kDevLocal && cd == kHost) m.d2h += b;
+                    else m.d2d += b;
+                }
+                rc = dts_put_ts(dq, dtsp);
+            }
+            if (rc == RAD_OK) rc = dma_put(dq, poll, 6);
+            if (dtsp && rc == RAD_OK) rc = dts_put_ts(dq, dtsp + kDtsWords);
             /* A yielding list checks the gate before its first copy and after every piece (copies
              * are cut to piece size), so a hold starting mid-list shares the link for one piece at
              * most. Skipped on a card whose link was never held (no collective, e.g. one card
@@ -4060,6 +4454,7 @@ int a_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
                     since += len;
                 }
             }
+            if (dtsp && rc == RAD_OK) rc = dts_put_ts(dq, dtsp + 2 * kDtsWords);
             if (rc == RAD_OK) {
                 /* The low half of `out`'s value; the high half is already zero. */
                 const uint32_t fence[4] = { kSdmaFence | (3u << 16) /* uncached */,
@@ -4080,6 +4475,7 @@ int a_memcpy_list_async(const RadCopySeg* segs, int n, unsigned flags, RadStream
                 }
             }
             dma_kick(dq);
+            if (drec >= 0) dts_commit(dts, drec, dq->lists, rc != RAD_OK);
         }
         /* If the ring refused the list, release `out` so the stream does not wait on it forever. */
         if (rc != RAD_OK) hsa_signal_store_screlease(out->h, 0);
@@ -5057,6 +5453,7 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.host_wrote = a_host_wrote;
         g_aql.stamp_live = a_stamp_live;   /* Qwen loop round 72 (RADIANCE_AQL_STAMP_LIVE) */
         g_aql.memcpy_rec = a_memcpy_rec;   /* qwen-amd decode-fusion lane fix TC-a */
+        g_aql.htl = a_htl;                 /* qwen-mem profiling kit GO22 (RADIANCE_HOST_TL) */
         g_aql.event_elapsed_ms = a_event_elapsed_ms;
         g_aql.memcpy_async = a_memcpy_async;
         g_aql.memcpy_2d_async = a_memcpy_2d_async;

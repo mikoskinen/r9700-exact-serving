@@ -1978,4 +1978,37 @@ TEST(ika_libr4d_lists_exactly_the_kernels_that_hold_the_in_kernel_fences) {
             names.size(), listed_defs, entry_defs, defs.size());
 }
 
+/* qwen-mem profiling kit GO22: a recorded pass of two device copies, played back eight times, each play's bytes checked -- the path
+ * RADIANCE_AQL_STAMP (+ _ALLCARDS) stamps (played passes). It runs with and without the stamps: unset it checks the plays only; the
+ * xeon proof (xl-prof-remote.sh, every probe on) reads the played lines it leaves. */
+TEST(prof_a_recorded_pass_of_copies_plays_back_its_bytes_every_time) {
+    if (!rad::tape_supported()) SKIP("the backend records no passes");
+    const int64_t n = 1 << 20;
+    Stream st;
+    CHECK(st.s != nullptr);
+    DevBuf<uint8_t> a(n, RAD_MEM_DEVICE), b(n, RAD_MEM_DEVICE), c(n, RAD_MEM_DEVICE);
+    DevBuf<uint8_t> h(n, RAD_MEM_HOST_PINNED), out(n, RAD_MEM_HOST_PINNED);
+    CHECK(a && b && c && h && out);
+    if (!a || !b || !c || !h || !out) return;
+    fill(h, n, 0x5EEDu);
+    CHECK_OK(rad_memcpy_async(a, h, n, st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+    CHECK_OK(rad::tape_begin());
+    CHECK_OK(rad_memcpy_async(b, a, n, st.s));
+    CHECK_OK(rad_memcpy_async(c, b, n, st.s));
+    rad::RadTape t = rad::tape_end(true);
+    CHECK(t != nullptr);
+    if (!t) return;
+    CHECK_OK(rad_stream_sync(st.s));
+    CHECK_EQ(rad::tape_len(t) >= 2, true);
+    for (int k = 0; k < 8; ++k) {
+        CHECK_OK(rad_memset_async(c, k + 1, n, st.s));
+        CHECK_OK(rad::tape_play(t, 0, rad::tape_len(t)));
+        CHECK_OK(rad_memcpy_async(out, c, n, st.s));
+        CHECK_OK(rad_stream_sync(st.s));
+        CHECK_EQ(std::memcmp(out, h, (size_t)n), 0);
+    }
+    rad::tape_destroy(t);
+}
+
 RAD_TEST_MAIN_HOST_KARGS()
