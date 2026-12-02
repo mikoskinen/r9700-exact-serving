@@ -1240,7 +1240,7 @@ TEST(qnewc_tmg_a_follow_up_runs_the_rest_of_its_cold_last_piece_in_one_step_with
     const Run x5 = go(5, 0, 2048, 2450, false), x4 = go(4, 0, 2048, 2450, false);
     CHECK(x5.pc == x4.pc);                                  /* not BI chunking 5: as 4 */
     CHECK_EQ(x5.inner, x4.inner);
-    CHECK(rad::fn4::request("sched_tail_inner", 6, &err) == false);   /* range 0..5 */
+    CHECK(rad::fn4::request("sched_tail_inner", 8, &err) == false);   /* range 0..7 (6 / 7: qamd L1 levers LGF / TIF-lone) */
     /* the served geometry (interval 2,048, budget 4,096, span 2, tail grid 256): the qnewc kit's tmgchain.py chains 0 / 1 --
      * B resumed at A's tail (9,192 at 8,192; 21,680 at 20,992) and C at B's (9,792 at 8,960; 22,180 at 21,504) */
     auto served = [&](int ti, int64_t lin, int n) {
@@ -1289,6 +1289,133 @@ TEST(qnewc_tmg_a_follow_up_runs_the_rest_of_its_cold_last_piece_in_one_step_with
         CHECK(s5.pc == (PC{ { c.lin, (int32_t)(c.n - c.lin) } }));                                   /* TMG: one step */
         CHECK_EQ(s5.inner, c.f);
     }
+}
+
+/* qamd L1 lane (02.12.2026) levers LGF (sched_tail_inner 6) and TIF-lone (7) at the served geometry (interval 2,048, grid 4,096
+ * from 2,048, budget 4,096, span 2, tail grid 256, TIF strict, resume_cold 2, BI chunking 5), the fake cache holding a snapshot at
+ * `lin` and at every multiple of 2,048 below it:
+ *  LGF  -- a cold prompt whose last piece is 64 rows (12,352 = 10,240 + 2,048 + 64): today (5) lever G's cut in the FIRST piece
+ *          (12,032) = two steps; under 6 one step [10,240, 12,352) with the snapshot inside at the last piece's start 12,288. A
+ *          follow-up (12,988) resumes there and runs the rest as one step with its own tail (12,800) inside (TMG). The guard: a
+ *          prompt that the last piece's start leaves 100 rows (12,388) is not offered 12,288 under 6 (resumed at 10,240, counted);
+ *          under 5 the fake offers it and the admission's F71 rule steps back to the same 10,240.
+ *  TIF-lone -- a cold prompt whose last chunk is one interval (11,240 = 10,240 + 1,000): 6 keeps the chunk start (no inside
+ *          tail), 7 takes the fine tail 11,008 inside the one lone step. Its follow-up of 11,540 (the same one-interval chunk)
+ *          resumes at 11,008 under 7 (10,240 under 6) and runs [11,008, 11,540) as one step with its tail 11,264 inside; a follow-up
+ *          of 12,740 (its chunk spans two pieces: 11,008 is a first-piece row) is not offered 11,008 (resumed at 10,240, no
+ *          alignment piece). With a decoder running and the prompt resumed at 6,144, the last piece [10,240, 11,240) rides the
+ *          decode turn WITHOUT the inside snapshot under 7 (as under 6), and takes it inside its lone step with no decoder.
+ *  Unset / 4 / 5: today's plans (the 5 rows checked against 4 where they must agree). */
+TEST(qamd_l1_lgf_and_tif_lone_at_the_served_geometry) {
+    std::string err;
+    int da[rad::fn4::kSwitches];
+    using PC = std::vector<std::pair<int64_t, int32_t>>;
+    struct Run { PC pc; int64_t resumed = -1, inner = -1; int mixed = 0; int64_t drop = 0, lgf = 0, lone = 0, unlisted = 0; };
+    auto served = [&](int ti, int64_t lin, int n, bool dec = false) {
+        CHECK(rad::fn4::request("resume_cold", 2, &err));
+        CHECK(rad::fn4::request("sched_tail_grid", 256, &err));
+        CHECK(rad::fn4::request("sched_tail_inner", ti, &err));
+        CHECK(rad::fn4::request("sched_bi_chunk", 5, &err));
+        CHECK(rad::fn4::request("sched_bi_ride", dec ? 1536 : 0, &err));
+        rad::fn4::apply_pending(0, da);
+        Fixture f;
+        f.build(4096, 64, 4096, 32768);   /* 65,536 tokens of blocks, budget 4,096 */
+        f.cfg.checkpoint_interval = 2048;
+        f.cfg.prefill_span = 2;
+        f.cfg.prefix_exact = true;
+        CHECK_OK(f.start());
+        f.sch.set_tail_inner_capable(true);
+        f.sch.set_tail_inner_pieces(true);
+        f.pc.interval = 2048;
+        uint64_t d = 0;
+        if (dec) {
+            auto rd = f.request(100, 300);
+            for (int i = 0; i < 100; ++i) rd->prompt[(size_t)i] = 30000 + i;
+            rd->ignore_eos = true;
+            d = f.add(std::move(rd));
+            for (int k = 0; k < 3 && f.sch.step(); ++k) f.commit_plain();
+        }
+        if (lin > 0) {
+            f.pc.seed(n);
+            f.pc.lin = (int32_t)lin;
+            f.pc.src = 3;
+        }
+        const uint64_t a = f.submit(n, 2);
+        Run o;
+        for (int k = 0; k < 60 && f.sch.step(); ++k) {
+            bool has_d = false;
+            for (const StepEntry& e : f.sch.plan().e) has_d = has_d || (e.seq == d && !e.is_prefill);
+            for (const StepEntry& e : f.sch.plan().e)
+                if (e.seq == a && e.is_prefill) {
+                    if (o.resumed < 0) o.resumed = e.ctx_len;
+                    o.pc.push_back({ (int64_t)e.ctx_len, e.n_tokens });
+                    if (e.ckpt_tok >= 0 && e.ckpt_tok < e.n_tokens - 1) o.inner = e.ctx_len + e.ckpt_tok + 1;
+                    if (has_d) ++o.mixed;
+                }
+            f.commit_plain();
+        }
+        o.lgf = f.sch.tail_lone_count(0);
+        o.lone = f.sch.tail_lone_count(1);
+        o.drop = f.sch.tail_lone_count(2);
+        o.unlisted = f.sch.tail_lone_count(3);
+        CHECK(rad::fn4::request("sched_bi_ride", 0, &err));
+        CHECK(rad::fn4::request("sched_bi_chunk", 0, &err));
+        CHECK(rad::fn4::request("sched_tail_inner", 0, &err));
+        CHECK(rad::fn4::request("sched_tail_grid", 0, &err));
+        CHECK(rad::fn4::request("resume_cold", 0, &err));
+        rad::fn4::apply_pending(1, da);
+        return o;
+    };
+    /* ---- LGF */
+    const Run l5 = served(5, 0, 12352), l6 = served(6, 0, 12352), l4 = served(4, 0, 12352);
+    CHECK(l5.pc == l4.pc);
+    CHECK(l5.pc == (PC{ { 0, 2048 }, { 2048, 4096 }, { 6144, 4096 }, { 10240, 1792 }, { 12032, 320 } }));   /* lever G's cut */
+    CHECK_EQ(l5.inner, (int64_t)-1);
+    CHECK(l6.pc == (PC{ { 0, 2048 }, { 2048, 4096 }, { 6144, 4096 }, { 10240, 2112 } }));                    /* one step */
+    CHECK_EQ(l6.inner, (int64_t)12288);                                                                       /* the piece start */
+    CHECK_EQ(l6.lgf, (int64_t)1);
+    CHECK_EQ(l5.lgf + l5.lone + l5.drop, (int64_t)0);
+    const Run b6 = served(6, 12288, 12988), b5 = served(5, 12288, 12988);
+    CHECK_EQ(b6.resumed, (int64_t)12288);
+    CHECK(b6.pc == (PC{ { 12288, 700 } }));
+    CHECK_EQ(b6.inner, (int64_t)12800);                                                                       /* TMG inside */
+    CHECK(b5.pc == b6.pc);                                                                                    /* 5 offers it too */
+    const Run g6 = served(6, 12288, 12388), g5 = served(5, 12288, 12388);
+    CHECK_EQ(g6.resumed, (int64_t)10240);                                                                     /* the guard */
+    CHECK(g6.unlisted >= 1);
+    CHECK_EQ(g5.resumed, (int64_t)10240);                                                                     /* F71 steps back */
+    /* ---- TIF-lone */
+    const Run c6 = served(6, 0, 11240), c7 = served(7, 0, 11240);
+    CHECK(c6.pc == (PC{ { 0, 2048 }, { 2048, 4096 }, { 6144, 4096 }, { 10240, 1000 } }));
+    CHECK_EQ(c6.inner, (int64_t)-1);                                                                          /* tail = chunk start */
+    CHECK(c7.pc == c6.pc);                                                                                    /* no cut */
+    CHECK_EQ(c7.inner, (int64_t)11008);                                                                       /* inside */
+    CHECK_EQ(c7.lone, (int64_t)1);
+    const Run f7 = served(7, 11008, 11540), f6 = served(6, 11008, 11540);
+    CHECK_EQ(f7.resumed, (int64_t)11008);
+    CHECK(f7.pc == (PC{ { 11008, 532 } }));
+    CHECK_EQ(f7.inner, (int64_t)11264);
+    CHECK_EQ(f6.resumed, (int64_t)10240);
+    CHECK(f6.pc == (PC{ { 10240, 1300 } }));
+    CHECK_EQ(f6.inner, (int64_t)-1);
+    const Run s7 = served(7, 11008, 12740);
+    CHECK_EQ(s7.resumed, (int64_t)10240);                                                                     /* a first-piece row */
+    CHECK_EQ(s7.pc.size(), (size_t)1);
+    CHECK_EQ(s7.pc[0].second, (int32_t)2500);                                                                 /* one pipelined step */
+    const Run r7 = served(7, 6144, 11240, true), r6 = served(6, 6144, 11240, true), q7 = served(7, 6144, 11240, false);
+    CHECK(r7.pc == (PC{ { 6144, 4096 }, { 10240, 1000 } }));
+    CHECK(r7.pc == r6.pc);
+    CHECK_EQ(r6.mixed, 1);                                                                                    /* rode */
+    CHECK_EQ(r7.mixed, 1);                                                                                    /* still rides */
+    CHECK_EQ(r7.inner, (int64_t)-1);                                                                          /* without it */
+    CHECK_EQ(r7.drop, (int64_t)1);
+    CHECK(q7.pc == r7.pc);
+    CHECK_EQ(q7.mixed, 0);
+    CHECK_EQ(q7.inner, (int64_t)11008);                                                                       /* lone: inside */
+    CHECK(rad::fn4::request("sched_tail_inner", 7, &err));
+    CHECK(rad::fn4::request("sched_tail_inner", 8, &err) == false);
+    CHECK(rad::fn4::request("sched_tail_inner", 0, &err));
+    rad::fn4::apply_pending(1, da);
 }
 
 TEST(qwen_round60_tlr_a_prompts_last_piece_rides_bi5s_decode_turn) {
@@ -2118,8 +2245,8 @@ TEST(lever_gpf_tail_inner_2_and_resume_cold_3_take_any_piece_start) {
     CHECK_EQ(h3m.resumed, (int64_t)1024);
     const Run s1 = go(2, 3, 0, 1556);                      /* tail on the chunk start: nothing inside */
     CHECK_EQ(s1.inner, (int64_t)-1);
-    CHECK(rad::fn4::request("sched_tail_inner", 6, &err) == false);   /* range 0..5 (3: lever TIF, round 23; 4: F71, round 26;
-                                                                       * 5: lever TMG, prefill-1130 qnewc) */
+    CHECK(rad::fn4::request("sched_tail_inner", 8, &err) == false);   /* range 0..7 (3: lever TIF, round 23; 4: F71, round 26;
+                                                                       * 5: lever TMG, prefill-1130 qnewc; 6 / 7: qamd L1 LGF / TIF-lone) */
     CHECK(rad::fn4::request("sched_tail_inner", 0, &err));
     CHECK(rad::fn4::request("sched_tail_grid", 0, &err));
     CHECK(rad::fn4::request("resume_cold", 0, &err));
@@ -15545,8 +15672,8 @@ struct TiSwitch {
  * round 23: 3 = 2 and lever TIF, the fine tail inside a pipelined last chunk's last piece) */
 TEST(lever_ti_the_switch_takes_0_and_1_and_starts_off) {
     std::string err;
-    for (int v : { 0, 1, 2, 3, 4, 5 }) CHECK(fn4::check("sched_tail_inner", v, &err));   /* 4: F71 (Qwen loop round 26); 5: lever TMG (qnewc) */
-    for (int v : { -1, 6, 512 }) {
+    for (int v : { 0, 1, 2, 3, 4, 5, 6, 7 }) CHECK(fn4::check("sched_tail_inner", v, &err));   /* 4: F71 (Qwen loop round 26); 5: lever TMG (qnewc); 6 / 7: qamd L1 LGF / TIF-lone */
+    for (int v : { -1, 8, 512 }) {
         CHECK(!fn4::check("sched_tail_inner", v, &err));
         CHECK(err.find("sched_tail_inner takes 0") != std::string::npos);
     }

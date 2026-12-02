@@ -2275,7 +2275,10 @@ void Scheduler::cold_starts(const Request& r, int64_t target, std::vector<int64_
         if (every && I > 0 && w > I) {
             for (int64_t p = n + I; p < n + w; p += I) out->push_back(p);
         } else if (lastp > n && fn4::resume_cold() >= 2) {
-            out->push_back(lastp);
+            /* lever LGF (kLgfBit): a last piece's start that leaves the prompt no more than tail_min_of rows is no resume
+             * point (admit_one's F71 rule would drop such a hit to no snapshot); the chunk's own start serves it */
+            if ((r.tail_grid & kLgfBit) && n + w >= end && end - lastp < tail_min_of(r.tail_grid)) ++tfl_n_[3];
+            else out->push_back(lastp);
         } else if (ck > n && ck < n + w && I > 0 && (ck - n) % I == 0 && (every || n + w - ck <= I)) {
             out->push_back(ck);
         }
@@ -2289,6 +2292,16 @@ void Scheduler::cold_starts(const Request& r, int64_t target, std::vector<int64_
             const int64_t tm = tail_min_of(r.tail_grid);   /* F71: + 1 under sched_tail_inner 4 */
             if (F > 0)
                 for (int64_t p = (lastp / F + 1) * F; p + tm <= n + w; p += F) out->push_back(p);
+        }
+        /* lever TIF-lone (kLoneBit, qamd L1): every fine-grid row of the prompt's one-interval last chunk [g, end) that leaves
+         * more than tm rows -- a hit there runs [row, end) as one lone step inside the cold run's own one-pass step (plan_chunk:
+         * an off-grid start runs to the cold piece's end, here the prompt's), the prompt's own TIF-lone tail inside it */
+        if ((r.tail_grid & kLoneBit) && (r.tail_grid & kTifBit) && I > 0 && w <= I && n > 0 && n + w == end &&
+            geo_.on_grid(n) && geo_.grid_floor(end - 1) == n) {
+            const int64_t F = tail_grid_f(r.tail_grid);
+            const int64_t tm = tail_min_of(r.tail_grid);
+            if (F > 0)
+                for (int64_t p = (n / F + 1) * F; p + tm <= end; p += F) out->push_back(p);
         }
         n += w;
         if (n < end) out->push_back(n);
@@ -2376,7 +2389,10 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
                           * staged at the 64-aligned row (the plugin's one-pass TIP), instead of cut there into a lone piece and a
                           * rider: the rows of the cold run's own last piece, as resume_cold 2 / TIF read a hit there exact. BI
                           * chunking 5's lone step only (its admission and running-prompt steps; a decode turn never takes it). */
-                         tmg_inside(n_computed, n_target, tail, fine));
+                         tmg_inside(n_computed, n_target, tail, fine) ||
+                         /* lever TIF-lone (sched_tail_inner 7, qamd L1): the fine tail inside a one-interval last chunk's lone
+                          * step, staged by the plugin's one-pass TIP (lone_inside; the TLR ride drops it where the piece rides) */
+                         lone_inside(n_computed, n_target, tail, fine));
         /* (sched_tail_inner 2, Qwen loop round 22: any piece start again, R48e's rule -- for lever GPF's read: a tail one piece
          * before a last piece under kTailMinPiece rows is taken inside, and its hit runs two pieces) */
         if (ti) {
@@ -2587,6 +2603,21 @@ bool Scheduler::tmg_inside(int64_t n_computed, int64_t n_target, int64_t tail, i
     return g > 0 && n_target - g > I && n_computed >= g + I && !geo_.on_grid(n_computed);
 }
 
+/* lever TIF-lone (fn4 sched_tail_inner 7, latched kLoneBit; qamd L1 lane 02.12.): plan_chunk's inside tail of a one-interval
+ * last chunk [g, n_target) -- the cold run's lone step from g, or the rest of that chunk resumed at one of its fine rows --
+ * one pass (no more than I rows) under BI chunking 5's lone steps, the row on the 64 grid of the step (the plugin's one-pass
+ * TIP stages there, tip_one_pass_row). The step's rows are the cold run's own one-pass step's (a resume inside runs the
+ * rest of that same step: TIF's and TMG's premise), the snapshot the state as that step leaves its row. */
+bool Scheduler::lone_inside(int64_t n_computed, int64_t n_target, int64_t tail, int64_t fine) const {
+    const int64_t I = geo_.checkpoint_interval;
+    if (tail_inner_sw_ < 7 || (fine & kLoneBit) == 0 || (fine & kTifBit) == 0 || bi_chunk_ != 5 || lanes_ ||
+        bypass_now_ > 0 || I <= 0 || !geo_.exact)
+        return false;
+    if (n_target - n_computed > I || tail <= n_computed || tail >= n_target || (tail - n_computed) % 64 != 0) return false;
+    const int64_t g = geo_.grid_floor(n_target - 1);
+    return g > 0 && n_target - g <= I && n_computed >= g;
+}
+
 int64_t Scheduler::tail_checkpoint(int64_t target, int64_t fine) const {
     const int64_t I = geo_.checkpoint_interval, Q = geo_.quantum;
     if (I <= 0 || Q <= 0) return -1;
@@ -2611,8 +2642,16 @@ int64_t Scheduler::tail_checkpoint(int64_t target, int64_t fine) const {
          * of one interval is a lone step TIP cannot stage in, so it keeps the resume grid's own tail (its start: no cut,
          * as lever TIP at grid I has it). Exact with lever HCP (sp_route bit 8192): a row's piece shape no longer moves it. */
         if (tif && g > 0 && I > 0 && target - g <= I) {
-            /* the exact rule below */
+            /* the exact rule below -- but lever TIF-lone (sched_tail_inner 7, latched kLoneBit; qamd L1): the fine tail inside
+             * the one-interval last chunk, taken inside its lone step (plan_chunk's lone_inside; the plugin's one-pass TIP) */
+            if ((fine & kLoneBit) && !geo_.window_ckpt && f > g && f > I) return f;
         } else if (f > std::max<int64_t>(g, 0) && (geo_.window_ckpt ? f >= I : f > I)) {
+            /* lever LGF (sched_tail_inner 6, latched kLgfBit; qamd L1): a fine tail in the FIRST piece of a pipelined last
+             * chunk (its last piece under tm rows) is the last piece's start instead -- lever TIP's snapshot inside the chunk
+             * at a piece start (no cut), a resume point of every longer prompt (resume_cold 2's last-piece start) */
+            if ((fine & kLgfBit) && tif && !geo_.window_ckpt && g > 0 && I > 0 && target - g > I && f < g + I &&
+                (g + I) % F == 0)
+                return g + I;
             return f;
         }
     }
@@ -3164,6 +3203,10 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve, int64_t w
             if (r.tail_grid > 0 && tail_inner_sw_ >= 3 && tail_inner_pieces_) r.tail_grid |= kTifBit;
             /* F71 (sched_tail_inner 4): TIF with every point leaving more than kTailMinPiece rows, latched alike */
             if ((r.tail_grid & kTifBit) && tail_inner_sw_ >= 4) r.tail_grid |= kTifStrictBit;
+            /* qamd L1 levers LGF (sched_tail_inner 6) and TIF-lone (7): latched alike, so every chunk of the prompt plans
+             * the same tail whatever the switch reads later (TIF-lone: BI chunking 5's lone steps, one machine) */
+            if ((r.tail_grid & kTifBit) && tail_inner_sw_ >= 6) r.tail_grid |= kLgfBit;
+            if ((r.tail_grid & kTifBit) && tail_inner_sw_ >= 7 && bi_chunk_ == 5 && !lanes_) r.tail_grid |= kLoneBit;
         }
     }
     /* lever PSK design 2: the request's targets (latched again below on every admission path; the same values) --
@@ -4582,12 +4625,21 @@ const RadBatch* Scheduler::step() {
                 }
                 /* lever TMG (sched_tail_inner 5): a last piece with its tail inside is a lone step (TIP stages its rows only
                  * in a pure prefill step of one sequence) */
-                const bool tmg_in = tail_inner_sw_ >= 5 && ck > r.n_computed && ck < r.n_computed + full;
+                bool tmg_in = tail_inner_sw_ >= 5 && ck > r.n_computed && ck < r.n_computed + full;
+                /* lever TIF-lone (sched_tail_inner 7): a one-interval last chunk's inside tail never keeps a piece from riding
+                 * -- the ride takes the piece without it (the chunk start's grid snapshot stays the prompt's tail) */
+                bool tfl_drop = false;
+                if (tmg_in && (r.tail_grid & kLoneBit) && lone_inside(r.n_computed, (int64_t)r.prompt.size(), ck, r.tail_grid) &&
+                    !tmg_inside(r.n_computed, (int64_t)r.prompt.size(), ck, r.tail_grid)) {
+                    tmg_in = false;
+                    tfl_drop = true;
+                }
                 if (!cst_fit && !tmg_in && full <= tlr_rows) ++kvcst().cut;
                 if (!tmg_in && full <= tlr_rows && full + dec_rows <= budget && kv_->can_grow(r.id, r.n_computed + full + dec_rows) &&
                     cst_fit) {
                     want = full;
-                    ckpt = ck;
+                    ckpt = tfl_drop ? -1 : ck;
+                    if (tfl_drop) ++tfl_n_[2];
                     tlr = true;
                     tlr_used = true;
                     ++tlr_n_[0];
@@ -4610,6 +4662,25 @@ const RadBatch* Scheduler::step() {
         else if (prefill && bi_chunk_ == 5) {
             want = plan_chunk(r.n_computed, chunk_end(r, target), budget, &ckpt, r.checkpoint_at, &r);
             if (want <= 0) { ++i; continue; }
+            /* qamd L1 levers LGF / TIF-lone (sched_tail_inner 6 / 7): the lone step's tail counted by form, logged at the first
+             * of each and every 500 */
+            if ((r.tail_grid & (kLgfBit | kLoneBit)) && ckpt > r.n_computed && ckpt < r.n_computed + want) {
+                const int64_t I = geo_.checkpoint_interval, end = (int64_t)r.prompt.size();
+                const int64_t g = geo_.grid_floor(end - 1);
+                const bool lgf = (r.tail_grid & kLgfBit) && I > 0 && g > 0 && ckpt == g + I && end - g > I &&
+                                 end - (g + I) < tail_min_of(r.tail_grid);
+                const bool lone = lone_inside(r.n_computed, end, ckpt, r.tail_grid);
+                if (lgf) ++tfl_n_[0];
+                if (lone) ++tfl_n_[1];
+                if ((lgf && tfl_n_[0] == 1) || (lone && tfl_n_[1] == 1) || tfl_n_[0] + tfl_n_[1] - tfl_logged_ >= 500) {
+                    tfl_logged_ = tfl_n_[0] + tfl_n_[1];
+                    RAD_INFO("fn4 sched_tail_inner %d (qamd L1 levers LGF / TIF-lone): %lld tails at a last piece's start (LGF), %lld "
+                             "fine tails inside a one-interval lone step (TIF-lone; this one sequence %llu at %lld, rows %lld..%lld), "
+                             "%lld dropped for a ride, %lld last-piece starts not listed", tail_inner_sw_, (long long)tfl_n_[0],
+                             (long long)tfl_n_[1], (unsigned long long)r.id, (long long)ckpt, (long long)r.n_computed,
+                             (long long)(r.n_computed + want), (long long)tfl_n_[2], (long long)tfl_n_[3]);
+                }
+            }
         } else if (prefill && bi_chunk_) {
             want = bi_chunk_plan(s, r, target, budget, &ckpt, share_step && (behind_pf > 0 || admit_waits));
             if (want <= 0) { ++i; continue; }   /* lever BI: the whole chunk or none; decode rows behind it go on */

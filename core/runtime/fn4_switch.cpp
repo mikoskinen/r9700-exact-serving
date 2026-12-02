@@ -1684,7 +1684,7 @@ static bool check_here(const std::string& name, int v, std::string* err) {
         return true;
     }
     if (i == kSchedTailInner) {    /* lever TI (ds41-pf2): the scheduler's, read at every step it plans */
-        if (v < 0 || v > 5) {
+        if (v < 0 || v > 7) {
             if (err) *err = "sched_tail_inner takes 0 (off: lever G's fine tail snapshot cuts the prompt's last chunk there), 1 "
                             "(the snapshot is taken inside the last chunk, which runs whole; needs a plugin serving "
                             "rad_ckpt_conv_src where the model keeps a CONV window), 2 (1, and under lever TIP at any piece "
@@ -1694,7 +1694,11 @@ static bool check_here(const std::string& name, int v, std::string* err) {
                             "leaves MORE than 128 rows: the Qwen line's BI-wide forms run up to and including 128 rows; F71) or "
                             "5 (4, and lever TMG: under BI chunking 5 a follow-up resumed inside its cold last chunk's last piece "
                             "runs the rest of it as one lone step with its TIF tail inside, staged by the plugin's one-pass TIP, "
-                            "instead of a lone piece cut at the tail and a rider)";
+                            "instead of a lone piece cut at the tail and a rider) or 6 (5, and lever LGF: a fine tail that would "
+                            "fall in a pipelined last chunk's FIRST piece is the last piece's start, inside the chunk, a resume "
+                            "point of every longer prompt) or 7 (6, and lever TIF-lone: a one-interval last chunk takes its fine "
+                            "tail inside its lone step, and its fine rows are resume points; a piece that rides the decode turn "
+                            "rides without it)";
             return false;
         }
         return true;
