@@ -62,8 +62,13 @@ struct KVHostShare {
 };
 
 /* Bytes of one streamed group's maps: the residency map (one entry a block, per layer), the
- * ring's reverse map and slot state (per layer), and the shared control block. */
+ * ring's reverse map and slot state (per layer), and the shared control block (lever K3B,
+ * RADIANCE_FN4_KVS_K3B=1: + one occupancy word a layer after it, kvstream/plan.h kvstream_k3b). */
 int64_t kvstream_map_bytes(int64_t blocks, int64_t slots, int64_t layers);
+
+/* Lever K3B: zero the `layers` occupancy words of a group's maps (ctl + 16 ..), as the maps are filled or reset (every slot
+ * free); RAD_OK and nothing written without the lever. */
+int kvstream_occ_reset(const RadKVStream* m, int64_t layers, RadStream s);
 
 /* The streamed groups' state by group handle: window caps, mirrors, maps and the resolve's
  * counters. A group's Map is the ABI's RadKVStream, so the run phase reads the fields alloc()

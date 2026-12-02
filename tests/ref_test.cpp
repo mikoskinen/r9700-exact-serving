@@ -10660,6 +10660,66 @@ TEST(kv_resolve_refuses_a_selection_that_does_not_fit_the_maps) {
     CHECK_EQ(f.ctl.iat(0), 0);
 }
 
+/* Lever K3B (qwen-cstruct LOG [K3B]): a `ctl` longer than 16 words carries this layer's occupied-slot count as its last word
+ * (here 18 words: layer 1's word at [17]). A call grows it by its placements into free slots and changes nothing else -- every
+ * operand as the 16-word call leaves it; an eviction re-points an occupied slot and leaves it; a word that is not the map's
+ * count is a state fault, refused before anything is written. */
+TEST(kv_resolve_k3b_keeps_the_layers_occupancy_word) {
+    auto setup = [](KVF& f) {
+        f.fill_host();
+        f.put(0, 2); f.clear_slot(1); f.clear_slot(2); f.clear_slot(3);
+        f.res.n({ -1, -1, 0, -1, -1, -1, -1, -1 });
+        f.sblk.n({ 2, -1, -1, -1 });
+        f.sst.n({ 0, 1, 0, 0, 0, 0, 0, 0 });
+        f.ctl.n({ 0, 0, 0, 0 });
+        f.sel.n({ 2, 6, 4, -1 });
+        f.nsel.n({ 3 });
+    };
+    KVF a(1, 8, 4, 4, 8), b(1, 8, 4, 4, 8);
+    setup(a); setup(b);
+    REQUIRE_EQ(a.call(), RAD_OK);
+    T ctl(RAD_I32, {18});
+    std::vector<int64_t> c0(18, 0);
+    c0[16] = 77;                           /* layer 0's word: not this call's */
+    c0[17] = 1;                            /* one occupied slot */
+    ctl.n(c0);
+    auto call18 = [&](KVF& f) {
+        A x; x.t(f.sel).t(f.nsel).t(f.res).t(f.sblk).t(f.sst).t(ctl).t(f.host).t(f.pool)
+            .i("M", f.M).i("blocks", f.blocks).i("slots", f.slots).i("sel_pitch", f.pitch).i("block_bytes", f.bbytes);
+        return run("kv_resolve", x);
+    };
+    REQUIRE_EQ(call18(b), RAD_OK);
+    for (int64_t i = 0; i < numel(&a.sel.t); ++i) CHECK_EQ(a.sel.iat(i), b.sel.iat(i));
+    for (int64_t i = 0; i < 8; ++i) CHECK_EQ(a.res.iat(i), b.res.iat(i));
+    for (int64_t i = 0; i < 4; ++i) CHECK_EQ(a.sblk.iat(i), b.sblk.iat(i));
+    for (int64_t i = 0; i < 8; ++i) CHECK_EQ(a.sst.iat(i), b.sst.iat(i));
+    for (int64_t i = 0; i < 16; ++i) CHECK_EQ(a.ctl.iat(i), ctl.iat(i));
+    for (int64_t s = 0; s < 4; ++s)
+        for (int64_t i = 0; i < 8; ++i) CHECK_EQ(a.slot(s, i), b.slot(s, i));
+    CHECK_EQ(ctl.iat(16), 77);             /* another layer's word untouched */
+    CHECK_EQ(ctl.iat(17), 3);              /* + blocks 4 and 6 into free slots */
+    /* the ring now holds 2, 4, 6 and one free slot; 3 then 5 fill it and evict: + 1 only */
+    b.sel.n({ 3, 5, -1, -1 });
+    b.nsel.n({ 2 });
+    REQUIRE_EQ(call18(b), RAD_OK);
+    CHECK_EQ(ctl.iat(17), 4);
+    int64_t occ = 0;
+    for (int64_t s = 0; s < 4; ++s) occ += b.sblk.iat(s) >= 0;
+    CHECK_EQ(occ, (int64_t)4);
+    /* a word that disagrees with the map: refused, nothing written */
+    const int64_t ep = ctl.iat(0);
+    c0.assign(18, 0);
+    for (int64_t i = 0; i < 16; ++i) c0[(size_t)i] = ctl.iat(i);
+    c0[17] = 3;
+    ctl.n(c0);
+    b.sel.n({ 7, -1, -1, -1 });
+    b.nsel.n({ 1 });
+    CHECK_EQ(call18(b), RAD_E_INVAL);
+    CHECK_EQ(ctl.iat(0), ep);
+    CHECK_EQ(ctl.iat(17), 3);
+    CHECK_EQ(b.sel.iat(0), 7);
+}
+
 /* qsa_tail_store: only the last `ring` tokens of a sequence write, to row pos % ring of the
  * sequence's slot; a sequence with no slot and every untargeted row are left alone. */
 TEST(qsa_tail_store_writes_the_last_ring_tokens_into_the_sequences_slot) {

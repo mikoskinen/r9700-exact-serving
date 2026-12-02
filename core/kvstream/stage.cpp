@@ -4,6 +4,7 @@
 #include "device/device.h"
 #include "kvstream/bind.h"
 #include "kvstream/cst.h"
+#include "kvstream/mirror.h"
 #include "kvstream/plan.h"
 #include "runtime/fn4_switch.h"
 #include "runtime/wtab.h"
@@ -163,6 +164,8 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
                 (void)rad_memset_async(st->slot_state, 0,
                                        layers * st->slots * 2 * (int64_t)sizeof(int32_t),
                                        c->stream());
+                /* lever K3B: every slot is free again */
+                (void)kvstream_occ_reset(st, layers, c->stream());
             }
         }
         /* The history one layer can read, up to the longest sequence's end, for the report. */

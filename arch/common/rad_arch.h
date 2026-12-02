@@ -1171,6 +1171,7 @@ struct KVStreamLayer {
     int32_t* slot_block = nullptr;   /* [slots] ring slot -> block */
     int32_t* slot_state = nullptr;   /* [slots, 2] */
     int64_t  blocks = 0, bbytes = 0, slots = 0;
+    int64_t  li = -1, layers = 0;    /* the group's layer index and layer count (lever K3B's word, kv_resolve_issue) */
 };
 inline KVStreamLayer kv_stream_layer(RadCtx* c, rad_kvgroup group, int layer,
                                      const RadKVGroupBatch* kvb) {
@@ -1187,6 +1188,8 @@ inline KVStreamLayer kv_stream_layer(RadCtx* c, rad_kvgroup group, int layer,
     L.res        = st->res + li * L.blocks;
     L.slot_block = st->slot_block + li * L.slots;
     L.slot_state = st->slot_state + li * L.slots * 2;
+    L.li         = li;
+    L.layers     = st->host_layer_stride > 0 ? st->host_bytes / st->host_layer_stride : 0;
     return L;
 }
 
@@ -1349,12 +1352,36 @@ inline RadOperand praw(const void* p, uint32_t dtype, int64_t rows) {
  * `ring` true names it whatever view the pass is on (kv_cache_ring; a riding pass, lever RIDE, is
  * staged, and its active view is the stage). Unset = the active view, which on a ring pass is the
  * ring. */
+/* Lever K3B (qwen-cstruct LOG [K3B], 02.12.2026; RADIANCE_FN4_KVS_K3B=1 at start, read by the core): the core keeps, right after
+ * a streamed group's 16 control words, one word a layer -- the count of that layer's occupied ring slots (core/kvstream/mirror.h)
+ * -- and answers 1 here; kv_resolve then gets `ctl` as 16 + layer + 1 words and keeps the LAST one instead of counting the ring's
+ * free slots on every call with a miss (libr4d r4d_kv_resolve.hip). Weak: a core without the lever defines no such function, and
+ * the operand stays its 16 words (today's issue, word for word). Read once. */
+extern "C" int rad_kvs_occ_words(void) __attribute__((weak));
+inline bool kv_resolve_occ_words() {
+    static const bool on = rad_kvs_occ_words != nullptr && rad_kvs_occ_words() == 1;
+    return on;
+}
 inline void kv_resolve_issue(RadCtx* c, rad_op op, const KVStreamLayer& L, RadOperand sel,
                              RadOperand nsel, rad_kvgroup group, int layer, int64_t rows,
                              bool ring = false) {
+    int64_t ctl_n = 16;
+    if (kv_resolve_occ_words()) {
+        /* one line a process each: the word passed (the kits read it), a layer outside the words (that layer resolves as today) */
+        static std::atomic<int> said{0};
+        if (L.li >= 0 && L.li < L.layers) {
+            ctl_n = 16 + L.li + 1;
+            if (!(said.fetch_or(1) & 1))
+                std::fprintf(stderr, "radiance: kv_resolve: lever K3B (RADIANCE_FN4_KVS_K3B=1): ctl passed with the layer's ring "
+                                     "occupancy word (16 + layer + 1 words, %lld layers)\n", (long long)L.layers);
+        } else if (!(said.fetch_or(2) & 2)) {
+            std::fprintf(stderr, "radiance: kv_resolve: lever K3B: layer index %lld outside the group's %lld occupancy words -- that "
+                                 "layer resolves as without the lever\n", (long long)L.li, (long long)L.layers);
+        }
+    }
     RAD_ISSUE_N(c, op, rows, sel, nsel, praw(L.res, RAD_I32, L.blocks),
                 praw(L.slot_block, RAD_I32, L.slots), praw2(L.slot_state, RAD_I32, L.slots, 2),
-                praw(L.st->ctl, RAD_I32, 16), praw2(L.host, RAD_U8, L.blocks, L.bbytes),
+                praw(L.st->ctl, RAD_I32, ctl_n), praw2(L.host, RAD_U8, L.blocks, L.bbytes),
                 ring ? kv_cache_ring(group, layer) : kv_cache(group, layer));
 }
 

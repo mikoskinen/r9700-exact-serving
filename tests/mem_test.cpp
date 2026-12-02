@@ -10,6 +10,7 @@
 #include "kvstream/bringup.h"
 #include "kvstream/bind.h"
 #include "kvstream/plan.h"
+#include "kvstream/mirror.h"
 #include "mem/pools.h"
 #include "mem/prefix.h"
 #include "mem/vram_budget.h"
@@ -1296,6 +1297,75 @@ TEST(a_streamed_plan_allocates_reports_and_frees_its_mirror) {
     CHECK(f.kv.stream_view(G_FULL) == nullptr);
     CHECK(f.kv.stream_map(G_FULL) == nullptr || f.kv.stream_map(G_FULL)->host == nullptr);
     f.kv.free_stream(rad_malloc_allocator());              /* teardown after a partial bring-up */
+}
+
+extern "C" int rad_kvs_occ_words(void);
+
+/* Lever K3B (RADIANCE_FN4_KVS_K3B=1, kvstream/plan.h kvstream_k3b; qwen-cstruct LOG [K3B]): the maps carry one occupancy word a
+ * layer right after the 16 control words -- priced in the maps' bytes (and so in the KV pool's reservation), zeroed by the maps'
+ * fill (init_stream) and by kvstream_occ_reset (stage.cpp's reset) -- and rad_kvs_occ_words() answers 1 so the plugin passes
+ * them. Off: today's bytes, nothing written past ctl, the answer 0. */
+TEST(lever_k3b_the_maps_carry_one_occupancy_word_a_layer) {
+    auto bring_up = [](Fixture& f) {
+        f.cfg.checkpoint_slots = 0;
+        f.cfg.max_ctx = 1024;
+        CHECK_OK(configure_pools(f.pools, f.cfg));
+        f.kv.cap_resident_tokens(G_FULL, 64);
+        CHECK_OK(f.kv.plan_groups(hybrid_groups(), f.cfg));
+    };
+    int64_t off_bytes = 0, layers = 0;
+    {
+        kvstream_k3b_test().store(0);
+        Fixture f;
+        bring_up(f);
+        off_bytes = f.kv.stream_cost().map_bytes;
+        layers = f.kv.plan(G_FULL)->n_layers > 0 ? f.kv.plan(G_FULL)->n_layers : 1;
+        CHECK_EQ(rad_kvs_occ_words(), 0);
+    }
+    kvstream_k3b_test().store(1);
+    {
+        Fixture f;
+        bring_up(f);
+        const KVManager::StreamCost cost = f.kv.stream_cost();
+        /* + one i32 a layer, 8-aligned, past the 64 bytes of ctl */
+        CHECK_EQ(cost.map_bytes, off_bytes + ((layers * 4 + 7) & ~(int64_t)7));
+        CHECK_EQ(rad_kvs_occ_words(), 1);
+        const int64_t pool_used = f.pools.kv().used();
+        CHECK_OK(f.kv.alloc_stream(rad_malloc_allocator(), f.pools.kv()));
+        CHECK_EQ(f.pools.kv().used() - pool_used, cost.map_bytes);
+        const KVManager::StreamMap* m = f.kv.stream_map(G_FULL);
+        REQUIRE(m != nullptr && m->ctl != nullptr);
+        CHECK_OK(f.kv.carve(f.pools.kv()));
+        RadStream st = nullptr;
+        REQUIRE_EQ(rad_stream_create(&st, 0), RAD_OK);
+        /* dirty words (and the 16 ctl words) first: the fill must zero both */
+        CHECK_OK(rad_memset_async(m->ctl, 0x5a, (16 + layers) * 4, st));
+        CHECK_OK(f.kv.init_stream(st));
+        std::vector<int32_t> w((size_t)(16 + layers), -7);
+        CHECK_OK(rad_memcpy_async(w.data(), m->ctl, (16 + layers) * 4, st));
+        CHECK_OK(rad_stream_sync(st));
+        int64_t nz = 0;
+        for (int32_t v : w) nz += v != 0;
+        CHECK_EQ(nz, (int64_t)0);
+        /* the reset (core/kvstream/stage.cpp): the words only, ctl kept */
+        CHECK_OK(rad_memset_async(m->ctl, 0x11, (16 + layers) * 4, st));
+        CHECK_OK(kvstream_occ_reset(m, layers, st));
+        CHECK_OK(rad_memcpy_async(w.data(), m->ctl, (16 + layers) * 4, st));
+        CHECK_OK(rad_stream_sync(st));
+        for (int i = 0; i < 16; ++i) CHECK_EQ(w[(size_t)i], 0x11111111);
+        for (int64_t l = 0; l < layers; ++l) CHECK_EQ(w[(size_t)(16 + l)], 0);
+        /* off: the reset writes nothing (a dirty word stays) */
+        kvstream_k3b_test().store(0);
+        CHECK_OK(rad_memset_async(m->ctl + 16, 0x22, layers * 4, st));
+        CHECK_OK(kvstream_occ_reset(m, layers, st));
+        CHECK_OK(rad_memcpy_async(w.data(), m->ctl, (16 + layers) * 4, st));
+        CHECK_OK(rad_stream_sync(st));
+        for (int64_t l = 0; l < layers; ++l) CHECK_EQ(w[(size_t)(16 + l)], 0x22222222);
+        kvstream_k3b_test().store(1);
+        rad_stream_destroy(st);
+        f.kv.free_stream(rad_malloc_allocator());
+    }
+    kvstream_k3b_test().store(-1);
 }
 
 TEST(a_streamed_plans_maps_are_device_memory_read_back_on_its_stream) {

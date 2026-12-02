@@ -146,6 +146,23 @@ inline int kvstream_hshare() {
     return v;
 }
 
+/* Qwen KV-resolve lever K3B (02.12.2026, qwen-cstruct LOG [K3B]; RADIANCE_FN4_KVS_K3B=1 at start, a start-time knob since it sizes
+ * the maps; unset / 0 = today in every pass, byte for byte): a streamed group's maps carry, right after its 16 control words, ONE
+ * WORD A LAYER -- the count of that layer's occupied ring slots (slot_block >= 0) -- zeroed where the maps are filled (init) and
+ * reset (stage.cpp), and grown by libr4d's kv_resolve by its placements into free slots. The architecture passes it as `ctl`'s
+ * last word (arch/common/rad_arch.h kv_resolve_issue, once rad_kvs_occ_words() answers 1), and the resolve reads it instead of
+ * walking every ring slot to count the free ones on each call with a miss (step 3b: ~15 us at 82,080 slots, twice that at
+ * twice the ring). Rule A: the same counts in every legal state (libr4d r4d_kv_resolve.hip's header states why). */
+inline std::atomic<int>& kvstream_k3b_test() {   /* tests: 0 / 1 in place of the environment, -1 = the environment */
+    static std::atomic<int> v{-1};
+    return v;
+}
+inline bool kvstream_k3b() {
+    if (const int t = kvstream_k3b_test().load(std::memory_order_relaxed); t >= 0) return t > 0;
+    static const bool v = [] { const char* e = std::getenv("RADIANCE_FN4_KVS_K3B"); return e && *e && std::atoi(e) == 1; }();
+    return v;
+}
+
 /* Bytes of the ring view: `slots` blocks, every layer. Inline so that a caller that only lays out a
  * view (kvstream/bind.cpp, linked by tests with weak device fakes) need not link KVManager. */
 inline int64_t kv_ring_bytes(const KVGroupPlan& p, int64_t slots) {

@@ -3459,7 +3459,11 @@ The layouts, which the schema cannot state (the op is the same code at every cac
 - **`ctl`** — `i32 [16]`, inout: `[0]` epoch, `[1]` clock hand, `[2]` blocks placed by the last call,
   `[3]` overflow (latched), u64 misses, lookups and calls from `[4]` (8-byte aligned), and the
   largest union `[10]`, placement `[11]` and claim count `[12]` of one call: the measurements a ring
-  and a claim list are sized from.
+  and a claim list are sized from. Longer than 16 (lever K3B, `RADIANCE_FN4_KVS_K3B=1`: the core
+  keeps one word a layer right after the 16 and the architecture passes `16 + layer + 1`): its LAST
+  word is this layer's count of occupied slots (`slot_block >= 0`), which a call reads instead of
+  counting the free ones and grows by its placements into free slots; the reference refuses a word
+  that disagrees with `slot_block`. Every other value is as with 16 words.
 - **`host`** — bytes `[blocks, block_bytes]`, in: the layer's mirror, block `b` at `b * block_bytes`.
 - **`kv_cache`** — bytes `[slots, block_bytes]`, inout: the layer's ring, `RAD_KV(group, layer)`.
 
@@ -3494,7 +3498,7 @@ One call:
 - **Stateful, so not concurrent**: the row carries no `rad_kernel_concurrent` promise. It is
   recordable, since its addresses and pitches never move.
 - **The caller brings the state up**: `res` and `slot_block` filled with `-1`, `slot_state` and `ctl`
-  zeroed. There is no reset op.
+  zeroed (lever K3B: the occupancy words too, at every reset of the maps). There is no reset op.
 
 ### `qsa_tail_store`
 

@@ -188,6 +188,11 @@ void kvstream_report(const KVStreamSetup& s, const KVStreamHostUse& host, int n_
                  (long long)host.sum.groups, s.group_name.c_str(),
                  humanb(host.max_rank_bytes).c_str(), humanb(host.sum.host_bytes).c_str(), n_ranks,
                  humanb(host.sum.map_bytes).c_str());
+    /* lever K3B (kvstream/plan.h kvstream_k3b) */
+    if (host.sum.groups > 0 && kvstream_k3b())
+        RAD_INFO("kv streaming: lever K3B (RADIANCE_FN4_KVS_K3B=1): one occupancy word a layer after each streamed group's "
+                 "control block (in the %s of ring maps); kv_resolve keeps it instead of counting the ring's free slots on "
+                 "every call with a miss", humanb(host.sum.map_bytes).c_str());
     /* lever HSHARE (kvstream/hshare.h): what the ranks read from another rank's copy instead of pinning it */
     if (host.sum.shared_bytes > 0)
         RAD_INFO("kv streaming: lever HSHARE (RADIANCE_FN4_KVS_HSHARE=%d): %s pinned over %d ranks for the host copies, %s "

@@ -23,6 +23,7 @@ int64_t align8(int64_t n) { return (n + 7) & ~(int64_t)7; }
 struct MapLayout {
     int64_t res_bytes = 0, slot_block_bytes = 0, slot_state_bytes = 0, ctl_bytes = 0;
     int64_t res = 0, slot_block = 0, slot_state = 0, ctl = 0;
+    int64_t occ_bytes = 0, occ = 0;   /* lever K3B: one occupancy word a layer right after ctl (0 bytes without it) */
     int64_t bytes = 0;   /* the whole reservation */
 };
 
@@ -38,6 +39,12 @@ MapLayout map_layout(int64_t blocks, int64_t slots, int64_t layers) {
     l.slot_state = l.slot_block + align8(l.slot_block_bytes);/* slot_state: epoch, heat */
     l.ctl        = l.slot_state + align8(l.slot_state_bytes);/* ctl, shared by the layers */
     l.bytes      = l.ctl        + align8(l.ctl_bytes);
+    /* lever K3B: the words at ctl + 16 (ctl_bytes is 64, already 8-aligned), layer l's at ctl + 16 + l */
+    if (kvstream_k3b()) {
+        l.occ_bytes = layers * (int64_t)sizeof(int32_t);
+        l.occ       = l.bytes;
+        l.bytes     = l.occ + align8(l.occ_bytes);
+    }
     return l;
 }
 }  /* namespace */
@@ -238,6 +245,8 @@ int KVStreamStore::init(const std::vector<KVGroupPlan>& plans, RadStream s) {
         if (rc == RAD_OK) rc = rad_memset_async(m->slot_block, 0xff, lay.slot_block_bytes, s);
         if (rc == RAD_OK) rc = rad_memset_async(m->slot_state, 0, lay.slot_state_bytes, s);
         if (rc == RAD_OK) rc = rad_memset_async(m->ctl, 0, lay.ctl_bytes, s);
+        /* lever K3B: every layer's ring starts empty */
+        if (rc == RAD_OK && lay.occ_bytes > 0) rc = kvstream_occ_reset(m, p.n_layers > 0 ? p.n_layers : 1, s);
         if (rc != RAD_OK) {
             RAD_ERR("KV group '%s': the residency map could not be initialised: %s",
                     p.name.c_str(), rad_dev_last_error());
@@ -245,6 +254,11 @@ int KVStreamStore::init(const std::vector<KVGroupPlan>& plans, RadStream s) {
         }
     }
     return RAD_OK;
+}
+
+int kvstream_occ_reset(const RadKVStream* m, int64_t layers, RadStream s) {
+    if (!kvstream_k3b() || !m || !m->ctl || layers <= 0) return RAD_OK;
+    return rad_memset_async(m->ctl + 16, 0, layers * (int64_t)sizeof(int32_t), s);
 }
 
 void KVStreamStore::release(MemAllocator& host_alloc) {
@@ -274,3 +288,7 @@ KVStreamStats KVStreamStore::stats(const std::vector<KVGroupPlan>& plans) const 
 }
 
 }  /* namespace rad */
+
+/* lever K3B: the architecture's question (arch/common/rad_arch.h kv_resolve_issue, a weak reference there): 1 when the streamed
+ * groups' maps carry the occupancy words, so `ctl` may be passed as 16 + layer + 1 words. */
+extern "C" int rad_kvs_occ_words(void) { return rad::kvstream_k3b() ? 1 : 0; }

@@ -36,6 +36,12 @@
  * The epoch is a wrapping i32 compared only for equality. `slot_state[s,1]` is a two-bit heat
  * counter in [0, 3], kept in the i32.
  *
+ * Lever K3B (qwen-cstruct LOG [K3B], 02.12.2026): a `ctl` longer than 16 i32s carries, as its LAST
+ * word, the count of this layer's occupied slots (slot_block >= 0) -- the core keeps one word a layer
+ * after the 16 and the architecture passes 16 + layer + 1. A call entering with a word that is not
+ * that count is refused as a state fault; a call adds its placements into free slots to it. Nothing
+ * else changes: the free count it replaces in a device kernel is read off the maps here.
+ *
  * One call:
  *
  *  1. epoch = ctl[0] + 1.
@@ -172,6 +178,13 @@ int ref_kv_resolve(const RadArgs* a, RadStream) {
     for (int64_t s = 0; s < slots; ++s)
         if (SB[s] < -1 || SB[s] >= blocks) return RAD_E_INVAL;
     if (C[1] < 0 || C[1] >= slots) return RAD_E_INVAL;
+    /* lever K3B: the layer's occupancy word, when `ctl` carries one, must be the map's count */
+    int32_t* const OCC = numel(ctl) > kKvCtlInts ? C + (numel(ctl) - 1) : nullptr;
+    if (OCC) {
+        int64_t occupied = 0;
+        for (int64_t s = 0; s < slots; ++s) occupied += SB[s] >= 0;
+        if (*OCC != occupied) return RAD_E_INVAL;
+    }
 
     /* ---- 1. the epoch ---- */
     const int32_t epoch = (int32_t)((uint32_t)C[0] + 1u);
@@ -243,6 +256,7 @@ int ref_kv_resolve(const RadArgs* a, RadStream) {
         if (victim < 0) { overflow = true; break; }
         /* ---- 5. re-point both maps ---- */
         if (SB[victim] < 0 && free_left > 0) --free_left;            /* a free slot just filled */
+        if (SB[victim] < 0 && OCC) ++*OCC;                           /* lever K3B */
         if (SB[victim] >= 0) R[SB[victim]] = -1;
         SB[victim] = b;
         ST[victim * stp] = epoch;
