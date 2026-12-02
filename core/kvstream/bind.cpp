@@ -18,10 +18,13 @@ void kv_bind_views(const KVGroupPlan& p, KVPoolBinding* b) {
 
     b->has_stage = p.depth == 1;
     if (b->has_stage) {
-        b->stage.layer_stride = p.n_blocks * p.layer_bytes_per_block();
+        /* lever CST (kvstream/cst.h): beside the ring the stage is its fixed capacity, addressed by translated slots; else
+         * (and unset) the id space at block-id identity */
+        const int64_t sb = kvstream_stage_apart() ? kvstream_stage_blocks(p.block_size, p.n_blocks) : p.n_blocks;
+        b->stage.layer_stride = sb * p.layer_bytes_per_block();
         b->stage.bytes        = b->stage.layer_stride;
         b->stage.depth        = 1;
-        b->stage.shape0       = p.n_blocks;
+        b->stage.shape0       = sb;
         /* fn4 kvs_apart: the stage past the ring (kv_pool_bytes funds ring + stage) */
         b->stage_apart        = kvstream_stage_apart();
         b->stage.base_off     = b->stage_apart ? b->ring.bytes : 0;

@@ -343,6 +343,9 @@ private:
     /* qfn-on-ds lever BGL (RADIANCE_BG_LANE_1M=1): lanes on ONE machine -- lane 0 every sequence, lane 1 M8's BG lane whose
      * steps the step loop runs between lane 0's (stage 1: one queue; Engine::step_loop) */
     bool                          bgl1m_ = false;
+    /* lever CST (RADIANCE_FN4_KVS_CST, core/kvstream/cst.h): the streamed group start() checked, bound by kvcst_bind; -1 off */
+    int32_t                       cst_group_ = -1;
+    int                           kvcst_bind();
     int64_t                       bgl_steps_ = 0;   /* lane-1 steps run (lever BGL) */
     /* lever BGL stage 2b (RADIANCE_BG_LANE_1M=3): lane 1's per-step single copies, swapped with the engine's own by lane_select (so
      * every helper acts on the selected lane's), lane 1's step in flight, and the cross-Ctx events (bg_gate_: a rank's first Ctx

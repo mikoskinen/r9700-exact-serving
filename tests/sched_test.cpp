@@ -10,6 +10,7 @@
 #include "sched/tcopy.h"
 #include "runtime/fn4_switch.h"
 #include "sched/advance_impl.h"
+#include "kvstream/plan.h"
 #include "sched/derive.h"
 #include "server/sink.h"
 
@@ -18964,4 +18965,208 @@ TEST(ideas_xch_the_hybrid_copies_another_requests_validated_output) {
         }
         commit_next();
     }
+}
+
+/* Qwen CORUN-STRUCT lane, lever CST (core/kvstream/cst.h): what the builder hands a staged pass on the translated stage, read
+ * back from the slab (the fakes copy synchronously): the batch names the translated table; a staged row holds dense slots in
+ * place of its ids (one slot for a block two rows share), a riding decode row its ids (copied on the card from the real rows),
+ * the flat slots the identity store takes are each token's block's slot; a ring pass names the slab's own table; the
+ * history pass's card rows get their translated slots from the advance's twin (ADV_HIST, run here as the host backend runs
+ * it: advance_impl.h, row by row), the same block's slot as the real slot the advance writes; a build past the capacity is
+ * refused. The byte model of the translation is kvcst_test. */
+TEST(lever_cst_builds_name_translated_slots_keep_riding_ids_and_the_twin_follows_card_rows) {
+    Fixture f;
+    f.build();
+    ChunkGeometry geo;
+    CHECK_OK(chunk_geometry_resolve(f.prog, f.cfg, &geo));
+    KVGeom kvg = KVGeom::of(f.prog.kv_groups);
+    for (size_t i = 0; i < kvg.g.size(); ++i) {
+        const int64_t w = f.kv.state_index_width((int32_t)i);
+        if (w > 0) kvg.g[i].sidx_width = w;
+    }
+    alignas(16) static char pool0[0x200];
+    static std::vector<uint8_t> mirror;
+    mirror.assign((size_t)4096 * 64, 0);
+    f.kv.streams = true;
+    f.kv.stream.host        = mirror.data();
+    f.kv.stream.res         = (int32_t*)(pool0 + 0x40);
+    f.kv.stream.slot_block  = (int32_t*)(pool0 + 0x80);
+    f.kv.stream.slot_state  = (int32_t*)(pool0 + 0xc0);
+    f.kv.stream.ctl         = (int32_t*)(pool0 + 0x100);
+    f.kv.stream.block_bytes = 64;
+    f.kv.stream.host_layer_stride = 4096 * 64;
+    f.kv.stream.host_bytes  = 4096 * 64;
+    f.kv.stream.slots       = 8;
+    const int64_t BS = 16, CAP = 40;
+    KVCstState& cs = kvcst();
+    cs = KVCstState{};
+    cs.group = 0; cs.cap = CAP; cs.bs = BS; cs.bb = 64;
+    kvstream_ride_test().store(1);
+
+    BatchBuilder bb;
+    bb.set_cst_group(0);
+    std::vector<BatchBuilder::RankIO> rio;
+    rio.push_back({ 0, nullptr, &f.prog, pool0 });
+    CHECK_OK(bb.init(f.prog, f.cfg, geo, kvg, rio));
+    REQUIRE(bb.cst_table_dev(0) != nullptr && bb.cst_flat_dev(0) != nullptr);
+    const int32_t* T = bb.cst_table_dev(0);
+    const int32_t* F = bb.cst_flat_dev(0);
+    /* sequences 1..3 hold 100, 200 and 64 tokens; 4 adopts 2's first two blocks (a prefix hit) */
+    for (uint64_t id = 1; id <= 4; ++id) CHECK_OK(f.kv.add_sequence(id));
+    CHECK_OK(f.kv.ensure(1, 100));
+    CHECK_OK(f.kv.ensure(2, 200));
+    CHECK_OK(f.kv.ensure(3, 64));
+    {
+        const std::vector<int32_t>& t2 = f.kv.block_table(2, 0);
+        CHECK_OK(f.kv.adopt(4, 0, std::vector<int32_t>(t2.begin(), t2.begin() + 2), 2 * BS));
+        CHECK_OK(f.kv.ensure(4, 60));
+    }
+    auto entry = [&](uint64_t seq, int card, int32_t ctx, int32_t n, bool prefill) {
+        StepEntry e;
+        e.seq = seq; e.card = card; e.ctx_len = ctx; e.n_tokens = n; e.is_prefill = prefill;
+        return e;
+    };
+    /* the slot a staged row's table entry j got in the last build, -2 when its id is not in that row */
+    auto check_staged = [&](const RadBatch* b, int64_t row, uint64_t seq, int64_t tok0, int32_t ctx, int32_t n) {
+        const int64_t pitch = b->kv[0].block_table_pitch;
+        const std::vector<int32_t>& tab = f.kv.block_table(seq, 0);
+        for (size_t j = 0; j < tab.size(); ++j) {
+            const int32_t s = T[row * pitch + (int64_t)j];
+            CHECK(s >= 0 && s < CAP);
+            CHECK_EQ(s, bb.cst_last_table()[(size_t)(row * pitch) + j]);
+            /* the copy brings block tab[j] to slot s: a range covers the pair */
+            bool cov = false;
+            for (const KVStageRun& r : kvcst().runs)
+                cov = cov || (r.off <= tab[j] * 64ll && tab[j] * 64ll < r.off + r.bytes && r.dst - r.off == s * 64ll - tab[j] * 64ll);
+            CHECK(cov);
+        }
+        for (int32_t k = 0; k < n; ++k) {
+            const int64_t p = ctx + k;
+            CHECK_EQ(F[tok0 + k], (int32_t)(T[row * pitch + p / BS] * BS + p % BS));
+        }
+    };
+
+    /* (A) a two-sequence prefill step: both rows staged, the shared prefix one slot */
+    {
+        StepPlan p;
+        p.reset();
+        p.phase = RAD_PHASE_PREFILL;
+        p.e.push_back(entry(2, 0, 180, 20, true));
+        p.e.push_back(entry(4, 1, 40, 20, true));
+        p.n_tok = 40;
+        const RadBatch* b = bb.build(p, f.kv, 0);
+        REQUIRE(b != nullptr);
+        CHECK(bb.cst_last());
+        CHECK(b->kv[0].block_table == bb.cst_table_dev(0));
+        CHECK_EQ(bb.advance_args(0).n_groups, (int32_t)kvg.g.size() + 1);
+        check_staged(b, 0, 2, 0, 180, 20);
+        check_staged(b, 1, 4, 20, 40, 20);
+        const int64_t pitch = b->kv[0].block_table_pitch;
+        CHECK_EQ(T[0], T[pitch]);            /* the adopted block shares its slot */
+        CHECK_EQ(T[1], T[pitch + 1]);
+        CHECK(!kvcst().ride);
+    }
+    /* (B) a riding MIXED step: two decode rows (one each) keep their ids, the piece is translated */
+    {
+        StepPlan p;
+        p.reset();
+        p.phase = RAD_PHASE_MIXED;
+        p.e.push_back(entry(1, 0, 99, 1, false));
+        p.e.push_back(entry(2, 1, 199, 1, false));
+        p.e.push_back(entry(3, 2, 48, 16, true));
+        p.n_tok = 18; p.n_seq_decode = 2; p.n_tok_decode = 2;
+        const RadBatch* b = bb.build(p, f.kv, 1);
+        REQUIRE(b != nullptr);
+        CHECK(bb.cst_last());
+        CHECK(kvcst().ride);
+        CHECK(b->kv[0].block_table == bb.cst_table_dev(0));
+        const int64_t pitch = b->kv[0].block_table_pitch;
+        for (uint64_t s = 1; s <= 2; ++s) {
+            const std::vector<int32_t>& tab = f.kv.block_table(s, 0);
+            for (size_t j = 0; j < (size_t)pitch; ++j)
+                CHECK_EQ(T[(int64_t)(s - 1) * pitch + (int64_t)j], j < tab.size() ? tab[j] : -1);
+        }
+        CHECK_EQ(F[0], -1);
+        CHECK_EQ(F[1], -1);
+        check_staged(b, 2, 3, 2, 48, 16);
+        /* only the piece's blocks are staged */
+        int64_t staged = 0;
+        for (const KVStageRun& r : kvcst().runs) staged += r.bytes / 64;
+        CHECK_EQ(staged, (int64_t)f.kv.block_table(3, 0).size());
+    }
+    /* (C) a ring pass (decode only): the slab's own table, no twin */
+    {
+        StepPlan p;
+        p.reset();
+        p.phase = RAD_PHASE_DECODE;
+        p.e.push_back(entry(1, 0, 99, 1, false));
+        p.n_tok = 1; p.n_seq_decode = 1; p.n_tok_decode = 1;
+        const RadBatch* b = bb.build(p, f.kv, 2);
+        REQUIRE(b != nullptr);
+        CHECK(!bb.cst_last());
+        CHECK(b->kv[0].block_table != bb.cst_table_dev(0));
+        CHECK_EQ(bb.advance_args(0).n_groups, (int32_t)kvg.g.size());
+    }
+    /* (D) an MTP history pass of a MIXED step: two decoders' verified rows at the card's positions, the piece's host rows; the
+     * advance gives every card row its real slot and, through the twin, the translated slot of the same block */
+    {
+        StepPlan p;
+        p.reset();
+        p.phase = RAD_PHASE_DECODE;
+        p.draft_pass = -1;
+        p.n_spec = 1;
+        p.tok_shift = 1;
+        StepEntry d1 = entry(1, 0, 97, 2, false), d2 = entry(2, 1, 197, 2, false);
+        for (StepEntry* e : { &d1, &d2 }) { e->dev = true; e->dev_aux = 0; e->hidden_row = -1; }
+        d1.dev_out = 0; d2.dev_out = 2;
+        p.e.push_back(d1);
+        p.e.push_back(d2);
+        p.e.push_back(entry(3, 2, 30, 20, false));
+        p.n_tok = 24;
+        const RadBatch* b = bb.build(p, f.kv, 3);
+        REQUIRE(b != nullptr);
+        CHECK(bb.cst_last());
+        CHECK(!kvcst().ride);
+        AdvanceArgs a = bb.advance_args(0);
+        CHECK_EQ(a.n_groups, (int32_t)kvg.g.size() + 1);
+        std::vector<StepSlot> slots(32);
+        std::memset(slots.data(), 0, slots.size() * sizeof(StepSlot));
+        slots[0].head = 96; slots[0].acc = 1;    /* sequence 1 committed up to 96: rows at 95, 96 */
+        slots[1].head = 195; slots[1].acc = 0;   /* sequence 2 accepted nothing: rows at 195, 195 */
+        std::vector<int32_t> src(64, 7);
+        a.mode = ADV_HIST;
+        a.st = slots.data();
+        a.src = src.data();
+        for (int i = 0; i < a.n_seq; ++i) adv_row(a, i);
+        const int32_t* pos = (const int32_t*)((const char*)a.slab + a.pos_off);
+        const int32_t* real = b->kv[0].slot_mapping;
+        const int64_t pitch = b->kv[0].block_table_pitch;
+        const int32_t want_pos[4] = { 95, 96, 195, 195 };
+        for (int k = 0; k < 4; ++k) {
+            CHECK_EQ(pos[k], want_pos[k]);
+            const int64_t row = k / 2;
+            const std::vector<int32_t>& tab = f.kv.block_table((uint64_t)row + 1, 0);
+            CHECK_EQ(real[k], (int32_t)(tab[(size_t)(pos[k] / BS)] * BS + pos[k] % BS));
+            CHECK_EQ(F[k], (int32_t)(T[row * pitch + pos[k] / BS] * BS + pos[k] % BS));
+            CHECK(F[k] >= 0 && F[k] < CAP * BS);
+        }
+        check_staged(b, 2, 3, 4, 30, 20);
+    }
+    /* (E) past the capacity: sequences 1, 2 and 3 hold 7 + 32 + 4 = 43 blocks after 2 grows to 500 tokens, over the 40 */
+    {
+        CHECK_OK(f.kv.ensure(2, 500));
+        StepPlan p;
+        p.reset();
+        p.phase = RAD_PHASE_PREFILL;
+        p.e.push_back(entry(1, 0, 90, 10, true));
+        p.e.push_back(entry(2, 1, 480, 20, true));
+        p.e.push_back(entry(3, 2, 50, 10, true));
+        p.n_tok = 40;
+        const int64_t before = kvcst().refused;
+        CHECK(bb.build(p, f.kv, 4) == nullptr);
+        CHECK_EQ(kvcst().refused, before + 1);
+    }
+    bb.fini();
+    kvcst() = KVCstState{};
+    kvstream_ride_test().store(-1);
 }

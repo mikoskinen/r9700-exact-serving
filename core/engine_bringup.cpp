@@ -36,6 +36,7 @@ using IqrGpuRelayout = int (*)(const void*, void*, int64_t, int64_t, uint32_t, u
 #include "runtime/fn4_switch.h"
 #include "runtime/kvbind.h"
 #include "kvstream/slotc.h"
+#include "kvstream/cst.h"
 #include "kvstream/bind.h"
 #include "kvstream/plan.h"
 #include "runtime/xprefetch.h"
@@ -5200,6 +5201,62 @@ int Engine::start() {
                  "and drops the cache", km, ranks_[0]->program.kv_groups[(size_t)g].name.c_str(),
                  humanb(ranks_[0]->ctx.kv_binding(g)->stage.bytes).c_str(), (long long)S, layers, (long long)(S * bs),
                  km == 2 ? " (promoted ahead of the pass when nothing in flight touches them)" : "");
+    }
+
+    /* Qwen CORUN-STRUCT lane, lever CST (RADIANCE_FN4_KVS_CST, core/kvstream/cst.h): the streamed group's stage beside the
+     * ring is a fixed capacity of translated slots (the plan sized it: kvstream_stage_blocks). Checked here; the builder's
+     * translated arrays are bound to every rank once the scheduler exists (Engine::serve, kvcst_bind). Unset: nothing runs. */
+    if (const int64_t ct = kvstream_cst_tokens(); ct > 0) {
+        const char* why = nullptr;
+        int32_t g = -1;
+        const KVGroupPlan* gp0 = nullptr;
+        for (const KVGroupPlan& p : ranks_[0]->kv.plans())
+            if (p.streamed()) { g = p.index; gp0 = &p; break; }
+        if (g < 0 || !gp0) why = "no KV group streams (--kv-resident)";
+        else if (!kvstream_stage_apart()) why = "the stage is not funded beside the ring (RADIANCE_FN4_KVS_APART=1)";
+        else if (kvstream_slot_mode() > 0) why = "lever KVSC (RADIANCE_FN4_KVS_SLOT) re-purposes the same stage";
+        else if (pp_on()) why = "a two-node pipeline (the follower's builds are the leader's)";
+        else if (LaneSet::bg1m_env()) why = "a second lane (RADIANCE_BG_LANE_1M): its builder's tables are not the bindings'";
+        /* the architecture's identity store must take rad_kv_stage_slots (AttnGatedFP8's store_stage_identity); GLM-5.3's MLA
+         * block stores a staged pass's tokens at block-id identity (rad_block_glm_mla.h) */
+        else if (const char* aid = ranks_[0]->program.meta.arch_id; aid && std::strcmp(aid, "glm5next") == 0)
+            why = "architecture 'glm5next' stores a staged pass's tokens at block-id identity, not at the translated slots";
+        const int64_t bs = gp0 ? gp0->block_size : 0;
+        const int64_t cap = gp0 ? kvstream_stage_blocks(bs, gp0->n_blocks) : 0;
+        const int64_t max_ctx = cfg_.max_ctx > 0 ? cfg_.max_ctx : ranks_[0]->program.meta.n_ctx_train;
+        /* a lone prompt's whole table (the widest a build stages for one sequence), the history pass's lookahead included */
+        const int64_t one = bs > 0 ? (max_ctx + 2 * (1 + std::max<int64_t>(cfg_.n_spec, 0)) + 2 * bs - 1) / bs + 1 : 0;
+        if (!why && gp0 && cap < std::min<int64_t>(one, gp0->n_blocks))
+            why = "the capacity is under one full-length table (--max-model-len): a lone prompt would not fit";
+        int64_t bb = 0;
+        for (auto& r : ranks_) {
+            if (why) break;
+            const KVPoolBinding* kb = r->ctx.kv_binding(g);
+            const RadKVStream* m = r->kv.stream_view(g);
+            if (!kb || !kb->has_stage || !kb->stage_apart || kb->stage.shape0 != cap || !m || m->block_bytes <= 0) {
+                why = "a rank's stage is not the plan's capacity beside the ring";
+                break;
+            }
+            if (bb && m->block_bytes != bb) { why = "ranks disagree on the block bytes"; break; }
+            bb = m->block_bytes;
+        }
+        if (why) {
+            RAD_ERR("lever CST (RADIANCE_FN4_KVS_CST=%lld) refused: %s", (long long)ct, why);
+            return RAD_E_INVAL;
+        }
+        KVCstState& st = kvcst();
+        st = KVCstState{};
+        st.cap = cap;
+        st.bs = bs;
+        st.bb = bb;
+        cst_group_ = g;   /* armed by kvcst_bind (st.group) once the builder's arrays are bound */
+        RAD_INFO("lever CST (RADIANCE_FN4_KVS_CST=%lld): group '%s' -- its one-layer stage beside the ring holds %lld blocks "
+                 "(%lld tokens, %s a rank) whatever its %lld-block id space; every staged pass takes it through translated "
+                 "slots (rule A: today's bytes at other addresses). A staged pass that does not ride copies every one of its "
+                 "sequences (a MIXED step's MTP history pass: every decoder's): lever TLR's pieces ride BI5's decode turn only "
+                 "when the turn fits, any other build past the capacity is refused", (long long)ct,
+                 ranks_[0]->program.kv_groups[(size_t)g].name.c_str(), (long long)cap, (long long)(cap * bs),
+                 humanb(ranks_[0]->ctx.kv_binding(g)->stage.bytes).c_str(), (long long)gp0->n_blocks);
     }
 
     /* ---- the loan: the cache's idle blocks, lent to the expert slab in place -----------------

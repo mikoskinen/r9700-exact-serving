@@ -121,7 +121,10 @@ int kvstream_configure(const Config& cfg, int64_t ctx, const std::vector<KVGroup
     /* Prefill takes the stage and never resolves: above `qsa_exact_to` a launch selects a chunk's
      * union, which no ring could hold. The stage is the group's context one layer deep, addressed
      * by block id (kvstream/bind.h says which passes take it). */
-    out->stage_blocks = ring.streams() ? ring.ctx_blocks : 0;
+    /* lever CST (RADIANCE_FN4_KVS_CST, kvstream/cst.h): beside the ring the stage is its fixed capacity, addressed by
+     * translated slots */
+    out->stage_blocks = !ring.streams() ? 0
+                      : kvstream_stage_apart() ? kvstream_stage_blocks(bs, ring.ctx_blocks) : ring.ctx_blocks;
     return RAD_OK;
 }
 
@@ -173,7 +176,13 @@ void kvstream_report(const KVStreamSetup& s, const KVStreamHostUse& host, int n_
                  (long long)host.sum.groups, s.group_name.c_str(),
                  humanb(host.max_rank_bytes).c_str(), humanb(host.sum.host_bytes).c_str(), n_ranks,
                  humanb(host.sum.map_bytes).c_str());
-    if (s.stage_blocks > 0)
+    if (s.stage_blocks > 0 && s.stage_blocks < s.ctx_blocks)
+        RAD_INFO("kv streaming: prefill staging, group '%s' ring %lld blocks, one-layer stage %lld "
+                 "blocks (lever CST, RADIANCE_FN4_KVS_CST %lld tokens: a fixed capacity addressed by translated slots, "
+                 "not its %lld-block context); decode passes use the ring",
+                 s.group_name.c_str(), (long long)s.ring_blocks, (long long)s.stage_blocks,
+                 (long long)kvstream_cst_tokens(), (long long)s.ctx_blocks);
+    else if (s.stage_blocks > 0)
         RAD_INFO("kv streaming: prefill staging, group '%s' ring %lld blocks, one-layer stage %lld "
                  "blocks (one layer of its %lld-block context); decode passes use the ring",
                  s.group_name.c_str(), (long long)s.ring_blocks,

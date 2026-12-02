@@ -11,6 +11,7 @@
 #include "advance.h"
 #include "device/device.h"
 #include "geometry.h"
+#include "kvstream/cst.h"
 #include "mem_iface.h"
 #include "metrics.h"
 
@@ -143,6 +144,21 @@ public:
      * sequences by name. 0 (default) = --max-num-seqs, today's carve. Call before init(). */
     void set_bt_rows(int64_t rows) { bt_rows_ = rows > 0 ? rows : 0; }
     int64_t bt_rows() const { return bt_rows_ > 0 && bt_rows_ < max_seqs_ ? bt_rows_ : max_seqs_; }
+
+    /* Qwen CORUN-STRUCT lane, lever CST (RADIANCE_FN4_KVS_CST, core/kvstream/cst.h): the streamed group whose staged builds
+     * the builder translates. The slab then carries the group's translated block table ([rows, max_blocks]), flat slots
+     * ([max_tok]) and the advance's twin group (its `used` scratch [max_seqs]); a build whose pass takes the stage view
+     * names the translated table, uploaded with the build. -1 (the default) = the rule kvstream_cst_tokens() and the
+     * program's streamed group give (layout(): none while the lever is off); a test sets it before init(). */
+    void set_cst_group(int32_t g) { cst_force_ = g; }
+    int32_t cst_group() const { return cst_group_; }
+    /* Rank r's translated table and flat slots in its slab (fixed for the builder's life); null without the lever. */
+    int32_t* cst_table_dev(int r) const;
+    int32_t* cst_flat_dev(int r) const;
+    /* The last build's translation (tests): whether it was translated, and the host arrays it uploaded. */
+    bool cst_last() const { return cst_build_; }
+    const std::vector<int32_t>& cst_last_table() const { return cst_out_.table; }
+    const std::vector<int32_t>& cst_last_flat() const { return cst_out_.flat; }
 
     /* Build the batch for this step. The returned pointer stays valid for the next kOut - 1
      * calls and is shared by pointer across rank threads (spec §1). Null on a device failure,
@@ -305,6 +321,10 @@ private:
         int32_t*   h_convslot = nullptr;
 
         std::vector<Group>           groups;
+
+        /* lever CST (set_cst_group): device-only arrays in the table region, `*_fix` int32 into it. */
+        int64_t    cst_tab_fix = 0, cst_flat_fix = 0, cst_used_fix = 0;
+        int32_t   *d_cst_tab = nullptr, *d_cst_flat = nullptr, *d_cst_used = nullptr;
     };
 
     /* Host staging ring. A build takes one contiguous span for what it uploads (the fixed prefix
@@ -413,7 +433,21 @@ private:
     /* This build's upload ranges, host-side, until build() writes them behind the payload. */
     std::vector<RadCopyRange> ranges_;
     int64_t pay_words_ = 0;   /* payload build_groups wrote, in int32 words */
+    /* Stage `n` payload words from word `src` to word `dst` of the card's table region (build_groups' rule). */
+    void stage_words(const Set& s, int64_t dst, int64_t src, int64_t n);
     void forget_tables();
+    /* lever CST: the group (-1 none), the forced group (set_cst_group), and the last build's translation */
+    int32_t    cst_group_ = -1, cst_force_ = -1;
+    bool       cst_build_ = false;
+    int64_t    cst_ride_rows_ = 0;     /* the last translated build's riding decode rows (their table rows real) */
+    int32_t    last_adv_groups_ = 0;   /* AdvGroup entries the last build staged (its twin included) */
+    KVCstMap   cst_map_;
+    KVCstBuild cst_in_;
+    KVCstOut   cst_out_;
+    int64_t    cst_serial_ = 0;
+    /* Translate a staged build of the streamed group (after build_groups, before the upload); RAD_OK when the build needs
+     * none, < 0 (logged) when it cannot run. */
+    int  cst_translate(const StepPlan& plan, const IKVManager& kv, Set& s, Out& o, int64_t n_tok, int32_t max_q_dec);
     int64_t last_n_seq_ = 0;
     bool    last_tree_  = false;   /* the last build staged spec_parent (advance_args' parent_off) */
     /* Where the last build's span sits in the ring, for wire_last (tp8 S4). */

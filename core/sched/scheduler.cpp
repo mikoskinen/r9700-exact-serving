@@ -4524,14 +4524,31 @@ const RadBatch* Scheduler::step() {
             span_now_ = keep;
             if (full > 0 && r.n_computed + full >= (int64_t)r.prompt.size()) {
                 int64_t dec_rows = 0;   /* the decoders behind it in the walk, each 1 + its deepest window */
+                /* lever CST (kvstream/cst.h): the turn's MTP history pass stages every sequence of the turn (and a MIXED pass
+                 * that cannot ride every one): their tables' blocks, a lookahead's slack each, must fit the stage */
+                const bool cst = kvcst_on();
+                const int32_t cg = cst ? kvcst().group : -1;
+                const int64_t cbs = cst && kvcst().bs > 0 ? kvcst().bs : 1;
+                const int64_t cslack = (2 * (1 + (int64_t)std::max(cfg_.n_spec, 0)) + 2 + cbs - 1) / cbs + 1;
+                int64_t cst_blocks = 0;
                 for (size_t j = i + 1; j < running_.size(); ++j) {
                     const SchedReq& q = *reqs_[(size_t)running_[j]];
                     if (!q.req || !q.running) continue;
                     const Request& qr = *q.req;
                     if (qr.n_computed < (int64_t)qr.prompt.size() || qr.n_computed + 1 < q.seq_len()) continue;
                     dec_rows += dec_row_tok;
+                    if (cst) cst_blocks += (int64_t)kv_->block_table(qr.id, cg).size() + cslack;
                 }
-                if (full <= tlr_rows && full + dec_rows <= budget && kv_->can_grow(r.id, r.n_computed + full + dec_rows)) {
+                bool cst_fit = true;
+                if (cst) {
+                    for (const StepEntry& pe : plan_.e) cst_blocks += (int64_t)kv_->block_table(pe.seq, cg).size() + cslack;
+                    cst_blocks += std::max<int64_t>((int64_t)kv_->block_table(r.id, cg).size(),
+                                                    (r.n_computed + full + cbs - 1) / cbs) + cslack;
+                    cst_fit = kvcst_fits(cst_blocks);
+                }
+                if (!cst_fit && full <= tlr_rows) ++kvcst().cut;
+                if (full <= tlr_rows && full + dec_rows <= budget && kv_->can_grow(r.id, r.n_computed + full + dec_rows) &&
+                    cst_fit) {
                     want = full;
                     ckpt = ck;
                     tlr = true;

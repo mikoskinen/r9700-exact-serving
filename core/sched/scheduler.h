@@ -341,6 +341,10 @@ public:
     }
     /* See BatchBuilder::step_seqs. */
     const std::vector<uint64_t>* step_seqs(const RadBatch* b) const { return builder_.step_seqs(b); }
+    /* lever CST (kvstream/cst.h): the builder's translated group and rank r's translated arrays in its slab */
+    int32_t  cst_group() const { return builder_.cst_group(); }
+    int32_t* cst_table_dev(int r) const { return builder_.cst_table_dev(r); }
+    int32_t* cst_flat_dev(int r) const { return builder_.cst_flat_dev(r); }
     /* The advance's view of that build on one rank; see BatchBuilder::advance_args. Also carries
      * the serial head's shape, which only the draft passes' modes read. */
     AdvanceArgs advance_args(int rank) const {

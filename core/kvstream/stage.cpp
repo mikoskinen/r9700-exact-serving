@@ -3,6 +3,7 @@
 
 #include "device/device.h"
 #include "kvstream/bind.h"
+#include "kvstream/cst.h"
 #include "kvstream/plan.h"
 #include "runtime/fn4_switch.h"
 #include "runtime/wtab.h"
@@ -75,6 +76,48 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
             continue;
         }
         kb->slot_on = false;
+        /* Qwen CORUN-STRUCT lane, lever CST (kvstream/cst.h): the stage is a fixed capacity of translated slots. A staged pass
+         * whose batch names this rank's translated table takes it with its build's ranges (mirror block b -> slot s(b)); a
+         * staged pass that does not (a batch the builder did not translate) would read and write ids as slots, past or across
+         * the stage: its step fails. A ring pass is today's. */
+        kb->cst_on = false;
+        if (kb->has_cst || kvstream_cst_tokens() > 0) {
+            const KVView v = kv_pass_view(b->phase, b->n_tok, b->n_seq, b->n_spec);
+            if (v == KVView::Stage) {
+                if (!kb->cst_table || b->kv[i].block_table != kb->cst_table) {
+                    kv_binding_enter(*kb, KVView::Ring);
+                    rad_step_fail(c, "kv streaming: lever CST (RADIANCE_FN4_KVS_CST): a staged pass whose build was not "
+                                     "translated (its block table is not the step slab's translated table); on the compact "
+                                     "stage its block ids would address other slots");
+                    continue;
+                }
+                kv_binding_enter(*kb, KVView::Stage);
+                kb->cst_on = true;
+                kb->ride = kb->depth == 1 && kb->stage_apart && kvstream_ride_step(b);
+                kb->stage_runs = kvcst().runs;
+                /* the build kept the decode rows' ids exactly when it rode: a pass riding otherwise would resolve slots as
+                 * ids, or read ids as slots */
+                if (kb->ride != kvcst().ride) {
+                    kb->cst_on = false;
+                    kv_binding_enter(*kb, KVView::Ring);
+                    rad_step_fail(c, "kv streaming: lever CST (RADIANCE_FN4_KVS_CST): the pass's ride (lever RIDE) differs from "
+                                     "its build's translation");
+                    continue;
+                }
+                if (kb->stage.bytes > 0 && b->kv[i].stream->block_bytes > 0) {
+                    const int64_t reach = b->max_ctx_len + b->max_q_len;
+                    const int64_t live_blocks = (reach + b->kv[i].block_size - 1) / std::max<int64_t>(1, b->kv[i].block_size);
+                    const int64_t row = live_blocks * b->kv[i].stream->block_bytes;
+                    if (row > g_pass.live_row) g_pass.live_row = row;
+                    int64_t staged = 0;
+                    for (const KVStageRun& r : kb->stage_runs) staged += r.bytes;
+                    const int64_t bound = staged / b->kv[i].stream->block_bytes;
+                    if (bound > g_pass.bound_blocks) g_pass.bound_blocks = bound;
+                    if ((int64_t)kb->stage_runs.size() > g_pass.runs) g_pass.runs = (int64_t)kb->stage_runs.size();
+                }
+                continue;
+            }
+        }
         const bool was_stage = kb->depth == 1;
         kv_binding_enter(*kb, kv_pass_view(b->phase, b->n_tok, b->n_seq, b->n_spec));
         /* lever RIDE: the trunk MIXED pass of a riding step stages the prefill sequences' ranges and its decode rows attend
@@ -183,15 +226,12 @@ void kvstream_runs(const std::vector<const std::vector<int32_t>*>& tables, int64
 }
 
 bool kvstream_ride_step(const RadBatch* b) {
-    /* the plugin's per-sequence attention (fn4 att_bi) takes decode rows of one depth only (D x qd == DT) */
-    if (!kvstream_ride() || !b || b->phase != RAD_PHASE_MIXED || b->draft_pass != 0 || b->n_seq_decode <= 0 ||
-        b->n_seq_decode >= b->n_seq || b->max_q_len_decode <= 0 ||
-        (int64_t)b->n_tok_decode != (int64_t)b->n_seq_decode * (int64_t)b->max_q_len_decode ||
-        kv_pass_view(b->phase, b->n_tok, b->n_seq, b->n_spec) != KVView::Stage)
-        return false;
+    if (!kvstream_ride() || !b || kv_pass_view(b->phase, b->n_tok, b->n_seq, b->n_spec) != KVView::Stage) return false;
     int streamed = 0;
     for (int i = 0; i < b->n_kv_groups; ++i) streamed += b->kv[i].stream ? 1 : 0;
-    return streamed == 1;
+    /* the rule itself is kvstream_ride_shape's (plan.h), which the builder applies before the batch exists (lever CST) */
+    return kvstream_ride_shape(b->phase, b->draft_pass, (int64_t)b->n_seq, (int64_t)b->n_seq_decode, (int64_t)b->n_tok_decode,
+                               (int64_t)b->max_q_len_decode, streamed);
 }
 
 void kvstream_step_runs(const KVManager& kv, const RadBatch* b, const std::vector<uint64_t>* seqs,
@@ -267,6 +307,19 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
     if (end <= 0 || end > st->host_layer_stride) end = st->host_layer_stride;
     o->src.clear(); o->dst.clear(); o->len.clear();
     o->bytes = 0;
+    /* lever CST (kvstream/cst.h): a translated run, mirror offset `off` to stage offset `dst`; never clipped -- a run past
+     * either end is a translation bug, and copying part of it would leave the attention a partial block */
+    if (b->cst_on) {
+        for (const KVStageRun& r : b->stage_runs) {
+            if (r.dst < 0 || r.off < 0 || r.bytes <= 0 || r.off + r.bytes > st->host_layer_stride || r.dst + r.bytes > b->bytes)
+                return false;
+            o->src.push_back((uint64_t)(uintptr_t)(row + r.off));
+            o->dst.push_back((uint64_t)(uintptr_t)((uint8_t*)b->base + r.dst));
+            o->len.push_back((uint64_t)r.bytes);
+            o->bytes += r.bytes;
+        }
+        return o->bytes > 0;
+    }
     auto add = [&](int64_t off, int64_t n) {
         if (off >= end) return;
         n = std::min(n, end - off);
@@ -454,8 +507,11 @@ int kvstage_run(Ctx* c, int group, int layer, bool after) {
         }
         StageSrc& s = g_src;
         if (!stage_src(c, group, kvb, layer, &s)) {
-            rad_step_fail(c, "kv streaming: a layer needs its prefill stage but the group has no host "
-                             "mirror row for it, so the attention would read an unstaged layer");
+            rad_step_fail(c, kb->cst_on ? "kv streaming: lever CST (RADIANCE_FN4_KVS_CST): a translated range of the pass lies "
+                                          "outside the layer's mirror row or the stage (or the pass has none), so the attention "
+                                          "would read an unstaged layer"
+                                        : "kv streaming: a layer needs its prefill stage but the group has no host "
+                                          "mirror row for it, so the attention would read an unstaged layer");
             return 1;
         }
         /* Nothing pipelined (the pass's first layer): copy now and wait, in the layer's prologue. */
@@ -534,6 +590,7 @@ extern "C" const int32_t* rad_kv_stage_slots(RadCtx* c, rad_kvgroup group) {
     using namespace rad;
     if (!c) return nullptr;
     const KVPoolBinding* b = static_cast<Ctx*>(c)->kv_binding(group);
+    if (b && b->cst_on) return b->cst_flat;   /* lever CST: a translated pass's flat slots (kvstream/cst.h) */
     return b && b->slot_on ? b->slot_flat : nullptr;
 }
 

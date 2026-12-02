@@ -45,6 +45,14 @@ inline bool kvstream_ride() {
     static const bool on = [] { const char* e = std::getenv("RADIANCE_FN4_KVS_RIDE"); return e && *e && *e != '0'; }();
     return on && kvstream_stage_apart();
 }
+/* kvstream_ride_step's rule on a pass's shape (the batch's fields; `streamed` = its streamed groups), for a caller that has the
+ * shape before the batch (the builder, lever CST); the view test (a staged pass) is the caller's. */
+inline bool kvstream_ride_shape(int phase, int draft_pass, int64_t n_seq, int64_t n_seq_decode, int64_t n_tok_decode,
+                                int64_t max_q_len_decode, int streamed) {
+    /* the plugin's per-sequence attention (fn4 att_bi) takes decode rows of one depth only (D x qd == DT) */
+    return kvstream_ride() && phase == RAD_PHASE_MIXED && draft_pass == 0 && n_seq_decode > 0 && n_seq_decode < n_seq &&
+           max_q_len_decode > 0 && n_tok_decode == n_seq_decode * max_q_len_decode && streamed == 1;
+}
 
 /* Qwen build lane, lever KVSC (25.11.2026; RADIANCE_FN4_KVS_SLOT at start, a start-time knob since it re-purposes the stage's
  * allocation; unset / 0 = today in every pass): the one-layer stage beside the ring (kvs_apart) becomes a SLOT CACHE -- the
@@ -61,6 +69,33 @@ inline int kvstream_slot_mode() {
     static const int m = [] { const char* e = std::getenv("RADIANCE_FN4_KVS_SLOT");
                               const int v = e && *e ? std::atoi(e) : 0; return v == 1 || v == 2 ? v : 0; }();
     return m;
+}
+
+/* Qwen CORUN-STRUCT lane, lever CST (02.12.2026, QAMD-KVCST; RADIANCE_FN4_KVS_CST=<tokens> at start, a start-time knob since
+ * it sizes the stage; unset / 0 = today in every pass, byte for byte): the one-layer prefill stage of a streamed group beside
+ * the ring (kvs_apart) is allocated at a FIXED capacity of <tokens> (whole blocks, at most the group's id space) instead of
+ * the group's whole id space (RADIANCE_FN4_KVS_CTX), and every staged pass addresses it through TRANSLATED slots: its build
+ * assigns the blocks of the sequences the pass stages dense stage slots, hands the architecture a block table with those
+ * slots in place of the ids (the rows of a ridden MIXED pass's decode sequences keep their ids: they attend on the ring),
+ * translates the flat slots of the identity store, and the per-layer DMA list copies mirror block b to stage slot s(b)
+ * (core/kvstream/cst.h). Needs kvs_apart; refused together with KVS_SLOT (both re-purpose the stage). */
+inline std::atomic<int64_t>& kvstream_cst_test() {   /* tests: tokens in place of the environment (0 off), -1 = the environment */
+    static std::atomic<int64_t> v{-1};
+    return v;
+}
+inline int64_t kvstream_cst_tokens() {
+    if (const int64_t t = kvstream_cst_test().load(std::memory_order_relaxed); t >= 0) return t;
+    static const int64_t v = [] { const char* e = std::getenv("RADIANCE_FN4_KVS_CST");
+                                  const long long t = e && *e ? std::atoll(e) : 0; return t > 0 ? (int64_t)t : (int64_t)0; }();
+    return v;
+}
+/* The stage's depth in blocks for a group of `block_size` tokens a block whose id space is `context_blocks`: the id space
+ * today, the lever's capacity (whole blocks, at most the id space) with RADIANCE_FN4_KVS_CST. */
+inline int64_t kvstream_stage_blocks(int64_t block_size, int64_t context_blocks) {
+    const int64_t t = kvstream_cst_tokens();
+    if (t <= 0 || block_size <= 0) return context_blocks;
+    const int64_t b = (t + block_size - 1) / block_size;
+    return b < context_blocks ? b : context_blocks;
 }
 
 /* Bytes of the ring view: `slots` blocks, every layer. Inline so that a caller that only lays out a

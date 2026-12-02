@@ -198,6 +198,23 @@ so a bound on the highest id a step names (or on the highest held one, as before
 every retained conversation, and each later prefill paid for all of them. A step whose sequences
 are not known, or whose trunk pass takes the ring, copies up to `KVManager::held_top_blocks`.
 
+### 3.5.2 The compact translated stage (lever CST, `RADIANCE_FN4_KVS_CST`)
+
+The stage above is the group's whole id space one layer deep, so its VRAM grows with the id space
+(`RADIANCE_FN4_KVS_CTX`; 512 B a token a card on Flash-Next). With `RADIANCE_FN4_KVS_CST=<tokens>`
+(beside the ring, `RADIANCE_FN4_KVS_APART=1`) it is that many tokens of whole blocks instead, and
+every staged pass reaches it through slots its build assigns (`core/kvstream/cst.h`): the blocks of
+the sequences the pass stages get dense slots, the architecture's block table names the slots (a
+riding decode row keeps its ids), the identity store takes the translated flat slots
+(`rad_kv_stage_slots`; a row whose position the card sets gets its slot from the advance's twin of
+the group), and each layer's list copies mirror block b to slot s(b). A translated pass reads the
+bytes the identity stage gives it at other addresses, with the same kernels, order, launches and
+ordering rules. A staged pass that does not ride stages every one of its sequences (a MIXED step's
+MTP history pass: every decoder's whole history), so such a step fits only when the step's union
+fits the capacity: lever TLR's pieces ride BI5's decode turn only then, and any other build past the
+capacity is refused by the builder. Tests: `kvcst_test` (the byte model and its mutations),
+`sched_test` `lever_cst_...` (the slab and the twin), `runtime_test` `lever_cst_...` (the view).
+
 ### 3.6 The ABI surface
 
 `RadKVStream` (`abi/rad_runtime.h`) is one group's fixed view: the mirror, the per-layer residency

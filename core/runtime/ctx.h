@@ -171,6 +171,9 @@ struct KVViewState {
 struct KVStageRun {
     int64_t off   = 0;
     int64_t bytes = 0;
+    /* lever CST (kvstream/cst.h): the range's offset in the stage when it is not `off` (a translated slot run: mirror
+     * block b at stage slot s(b)); -1 = identity, today's every range. */
+    int64_t dst   = -1;
 };
 
 struct KVPoolBinding {
@@ -219,6 +222,14 @@ struct KVPoolBinding {
     int32_t*    slot_flat = nullptr;     /* device: [max_tok] the build's flat slots, translated (the identity store's) */
     std::vector<RadEvent> slot_ev;       /* per bound layer: the last promotion list of that layer on this rank */
     std::vector<uint8_t>  slot_ev_live;  /* per bound layer: a list was handed over since bring-up */
+    /* Qwen CORUN-STRUCT lane, lever CST (RADIANCE_FN4_KVS_CST, core/kvstream/cst.h): the stage is a fixed capacity of
+     * translated slots. Every staged pass must name `cst_table` (this rank's translated block table in the step slab) as the
+     * group's block table; kvstream_enter then takes the stage with the build's translated ranges (cst_on), and the identity
+     * store takes `cst_flat` (rad_kv_stage_slots). A staged pass naming another table fails its step. Unset: has_cst false. */
+    bool        has_cst = false;
+    bool        cst_on = false;
+    int32_t*    cst_table = nullptr;     /* device: [rows, pitch] the build's block table, stage slots for staged rows */
+    int32_t*    cst_flat = nullptr;      /* device: [max_tok] the build's flat slots, translated (the identity store's) */
 };
 
 /* The KV stage's driver (kvstream/stage.cpp), declared here for Ctx::tape_kv_stage. */

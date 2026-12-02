@@ -22,6 +22,7 @@
 #include "kvstream/bind.h"
 #include "kvstream/plan.h"
 #include "kvstream/stage.h"
+#include "kvstream/cst.h"
 #include "runtime/rank_barrier.h"
 #include "runtime/residency.h"
 #include "runtime/rowprefetch.h"
@@ -2168,6 +2169,91 @@ TEST(a_slot_view_pass_names_the_slots_and_its_ring_operand_still_the_ring) {
     CHECK_OK(issue_once(g, 0, op_g, { ring1 }));
     REQUIRE_EQ(g_rec.size(), (size_t)1);
     CHECK(g_rec[0].t[0].data == (void*)(g_slot_pool + b.ring.bytes + 6 * lbpb));   /* not the ring */
+}
+
+/* Qwen CORUN-STRUCT lane, lever CST (core/kvstream/cst.h): a staged pass whose batch names the binding's translated table takes
+ * the compact stage (`cap` blocks one layer deep beside the ring) with its build's ranges: each layer's copy lands mirror block b
+ * at stage slot s(b) (KVStageRun::dst), the identity store takes the translated flat slots (rad_kv_stage_slots), and the view
+ * answers 2 (a stage beside the ring) as today's. A staged pass naming any other table fails its step (its ids would address
+ * other slots); a ring pass is today's (no stage, no translated slots). The ranges here are what a build publishes (kvcst()). */
+extern "C" const int32_t* rad_kv_stage_slots(RadCtx* c, rad_kvgroup group);   /* kvstream/stage.cpp (arch/common/rad_arch.h) */
+alignas(64) uint8_t g_cst_pool[2 * 8 * 32 + 6 * 32];
+alignas(64) uint8_t g_cst_mirror[2 * 64 * 32];
+TEST(lever_cst_a_translated_pass_copies_its_ranges_to_slots_and_an_untranslated_staged_pass_fails) {
+    const int64_t block = 4, hd = 4, lbpb = block * 2 * hd;   /* 32 bytes: one fp8 block of one layer, one head */
+    const int64_t ring_slots = 8, n_layers = 2, ctx_blocks = 64, cap = 6;
+    for (size_t i = 0; i < sizeof g_cst_mirror; ++i) g_cst_mirror[i] = (uint8_t)(i * 7 + 3);
+    std::memset(g_cst_pool, 0xee, sizeof g_cst_pool);
+    RadKVStream st{};
+    st.host = g_cst_mirror;
+    st.block_bytes = lbpb;
+    st.host_layer_stride = ctx_blocks * lbpb;
+    st.host_bytes = n_layers * ctx_blocks * lbpb;
+    st.slots = ring_slots;
+    std::vector<int32_t> table(16, 0), other(16, 0), flat(16, 0);
+    rad::KVPoolBinding b;
+    b.pool_base = g_cst_pool;
+    b.dtype = RAD_F8E4M3;
+    b.rank = 4;
+    b.shape[1] = 1; b.shape[2] = block; b.shape[3] = 2 * hd;
+    b.layer_slot = { 0, 1 };
+    b.ring.layer_stride = ring_slots * lbpb; b.ring.bytes = n_layers * ring_slots * lbpb; b.ring.shape0 = ring_slots;
+    b.has_stage = true; b.stage_apart = true;
+    b.stage.layer_stride = cap * lbpb; b.stage.bytes = cap * lbpb; b.stage.depth = 1; b.stage.shape0 = cap;
+    b.stage.base_off = b.ring.bytes;
+    b.has_cst = true; b.cst_table = table.data(); b.cst_flat = flat.data();
+    rad::kv_binding_enter(b, rad::KVView::Ring);
+    Fixture f;
+    f.kv.assign(2, rad::KVPoolBinding{});
+    f.kv[1] = b;
+    CHECK_OK(f.start());
+    rad::KVCstState& cs = rad::kvcst();
+    cs = rad::KVCstState{};
+    cs.group = 1; cs.cap = cap; cs.bs = block; cs.bb = lbpb; cs.ride = false;
+    cs.runs = { rad::KVStageRun{ 10 * lbpb, 2 * lbpb, 0 }, rad::KVStageRun{ 40 * lbpb, lbpb, 2 * lbpb },
+                rad::KVStageRun{ 3 * lbpb, 3 * lbpb, 3 * lbpb } };
+    RadKVGroupBatch kg[1]{};
+    kg[0].group = 1; kg[0].stream = &st; kg[0].block_table = table.data(); kg[0].block_size = (int32_t)block;
+    kg[0].block_table_pitch = 16; kg[0].max_blocks = 16;
+    f.batch.kv = kg;
+    f.batch.n_kv_groups = 1;
+    const uint8_t* stage = g_cst_pool + b.ring.bytes;
+    int64_t diff = 0;
+    int views = 0;
+    CHECK_OK(f.step(16, 0, [&](Ctx& c) {
+        for (int layer = 0; layer < 2; ++layer) {
+            views += rad_kv_stage_layer(&c, 1, &kg[0], layer) == 2;
+            CHECK(rad_kv_stage_slots(&c, 1) == flat.data());
+            CHECK(c.kv_binding(1)->cst_on);
+            CHECK_EQ(c.kv_binding(1)->depth, (int64_t)1);
+            CHECK_OK(rad_stream_sync(c.stream()));
+            for (const rad::KVStageRun& r : cs.runs)
+                diff += std::memcmp(stage + r.dst, g_cst_mirror + layer * ctx_blocks * lbpb + r.off, (size_t)r.bytes) != 0;
+        }
+    }));
+    CHECK_EQ(views, 2);
+    CHECK_EQ(diff, (int64_t)0);
+    /* nothing past the capacity was written: the pool ends at the stage's last slot */
+    CHECK((int64_t)sizeof g_cst_pool == b.ring.bytes + cap * lbpb);
+    /* a staged pass naming the slab's own table: refused */
+    kg[0].block_table = other.data();
+    const int st1 = f.step(16, 1, [&](Ctx& c) { (void)rad_kv_stage_layer(&c, 1, &kg[0], 0); });
+    CHECK(st1 < 0);
+    CHECK(std::strstr(f.ctx.step_error(), "lever CST") != nullptr);
+    /* a ring pass: today's ring view, no translated slots */
+    CHECK_OK(f.step(1, 2, [&](Ctx& c) {
+        CHECK_EQ(rad_kv_stage_layer(&c, 1, &kg[0], 0), 0);
+        CHECK(rad_kv_stage_slots(&c, 1) == nullptr);
+        CHECK(!c.kv_binding(1)->cst_on);
+        CHECK_EQ(c.kv_binding(1)->depth, (int64_t)0);
+    }));
+    /* the negative control: a translated run whose slot lies past the capacity is refused, not clipped */
+    kg[0].block_table = table.data();
+    cs.runs = { rad::KVStageRun{ 0, 2 * lbpb, (cap - 1) * lbpb } };
+    const int st2 = f.step(16, 3, [&](Ctx& c) { (void)rad_kv_stage_layer(&c, 1, &kg[0], 0); });
+    CHECK(st2 < 0);
+    CHECK(std::strstr(f.ctx.step_error(), "a translated range") != nullptr);
+    rad::kvcst() = rad::KVCstState{};
 }
 
 TEST(a_streamed_groups_layers_may_all_alias_one_pool_slot) {

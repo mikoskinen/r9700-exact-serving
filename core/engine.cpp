@@ -16,6 +16,7 @@
 #include "device/device.h"
 #include "format/radfile.h"
 #include "gen_config.h"
+#include "kvstream/cst.h"
 #include "kvstream/plan.h"
 #include "kvstream/stage.h"
 #include "sample/accept.h"
@@ -976,6 +977,32 @@ void Engine::rank_loop(int index) {
 }
 
 /* ------------------------------------------------------------------ the scheduler thread */
+/* lever CST (RADIANCE_FN4_KVS_CST, core/kvstream/cst.h): after the scheduler's builder carved its slab. start() checked the
+ * group and the capacity; the builder must translate the same group, and every rank's binding learns its translated arrays. */
+int Engine::kvcst_bind() {
+    if (cst_group_ < 0) return RAD_OK;
+    if (sched_.cst_group() != cst_group_) {
+        RAD_ERR("lever CST (RADIANCE_FN4_KVS_CST) refused: the step builder translates group %d, the streamed group is %d",
+                (int)sched_.cst_group(), (int)cst_group_);
+        return RAD_E_STATE;
+    }
+    for (size_t i = 0; i < ranks_.size(); ++i) {
+        KVPoolBinding* kb = ranks_[i]->ctx.kv_binding(cst_group_);
+        int32_t* t = sched_.cst_table_dev((int)i);
+        int32_t* f = sched_.cst_flat_dev((int)i);
+        if (!kb || !t || !f) {
+            RAD_ERR("lever CST (RADIANCE_FN4_KVS_CST) refused: rank %zu has no translated arrays in its step slab", i);
+            return RAD_E_STATE;
+        }
+        kb->has_cst = true;
+        kb->cst_on = false;
+        kb->cst_table = t;
+        kb->cst_flat = f;
+    }
+    kvcst().group = cst_group_;
+    return RAD_OK;
+}
+
 int Engine::prepare_release(const RadBatch* b, bool switches) {
     /* fn4: runtime switch changes (POST /admin/fn4) land here, with every rank thread parked, so
      * every rank issues this step under one setting (runtime/fn4_switch.h). Nothing queued: one
@@ -3639,6 +3666,8 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     /* tp8 S5: lane 0 takes its share of the cards before init */
     if ((pp_on() || bgl1m_) && n_lanes_ > 1) sched_.set_lanes(n_lanes_, &lanes_);
     RAD_TRY(sched_.init(ranks_[0]->program, cfg_, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
+    /* lever CST: every rank's binding names its translated arrays in the step slab, and the builder starts translating */
+    RAD_TRY(kvcst_bind());
     /* tp8 S5: the other lanes' schedulers (engine_lanes.cpp) */
     if ((pp_on() || bgl1m_) && n_lanes_ > 1) RAD_TRY(lanes_init(rio));
     /* qfn hero image: the image's switch values, queued for the first step. After the schedulers' init (Qwen loop round 44, FINDINGS

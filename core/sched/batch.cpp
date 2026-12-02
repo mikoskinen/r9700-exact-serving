@@ -5,6 +5,7 @@
 #include "derive.h"
 #include "device/device.h"
 #include "kvstream/bind.h"
+#include "kvstream/plan.h"
 #include "kvstream/slotc.h"
 
 #include <algorithm>
@@ -126,8 +127,10 @@ void BatchBuilder::carve(Set& s, char* h) {
     pair(&s.h_rpos,   &s.d_rpos,   S);
     pair(&s.h_tlen,   &s.d_tlen,   S);
     pair(&s.h_arow,   &s.d_arow,   S);
-    s.h_grp = ::rad::carve<AdvGroup>(h, oh, (int64_t)s.groups.size());
-    s.d_grp = ::rad::carve<AdvGroup>(d, od, (int64_t)s.groups.size());
+    /* lever CST: one more AdvGroup, the streamed group's twin over its translated arrays (cst_translate) */
+    const int64_t n_adv = (int64_t)s.groups.size() + (cst_group_ >= 0 ? 1 : 0);
+    s.h_grp = ::rad::carve<AdvGroup>(h, oh, n_adv);
+    s.d_grp = ::rad::carve<AdvGroup>(d, od, n_adv);
     for (size_t gi = 0; gi < s.groups.size(); ++gi) {
         Group& g = s.groups[gi];
         pair(&g.h_slot, &g.d_slot, T);
@@ -171,8 +174,24 @@ void BatchBuilder::carve(Set& s, char* h) {
             bt_n += align_up(R * g.max_blocks * (int64_t)sizeof(int32_t), k_carve_align) /
                     (int64_t)sizeof(int32_t);
         }
+        /* lever CST: the translated table ([R, max_blocks] of the streamed group), flat slots ([max_tok]) and the twin's
+         * `used` ([max_seqs]), device-only like the tables: a translated build stages them as payload */
+        if (cst_group_ >= 0 && (size_t)cst_group_ < s.groups.size()) {
+            const int64_t a = k_carve_align / (int64_t)sizeof(int32_t);
+            auto words = [&](int64_t n) { return (n + a - 1) / a * a; };
+            s.cst_tab_fix = bt_n;   bt_n += words(R * s.groups[(size_t)cst_group_].max_blocks);
+            s.cst_flat_fix = bt_n;  bt_n += words(T);
+            s.cst_used_fix = bt_n;  bt_n += words(S);
+        }
         pair(&s.bt_h0, &s.bt_d0, bt_n);
         for (Group& g : s.groups) g.d_bt = s.bt_d0 ? s.bt_d0 + g.bt_fix : nullptr;
+        if (cst_group_ >= 0 && s.bt_d0) {
+            s.d_cst_tab  = s.bt_d0 + s.cst_tab_fix;
+            s.d_cst_flat = s.bt_d0 + s.cst_flat_fix;
+            s.d_cst_used = s.bt_d0 + s.cst_used_fix;
+        } else {
+            s.d_cst_tab = s.d_cst_flat = s.d_cst_used = nullptr;
+        }
     }
     s.host_bytes = oh;
     s.dev_bytes  = od;
@@ -416,6 +435,22 @@ int BatchBuilder::layout(Program& prog, const Config& cfg) {
      * block there is because a window is not block-aligned and can straddle one extra block. */
     max_ctx_ = cfg.max_ctx > 0 ? cfg.max_ctx : prog.meta.n_ctx_train;
     if (max_ctx_ <= 0) max_ctx_ = cfg.max_tok;
+
+    /* lever CST (kvstream/cst.h): the streamed group's translated arrays, carved only while the lever is set and a ring is
+     * asked for, for the group a streamed run streams (kv_stream_group's candidate rule, kvstream/plan.cpp: the widest full
+     * group from group 1 that owns bytes and is not dense-read; the engine checks it against the carve's), or for the group a
+     * test names. Inline rather than plan.cpp's, so a binary linking the builder links no KV manager. */
+    cst_group_ = cst_force_;
+    if (cst_group_ < 0 && kvstream_cst_tokens() > 0 && cfg.kv_resident > 0) {
+        int64_t widest = 0;
+        for (size_t g = 1; g < prog.kv_groups.size(); ++g) {
+            const KVGroupInfo& gi = prog.kv_groups[g];
+            if (gi.decl.kind != RAD_KV_FULL || gi.zero || gi.dense_read || gi.bytes_per_block <= widest) continue;
+            widest = gi.bytes_per_block;
+            cst_group_ = (int32_t)g;
+        }
+    }
+    if (cst_group_ >= (int32_t)kvgeom_.g.size() || (cst_group_ >= 0 && !kvgeom_.g[(size_t)cst_group_].paged)) cst_group_ = -1;
 
     /* Conv rolling window: width-1 entries of history plus the whole speculative window, so a
      * rejection reads back at the slot the last accepted token left (spec §10). Taken from the
@@ -689,6 +724,24 @@ int BatchBuilder::run_derivations(const StepPlan& plan, Set& s) {
 }
 
 /* ------------------------------------------------------------------ per-group fill */
+void BatchBuilder::stage_words(const Set& s, int64_t dst, int64_t src, int64_t n) {
+    int64_t db = s.bt_base + dst * (int64_t)sizeof(int32_t);
+    int64_t sb = s.bt_base + src * (int64_t)sizeof(int32_t);
+    int64_t nb = n * (int64_t)sizeof(int32_t);
+    if (!ranges_.empty()) {
+        RadCopyRange& b = ranges_.back();
+        if (b.src + b.bytes == sb && b.dst + b.bytes == db && b.bytes < k_range_max) {
+            const int64_t t = std::min(nb, k_range_max - b.bytes);
+            b.bytes += t; db += t; sb += t; nb -= t;
+        }
+    }
+    while (nb > 0) {
+        const int64_t t = std::min(nb, k_range_max);
+        ranges_.push_back(RadCopyRange{ sb, db, t });
+        db += t; sb += t; nb -= t;
+    }
+}
+
 int BatchBuilder::build_groups(const StepPlan& plan, const IKVManager& kv, Set& s, Out& o) {
     const int64_t n_seq = (int64_t)plan.e.size();
     int32_t* const pay = s.bt_h0;   /* payload: the table entries this build restages */
@@ -697,23 +750,7 @@ int BatchBuilder::build_groups(const StepPlan& plan, const IKVManager& kv, Set& 
     /* Stage `n` payload words from word `src` to word `dst` of the card's table region, as ranges
      * of at most k_range_max bytes. A run continuing the last range extends it, so consecutive
      * whole rows become a few ranges instead of one per row. */
-    auto stage = [&](int64_t dst, int64_t src, int64_t n) {
-        int64_t db = s.bt_base + dst * (int64_t)sizeof(int32_t);
-        int64_t sb = s.bt_base + src * (int64_t)sizeof(int32_t);
-        int64_t nb = n * (int64_t)sizeof(int32_t);
-        if (!ranges_.empty()) {
-            RadCopyRange& b = ranges_.back();
-            if (b.src + b.bytes == sb && b.dst + b.bytes == db && b.bytes < k_range_max) {
-                const int64_t t = std::min(nb, k_range_max - b.bytes);
-                b.bytes += t; db += t; sb += t; nb -= t;
-            }
-        }
-        while (nb > 0) {
-            const int64_t t = std::min(nb, k_range_max);
-            ranges_.push_back(RadCopyRange{ sb, db, t });
-            db += t; sb += t; nb -= t;
-        }
-    };
+    auto stage = [&](int64_t dst, int64_t src, int64_t n) { stage_words(s, dst, src, n); };
 
     /* Reset every group's row: a sequence with no state in a group must read -1, not a stale slot
      * from the previous step. */
@@ -923,6 +960,137 @@ int BatchBuilder::build_groups(const StepPlan& plan, const IKVManager& kv, Set& 
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ lever CST */
+/* From the carve's offsets (the table region at bt_base on every rank's slab), which init() fixes before any build carves
+ * the d_* pointers. */
+int32_t* BatchBuilder::cst_table_dev(int r) const {
+    if (cst_group_ < 0 || r < 0 || (size_t)r >= set_.dev.size() || !set_.dev[(size_t)r]) return nullptr;
+    return reinterpret_cast<int32_t*>(static_cast<char*>(set_.dev[(size_t)r]) + set_.bt_base) + set_.cst_tab_fix;
+}
+
+int32_t* BatchBuilder::cst_flat_dev(int r) const {
+    if (cst_group_ < 0 || r < 0 || (size_t)r >= set_.dev.size() || !set_.dev[(size_t)r]) return nullptr;
+    return reinterpret_cast<int32_t*>(static_cast<char*>(set_.dev[(size_t)r]) + set_.bt_base) + set_.cst_flat_fix;
+}
+
+/* kvstream/cst.h: a build whose pass takes the stage view names the translated table. Its staged sequences are the ones
+ * today's stage copies for the pass: every sequence, but a riding pass's decode rows (kvstream_ride_shape on the batch's own
+ * shape; their table rows keep the ids, copied on the card after the upload). The staged rows and the flat slots join the
+ * payload; the twin AdvGroup (the group over the translated arrays) joins the prefix, so the advance gives a card row its
+ * translated slot from the position it sets. The DMA ranges go to kvcst() for the pass's kvstream_enter. */
+int BatchBuilder::cst_translate(const StepPlan& plan, const IKVManager& kv, Set& s, Out& o, int64_t n_tok, int32_t max_q_dec) {
+    const size_t gi = (size_t)cst_group_;
+    KVCstState& st = kvcst();
+    if (!kvcst_on() || st.group != cst_group_ || gi >= s.groups.size() || !s.d_cst_tab || o.kv.empty()) return RAD_OK;
+    const RadKVStream* sv = o.kv[0][gi].stream;
+    const int64_t n_seq = (int64_t)plan.e.size();
+    if (!sv || kv_pass_view(plan.phase, n_tok, n_seq, plan.n_spec) != KVView::Stage) return RAD_OK;
+    int streamed = 0;
+    for (size_t g = 0; g < s.groups.size(); ++g) streamed += o.kv[0][g].stream ? 1 : 0;
+    const bool ride = kvstream_ride_shape(plan.phase, plan.draft_pass, n_seq, plan.n_seq_decode, plan.n_tok_decode,
+                                          (int64_t)max_q_dec, streamed);
+    const Group& g = s.groups[gi];
+    const int64_t pitch = pitch_[gi];
+    KVCstBuild& in = cst_in_;
+    in.pitch = pitch;
+    in.bs = g.block_size;
+    in.bb = sv->block_bytes;
+    in.cap = st.cap;
+    in.n_blocks = sv->block_bytes > 0 ? sv->host_layer_stride / sv->block_bytes : 0;
+    in.slot = g.h_slot;
+    in.n_tok = n_tok;
+    in.fill_riding = false;   /* a riding row's ids are copied on the card from the slab's own rows */
+    in.rows.resize((size_t)n_seq);
+    int64_t k = 0, ndev = 0;
+    for (int64_t i = 0; i < n_seq; ++i) {
+        const StepEntry& e = plan.e[(size_t)i];
+        KVCstRow& r = in.rows[(size_t)i];
+        r.table = &kv.block_table(e.seq, (int32_t)gi);
+        r.staged = !ride || i >= plan.n_seq_decode;
+        r.dev = e.dev;
+        r.tok0 = k;
+        r.n_tok = e.n_tokens;
+        k += e.n_tokens;
+        ndev += e.dev ? 1 : 0;
+        if (e.dev && !r.staged) {
+            /* the advance would write a riding row's slots through the twin from its ids: never built (a riding pass is a
+             * trunk MIXED pass the host plans exactly) */
+            RAD_ERR("step batch: lever CST (RADIANCE_FN4_KVS_CST): a riding MIXED pass holds a decode row whose position the "
+                    "card sets (sequence %llu); the translated stage has no slot for it", (unsigned long long)e.seq);
+            return RAD_E_STATE;
+        }
+    }
+    const int rc = cst_map_.translate(in, &cst_out_);
+    if (rc == 1) {
+        ++st.refused;
+        RAD_ERR("step batch: lever CST (RADIANCE_FN4_KVS_CST): a %s pass (phase %d, draft pass %d) of %lld sequences stages %lld "
+                "blocks of group %d, past the stage's %lld (%lld tokens). A staged pass that does not ride copies every one of its "
+                "sequences' histories (a MIXED step's MTP history pass: every decoder's); raise RADIANCE_FN4_KVS_CST to the "
+                "running set's context, or keep such steps from forming (lever TLR's gate does for BI5's decode turn)",
+                plan.draft_pass ? "draft" : "trunk", (int)plan.phase, (int)plan.draft_pass, (long long)n_seq,
+                (long long)cst_out_.blocks, (int)gi, (long long)st.cap, (long long)(st.cap * st.bs));
+        return RAD_E_FULL;
+    }
+    if (rc < 0) {
+        RAD_ERR("step batch: lever CST (RADIANCE_FN4_KVS_CST): the translation of a staged build of %lld sequences failed: %s "
+                "(a table past the pitch, an id past the id space, or a staged token whose block its table does not name)",
+                (long long)n_seq, rad_strerror(rc));
+        return rc;
+    }
+    /* the payload: every staged row whole at the pitch (the card's rows are the build's only), then the flat slots */
+    int32_t* const pay = s.bt_h0;
+    int64_t np = pay_words_;
+    for (int64_t i = 0; i < n_seq; ++i) {
+        if (!in.rows[(size_t)i].staged) continue;
+        std::memcpy(pay + np, cst_out_.table.data() + i * pitch, (size_t)pitch * sizeof(int32_t));
+        stage_words(s, s.cst_tab_fix + i * pitch, np, pitch);
+        np += pitch;
+    }
+    if (n_tok > 0) {
+        std::memcpy(pay + np, cst_out_.flat.data(), (size_t)n_tok * sizeof(int32_t));
+        stage_words(s, s.cst_flat_fix, np, n_tok);
+        np += n_tok;
+    }
+    pay_words_ = np;
+    /* the twin: the group's header over the translated table, flat slots and a `used` scratch */
+    {
+        const char* d0 = static_cast<const char*>(s.dev[0]);
+        AdvGroup& t = s.h_grp[s.groups.size()];
+        t = s.h_grp[gi];
+        t.slot_off = (const char*)s.d_cst_flat - d0;
+        t.used_off = (const char*)s.d_cst_used - d0;
+        t.bt_off   = (const char*)s.d_cst_tab - d0;
+        t.ring = 0;
+        t.ring_blocks = 0;
+        last_adv_groups_ = (int32_t)s.groups.size() + 1;
+    }
+    for (size_t r = 0; r < ranks_.size(); ++r) o.kv[r][gi].block_table = on_rank(s.dev[r], s.dev[0], s.d_cst_tab);
+    cst_build_ = true;
+    cst_ride_rows_ = ride ? plan.n_seq_decode : 0;
+    /* the pass's ranges, for kvstream_enter on every rank */
+    st.runs = cst_out_.runs;
+    st.runs_build = ++cst_serial_;
+    st.ride = ride;
+    ++st.builds;
+    st.ridden += ride ? 1 : 0;
+    st.dev_rows += ndev;
+    st.blocks += cst_out_.blocks;
+    st.ranges += (int64_t)cst_out_.runs.size();
+    st.max_blocks = std::max(st.max_blocks, cst_out_.blocks);
+    static const bool trace = std::getenv("RADIANCE_KV_STAGE_TRACE") != nullptr;
+    if (trace)
+        RAD_INFO("lever CST: build %lld phase %d pass %d: %lld sequences (%lld staged, %lld riding, %lld card rows), %lld tokens: "
+                 "%lld of %lld slots, %lld ranges", (long long)cst_serial_, (int)plan.phase, (int)plan.draft_pass,
+                 (long long)n_seq, (long long)cst_out_.staged_rows, (long long)cst_ride_rows_, (long long)ndev, (long long)n_tok,
+                 (long long)cst_out_.blocks, (long long)st.cap, (long long)cst_out_.runs.size());
+    if (st.builds == 1 || st.builds % 4096 == 0)
+        RAD_INFO("lever CST: %lld translated builds (%lld riding, %lld card rows), slots used at most %lld of %lld, %.1f ranges a "
+                 "build; %lld refused, %lld TLR pieces left to their lone step by the gate", (long long)st.builds,
+                 (long long)st.ridden, (long long)st.dev_rows, (long long)st.max_blocks, (long long)st.cap,
+                 (double)st.ranges / (double)st.builds, (long long)st.refused, (long long)st.cut);
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ build */
 const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, int step) {
     if (plan.e.empty()) return nullptr;
@@ -978,10 +1146,14 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         pitch_[gi] = pitch;
         pay_need += n_seq * pitch * (int64_t)sizeof(int32_t);
     }
+    /* lever CST: a translated build's staged rows and flat slots (cst_translate) */
+    if (cst_group_ >= 0) pay_need += (n_seq * pitch_[(size_t)cst_group_] + plan.n_tok) * (int64_t)sizeof(int32_t);
     /* The span: fixed prefix, payload and range list, each at its bound (one range per row or
      * state group plus one per k_range_max of payload). Only what the build uses is held once
      * known. */
-    const int64_t max_ranges = pay_need / k_range_max + n_seq * (int64_t)s.groups.size() + 1;
+    /* lever CST: a translated build's rows and flat slots, one range more each (pay_need above holds their words) */
+    const int64_t max_ranges = pay_need / k_range_max + n_seq * (int64_t)s.groups.size() + 1 +
+                               (cst_group_ >= 0 ? n_seq + 1 : 0);
     int64_t off = 0;
     const int64_t need = align_up(s.bt_base + align_up(pay_need, 16) +
                                   max_ranges * (int64_t)sizeof(RadCopyRange), k_carve_align);
@@ -1214,6 +1386,16 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         RAD_ERR("step batch: build_groups -> %s", rad_strerror(st));
         return nullptr;
     }
+    /* lever CST (kvstream/cst.h): a staged build of the streamed group takes the translated stage; its arrays join the
+     * payload and the twin AdvGroup the prefix, both uploaded below */
+    last_adv_groups_ = (int32_t)s.groups.size();
+    cst_build_ = false;
+    if (cst_group_ >= 0) {
+        if (int st = cst_translate(plan, kv, s, o, n_tok, max_q_dec); st < 0) {
+            forget_tables();
+            return nullptr;
+        }
+    }
     const int64_t rng_at = s.bt_base + align_up(pay_words_ * (int64_t)sizeof(int32_t), 16);
     const int n_rng = (int)ranges_.size();
     if (n_rng > max_ranges) {
@@ -1245,6 +1427,21 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
             forget_tables();
             RAD_ERR("step batch: rank %zu's upload -> %s", r, rad_strerror(st));
             return nullptr;
+        }
+    }
+    /* lever CST: a riding build's decode rows keep their ids in the translated table (their ring resolve maps ids): the
+     * slab's rows [0, n_seq_decode) of the group, current after the upload above, copied on the card in stream order */
+    if (cst_build_ && cst_ride_rows_ > 0) {
+        const Group& g = s.groups[(size_t)cst_group_];
+        const int64_t bytes = cst_ride_rows_ * pitch_[(size_t)cst_group_] * (int64_t)sizeof(int32_t);
+        for (size_t r = 0; r < ranks_.size(); ++r) {
+            const int st = rad_memcpy_async(on_rank(s.dev[r], s.dev[0], s.d_cst_tab), on_rank(s.dev[r], s.dev[0], g.d_bt),
+                                            bytes, ranks_[r].stream);
+            if (st < 0) {
+                forget_tables();
+                RAD_ERR("step batch: rank %zu's translated table (lever CST) -> %s", r, rad_strerror(st));
+                return nullptr;
+            }
         }
     }
 
@@ -1442,7 +1639,8 @@ AdvanceArgs BatchBuilder::advance_args(int rank) const {
     const char* d0 = static_cast<const char*>(s.dev[0]);
     auto off = [&](const void* p) { return (int64_t)((const char*)p - d0); };
     a.n_seq    = (int32_t)last_n_seq_;
-    a.n_groups = (int32_t)s.groups.size();
+    /* lever CST: a translated build's twin group too (its last entry), so a card row's translated slots follow its position */
+    a.n_groups = last_adv_groups_ > 0 ? last_adv_groups_ : (int32_t)s.groups.size();
     a.slab     = static_cast<char*>(s.dev[(size_t)rank]);
     a.tok_off  = off(s.d_tok);
     a.pos_off  = off(s.d_pos);
