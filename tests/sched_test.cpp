@@ -1418,6 +1418,93 @@ TEST(qamd_l1_lgf_and_tif_lone_at_the_served_geometry) {
     rad::fn4::apply_pending(1, da);
 }
 
+/* qamd L1 lane (02.12.2026): the AgentX replay's plans through the REAL scheduler -- L1_REPLAY_IN names a file of lines
+ * 'ti lin n dec' (sched_tail_inner, the snapshot the fake cache holds besides every multiple of 2,048 below it, the prompt's
+ * tokens, a decoder running beside it 0 / 1) at the served geometry (interval 2,048, budget 4,096, span 2, tail grid 256,
+ * resume_cold 2, BI chunking 5, TLR 1,536 with a decoder); L1_REPLAY_OUT gets one line each: the input, the resume, then every
+ * prefill step 'ctx:rows:inner:mixed'. replay/dumpcmp.py compares them with tmgreplay.py's plans; a control tree's dump
+ * (the same case on the base) with this tree's at 4 = the plan identity. Without L1_REPLAY_IN: nothing (passes). */
+TEST(qamd_l1_replay_dump_of_agentx_plans) {
+    const char* in = std::getenv("L1_REPLAY_IN");
+    const char* outp = std::getenv("L1_REPLAY_OUT");
+    if (!in || !*in || !outp || !*outp) return;
+    FILE* fi = std::fopen(in, "r");
+    FILE* fo = std::fopen(outp, "w");
+    REQUIRE(fi != nullptr);
+    REQUIRE(fo != nullptr);
+    std::string err;
+    int da[rad::fn4::kSwitches];
+    long long ti = 0, lin = 0, n = 0, dec = 0;
+    int lines = 0;
+    while (std::fscanf(fi, "%lld %lld %lld %lld", &ti, &lin, &n, &dec) == 4) {
+        CHECK(rad::fn4::request("resume_cold", 2, &err));
+        CHECK(rad::fn4::request("sched_tail_grid", 256, &err));
+        CHECK(rad::fn4::request("sched_tail_inner", (int)ti, &err));
+        CHECK(rad::fn4::request("sched_bi_chunk", 5, &err));
+        CHECK(rad::fn4::request("sched_bi_ride", dec ? 1536 : 0, &err));
+        rad::fn4::apply_pending(0, da);
+        {
+            Fixture f;
+            f.build(20480, 64, 4096, 262144);   /* 327,680 tokens of blocks, budget 4,096, contexts to 256k */
+            f.prog.meta.n_vocab = 400000;       /* the prompts' ids 1000 + i reach past 65,536 */
+            f.prog.meta.n_ctx_train = 262144;
+            f.cfg.checkpoint_interval = 2048;
+            f.cfg.prefill_span = 2;
+            f.cfg.prefix_exact = true;
+            CHECK_OK(f.start());
+            f.sch.set_tail_inner_capable(true);
+            f.sch.set_tail_inner_pieces(true);
+            f.pc.interval = 2048;
+            uint64_t d = 0;
+            if (dec) {
+                auto rd = f.request(100, 2000);
+                for (int i = 0; i < 100; ++i) rd->prompt[(size_t)i] = 30000 + i;
+                rd->ignore_eos = true;
+                d = f.add(std::move(rd));
+                for (int k = 0; k < 3 && f.sch.step(); ++k) f.commit_plain();
+            }
+            if (lin > 0) {
+                f.pc.seed((int)n);
+                f.pc.lin = (int32_t)lin;
+                f.pc.src = 3;
+            }
+            const uint64_t a = f.submit((int)n, 2);
+            std::string row;
+            int64_t resumed = -1;
+            for (int k = 0; k < 400 && f.sch.step(); ++k) {
+                bool has_d = false, mine = false;
+                for (const StepEntry& e : f.sch.plan().e) has_d = has_d || (e.seq == d && !e.is_prefill);
+                for (const StepEntry& e : f.sch.plan().e)
+                    if (e.seq == a && e.is_prefill) {
+                        mine = true;
+                        if (resumed < 0) resumed = e.ctx_len;
+                        const int64_t inner = e.ckpt_tok >= 0 && e.ckpt_tok < e.n_tokens - 1 ? (int64_t)e.ctx_len + e.ckpt_tok + 1 : -1;
+                        row += " " + std::to_string(e.ctx_len) + ":" + std::to_string(e.n_tokens) + ":" + std::to_string(inner) + ":" +
+                               (has_d ? "1" : "0");
+                    }
+                f.commit_plain();
+                if (!mine && resumed >= 0 && !has_d) break;
+                if (resumed >= 0 && !mine && dec) {
+                    bool pending = false;
+                    for (const StepEntry& e : f.sch.plan().e) pending = pending || e.seq == a;
+                    (void)pending;
+                }
+            }
+            std::fprintf(fo, "%lld %lld %lld %lld | %lld |%s\n", ti, lin, n, dec, (long long)resumed, row.c_str());
+        }
+        CHECK(rad::fn4::request("sched_bi_ride", 0, &err));
+        CHECK(rad::fn4::request("sched_bi_chunk", 0, &err));
+        CHECK(rad::fn4::request("sched_tail_inner", 0, &err));
+        CHECK(rad::fn4::request("sched_tail_grid", 0, &err));
+        CHECK(rad::fn4::request("resume_cold", 0, &err));
+        rad::fn4::apply_pending(1, da);
+        ++lines;
+    }
+    std::fclose(fi);
+    std::fclose(fo);
+    CHECK(lines > 0);
+}
+
 TEST(qwen_round60_tlr_a_prompts_last_piece_rides_bi5s_decode_turn) {
     std::string err;
     int da[rad::fn4::kSwitches];
