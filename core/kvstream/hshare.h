@@ -63,8 +63,10 @@ int kvhshare_mirror_owner(int rank, int world, int64_t n_head_kv);
 std::atomic<int>& kvhshare_test_mutation();
 
 /* The share for `bits` (kvstream_hshare()) over the ranks' programs (rank i = progs[i]). `streams`: a KV group streams (L3c has
- * a mirror to share); `bks`: lever BKS carves a host copy (L3d has one). A part refused leaves that part's owners = the ranks
- * themselves and says why. */
-KVHSharePlan kvhshare_plan(const std::vector<const Program*>& progs, int bits, bool streams, bool bks);
+ * a mirror to share); `bks`: lever BKS carves a host copy (L3d has one); `arch_plugin`: the architecture plugin the loader
+ * selected (its declared name; lever BKS's gate, kvstream/bks_gate.h: plugin qwen4exp_fp8 for model arch qwen4exp). A part
+ * refused leaves that part's owners = the ranks themselves and says why. */
+KVHSharePlan kvhshare_plan(const std::vector<const Program*>& progs, int bits, bool streams, bool bks,
+                           const std::string& arch_plugin);
 
 }  /* namespace rad */

@@ -4521,7 +4521,7 @@ int Engine::configure_kv() {
         }
         std::vector<const Program*> progs;
         for (auto& r : ranks_) progs.push_back(&r->program);
-        const KVHSharePlan hp = kvhshare_plan(progs, hs, streams, bks);
+        const KVHSharePlan hp = kvhshare_plan(progs, hs, streams, bks, plugins_.arch_plugin);
         if (why.empty() && (hs & 1)) why = hp.mirror_why;
         if (why.empty() && (hs & 2)) why = hp.bks_why;
         if (!why.empty()) {

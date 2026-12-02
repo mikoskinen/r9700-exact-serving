@@ -1,6 +1,7 @@
 /* hshare.cpp -- see hshare.h, which states why a shared host copy reads today's bytes and what the start checks. */
 #include "kvstream/hshare.h"
 
+#include "kvstream/bks_gate.h"
 #include "rad_core.h"
 
 #include <cstring>
@@ -55,7 +56,8 @@ std::map<std::string, const WeightInfo*> named(const Program& p, bool (*pick)(co
 
 }  /* namespace */
 
-KVHSharePlan kvhshare_plan(const std::vector<const Program*>& progs, int bits, bool streams, bool bks) {
+KVHSharePlan kvhshare_plan(const std::vector<const Program*>& progs, int bits, bool streams, bool bks,
+                           const std::string& arch_plugin) {
     KVHSharePlan out;
     const int world = (int)progs.size();
     out.mirror_owner.resize((size_t)world);
@@ -65,12 +67,14 @@ KVHSharePlan kvhshare_plan(const std::vector<const Program*>& progs, int bits, b
     const char* common = nullptr;
     if (world < 2) common = "one rank: nothing to share";
     for (const Program* p : progs) if (!p) common = "a rank has no program";
-    /* the premise (hshare.h) was established for this architecture's attention and indexer blocks */
-    if (!common) {
-        const char* aid = progs[0]->meta.arch_id;
-        if (!aid || std::strcmp(aid, "qwen4exp_fp8") != 0)
-            common = "only architecture 'qwen4exp_fp8' is known to write the same K / V on a head's ranks and the same block keys "
-                     "on every rank";
+    /* the premise (hshare.h) was established for this plugin's attention and indexer blocks: the plugin the loader selected
+     * and the model arch it was selected for (lever BKS's gate, kvstream/bks_gate.h) */
+    std::string arch_why;
+    if (!common && !bks_arch_ok(progs[0]->meta.arch_id, arch_plugin)) {
+        arch_why = std::string("only the architecture plugin 'qwen4exp_fp8' (model arch 'qwen4exp') is known to write the same K / V "
+                               "on a head's ranks and the same block keys on every rank; this start has model arch '") +
+                   (progs[0]->meta.arch_id ? progs[0]->meta.arch_id : "(none)") + "' and plugin '" + arch_plugin + "'";
+        common = arch_why.c_str();
     }
 
     if (bits & 1) {

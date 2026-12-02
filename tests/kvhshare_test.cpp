@@ -144,7 +144,8 @@ struct World {
 };
 
 /* ---------------------------------------------------------------- the decision on synthetic declarations */
-Program mk_prog(int rank, const char* arch = "qwen4exp_fp8") {
+const std::string kPlug = "qwen4exp_fp8";   /* the plugin the loader selects for model arch qwen4exp (kvstream/bks_gate.h) */
+Program mk_prog(int rank, const char* arch = "qwen4exp") {
     Program p;
     p.weights.push_back(WeightInfo{});   /* the sentinel: handles are 1-based */
     p.meta.arch_id = arch;
@@ -182,7 +183,7 @@ TEST(lever_hshare_shares_only_what_the_declarations_prove_identical) {
     for (int r = 0; r < RANKS; ++r) P.push_back(mk_prog(r));
     auto progs = [&](std::vector<Program>& v) { std::vector<const Program*> o; for (auto& p : v) o.push_back(&p); return o; };
     {
-        const KVHSharePlan h = kvhshare_plan(progs(P), 3, true, true);
+        const KVHSharePlan h = kvhshare_plan(progs(P), 3, true, true, kPlug);
         CHECK(h.mirror_why.empty());
         CHECK(h.bks_why.empty());
         CHECK(h.mirror_owner == std::vector<int>({ 0, 0, 2, 2 }));
@@ -195,23 +196,23 @@ TEST(lever_hshare_shares_only_what_the_declarations_prove_identical) {
                 (long long)h.kv_weights_checked, (long long)h.bkey_weights_checked);
     }
     {   /* one part only */
-        const KVHSharePlan a = kvhshare_plan(progs(P), 1, true, false);
+        const KVHSharePlan a = kvhshare_plan(progs(P), 1, true, false, kPlug);
         CHECK(a.mirror_why.empty());
         CHECK(a.bks_why.empty());
         CHECK(a.bks_owner == std::vector<int>({ 0, 1, 2, 3 }));
-        const KVHSharePlan b = kvhshare_plan(progs(P), 2, false, true);
+        const KVHSharePlan b = kvhshare_plan(progs(P), 2, false, true, kPlug);
         CHECK(b.bks_why.empty());
         CHECK(b.mirror_owner == std::vector<int>({ 0, 1, 2, 3 }));
     }
     {   /* nothing to share: no streamed group / no BKS copy */
-        const KVHSharePlan h = kvhshare_plan(progs(P), 3, false, false);
+        const KVHSharePlan h = kvhshare_plan(progs(P), 3, false, false, kPlug);
         CHECK(!h.mirror_why.empty());
         CHECK(!h.bks_why.empty());
         fprintf(stderr, "  refused (no stream): %s\n  refused (no BKS): %s\n", h.mirror_why.c_str(), h.bks_why.c_str());
     }
     {   /* MUTATION 1 at the start: every rank onto rank 0's mirror -> the slice check refuses */
         HMut m(1);
-        const KVHSharePlan h = kvhshare_plan(progs(P), 1, true, false);
+        const KVHSharePlan h = kvhshare_plan(progs(P), 1, true, false, kPlug);
         CHECK(!h.mirror_why.empty());
         CHECK(h.mirror_owner == std::vector<int>({ 0, 1, 2, 3 }));
         fprintf(stderr, "  refused (mutation 1, a share across KV heads): %s\n", h.mirror_why.c_str());
@@ -221,17 +222,17 @@ TEST(lever_hshare_shares_only_what_the_declarations_prove_identical) {
         WeightInfo* w = find_w(Q[1], "blk.47.attn_v.scale");
         REQUIRE(w != nullptr);
         w->shard_lo = 256; w->shard_hi = 512;
-        const KVHSharePlan h = kvhshare_plan(progs(Q), 3, true, true);
+        const KVHSharePlan h = kvhshare_plan(progs(Q), 3, true, true, kPlug);
         CHECK(!h.mirror_why.empty());
         CHECK(h.bks_why.empty());
         fprintf(stderr, "  refused (a pair rank's other slice): %s\n", h.mirror_why.c_str());
         HMut m(2);   /* the check skipped: granted -- the check is what refuses */
-        CHECK(kvhshare_plan(progs(Q), 1, true, false).mirror_why.empty());
+        CHECK(kvhshare_plan(progs(Q), 1, true, false, kPlug).mirror_why.empty());
     }
     {   /* every rank the same slices: the plugin's mapping is not geom_from's */
         std::vector<Program> Q;
         for (int r = 0; r < RANKS; ++r) Q.push_back(mk_prog(0));
-        const KVHSharePlan h = kvhshare_plan(progs(Q), 1, true, false);
+        const KVHSharePlan h = kvhshare_plan(progs(Q), 1, true, false, kPlug);
         CHECK(!h.mirror_why.empty());
         fprintf(stderr, "  refused (groups with one slice): %s\n", h.mirror_why.c_str());
     }
@@ -240,19 +241,25 @@ TEST(lever_hshare_shares_only_what_the_declarations_prove_identical) {
         WeightInfo* w = find_w(Q[2], "blk.48.qsa_qk.scale");
         REQUIRE(w != nullptr);
         w->decl.shard = RAD_SHARD_ROW;
-        const KVHSharePlan h = kvhshare_plan(progs(Q), 3, true, true);
+        const KVHSharePlan h = kvhshare_plan(progs(Q), 3, true, true, kPlug);
         CHECK(h.mirror_why.empty());
         CHECK(!h.bks_why.empty());
         fprintf(stderr, "  refused (a sharded block-key weight): %s\n", h.bks_why.c_str());
     }
-    {   /* another architecture; one KV head a rank */
+    {   /* another architecture (model arch and plugin), the plugin's name given as the model arch (the first BKS gate's error),
+         * another plugin for qwen4exp; one KV head a rank */
         std::vector<Program> Q;
-        for (int r = 0; r < RANKS; ++r) Q.push_back(mk_prog(r, "qwen35_fp8"));
-        const KVHSharePlan h = kvhshare_plan(progs(Q), 3, true, true);
+        for (int r = 0; r < RANKS; ++r) Q.push_back(mk_prog(r, "qwen35"));
+        const KVHSharePlan h = kvhshare_plan(progs(Q), 3, true, true, std::string("qwen35_fp8"));
         CHECK(!h.mirror_why.empty());
         CHECK(!h.bks_why.empty());
+        fprintf(stderr, "  refused (another architecture): %s\n", h.mirror_why.c_str());
+        std::vector<Program> Q2;
+        for (int r = 0; r < RANKS; ++r) Q2.push_back(mk_prog(r, "qwen4exp_fp8"));
+        CHECK(!kvhshare_plan(progs(Q2), 3, true, true, kPlug).mirror_why.empty());
+        CHECK(!kvhshare_plan(progs(P), 3, true, true, std::string("qwen4exp_x3")).mirror_why.empty());
         std::vector<Program> T2 = { mk_prog(0), mk_prog(2) };
-        const KVHSharePlan t = kvhshare_plan(progs(T2), 1, true, false);
+        const KVHSharePlan t = kvhshare_plan(progs(T2), 1, true, false, kPlug);
         CHECK(!t.mirror_why.empty());
         fprintf(stderr, "  refused (TP2, two heads): %s\n", t.mirror_why.c_str());
     }
