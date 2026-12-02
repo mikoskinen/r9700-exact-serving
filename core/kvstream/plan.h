@@ -124,6 +124,28 @@ inline int64_t kvstream_bks_blocks(int64_t block_size, int64_t context_blocks) {
     return b < context_blocks ? b : context_blocks;
 }
 
+/* Qwen KV-capacity step L3c / L3d, lever HSHARE (02.12.2026, qwen-cstruct LOG [KV-L3c]; RADIANCE_FN4_KVS_HSHARE=<bits> at start, a
+ * start-time knob since it sizes host allocations; unset / 0 = today in every pass, byte for byte): pinned host copies that hold
+ * the SAME BYTES on several ranks are pinned once and shared by those ranks (threads of one process) instead of once a rank.
+ *   bit 1 (L3c): a streamed group's host mirror, shared by the ranks that hold the same KV head span -- at TP4 with two KV heads
+ *                ranks 0-1 hold head 0 and ranks 2-3 head 1 (arch/common/rad_arch.h geom_from replicates the heads over rank
+ *                pairs), so one mirror a pair: 6.5 KiB a token a rank -> a pair;
+ *   bit 2 (L3d): lever BKS's host copy of the dense-read block keys (kvstream/bks.h), the same bytes on every rank (the block-key
+ *                projection is replicated): one copy for all ranks.
+ * Every rank keeps WRITING its own bytes to the shared rows as today (kv_store_streamed; BKS's write-backs) and every read of a
+ * row follows the reading rank's own write of it in its own stream order, so a row holds what that rank wrote whichever rank's
+ * identical write lands last (kvstream/hshare.h states the argument and its premises; the start checks them). 3 = both. */
+inline std::atomic<int>& kvstream_hshare_test() {   /* tests: bits in place of the environment, -1 = the environment */
+    static std::atomic<int> v{-1};
+    return v;
+}
+inline int kvstream_hshare() {
+    if (const int t = kvstream_hshare_test().load(std::memory_order_relaxed); t >= 0) return t & 3;
+    static const int v = [] { const char* e = std::getenv("RADIANCE_FN4_KVS_HSHARE");
+                              const int b = e && *e ? std::atoi(e) : 0; return b > 0 ? (b & 3) : 0; }();
+    return v;
+}
+
 /* Bytes of the ring view: `slots` blocks, every layer. Inline so that a caller that only lays out a
  * view (kvstream/bind.cpp, linked by tests with weak device fakes) need not link KVManager. */
 inline int64_t kv_ring_bytes(const KVGroupPlan& p, int64_t slots) {

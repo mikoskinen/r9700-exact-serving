@@ -24,6 +24,11 @@ struct KVStreamCost {
     int64_t groups     = 0;
     int64_t host_bytes = 0;
     int64_t map_bytes  = 0;
+    /* lever HSHARE (kvstream/hshare.h): host bytes this rank reads from another rank's copy instead of pinning them (not in
+     * host_bytes); 0 unless RADIANCE_FN4_KVS_HSHARE shares something with this rank */
+    int64_t shared_bytes = 0;
+    /* lever BKS: its host copy's bytes on this rank (counted in host_bytes, or in shared_bytes when read from another rank) */
+    int64_t bks_bytes = 0;
 };
 
 /* The resolve's counters for the metrics; zeros on a server that does not stream. */
@@ -41,6 +46,19 @@ struct KVBksHost {
     int64_t  blocks = 0;         /* the id space */
     int64_t  layer_stride = 0;   /* blocks * one layer's block bytes */
     int64_t  bytes = 0;          /* blocks * every layer's block bytes */
+    bool     owned = true;       /* lever HSHARE L3d: false on a rank that reads another rank's copy (never freed here) */
+};
+
+class KVStreamStore;
+
+/* lever HSHARE (RADIANCE_FN4_KVS_HSHARE, kvstream/plan.h + kvstream/hshare.h): the host copies a rank reads from a LOWER rank's
+ * store instead of pinning its own. Set on a rank's store before cost() and alloc() (the owners allocate first: ranks allocate in
+ * index order); null = its own, as today. */
+struct KVHostShare {
+    const KVStreamStore* mirror = nullptr;   /* L3c: every streamed group's host mirror (the rank holding the same KV head span) */
+    int                  mirror_rank = -1;
+    const KVStreamStore* bks = nullptr;      /* L3d: lever BKS's host copy (every rank the same block keys) */
+    int                  bks_rank = -1;
 };
 
 /* Bytes of one streamed group's maps: the residency map (one entry a block, per layer), the
@@ -98,6 +116,16 @@ public:
      * has none (the lever off, or slots covering the id space). */
     const KVBksHost* bks_host(int32_t group) const;
 
+    /* lever HSHARE: read these copies from another rank's store (before cost() / alloc(); KVHostShare{} = own copies). cost()
+     * then counts them as shared_bytes, not host_bytes, and alloc() takes the owner's rows instead of pinning: it refuses
+     * (RAD_E_STATE) when the owner holds no copy of that group or one of another shape. release() frees only owned copies. */
+    void share(const KVHostShare& s) { share_ = s; }
+    const KVHostShare& shared() const { return share_; }
+    /* Whether this rank pinned `group`'s mirror itself (false: it reads the share's). */
+    bool mirror_owned(int32_t group) const {
+        return group >= 0 && (size_t)group < mirror_owned_.size() && mirror_owned_[(size_t)group] != 0;
+    }
+
     KVStreamStats stats(const std::vector<KVGroupPlan>& plans) const;
 
     /* Charged by the engine, which reads the resolve's counters where a step has drained. Atomic
@@ -112,6 +140,8 @@ private:
     std::vector<int64_t> resident_tokens_;   /* by group handle: its pool's depth in tokens */
     std::vector<Map>     maps_;              /* set_map(), by group handle */
     std::vector<KVBksHost> bks_;             /* lever BKS, by group handle */
+    KVHostShare          share_;             /* lever HSHARE */
+    std::vector<uint8_t> mirror_owned_;      /* by group handle: 1 = pinned here (free in release) */
     std::atomic<uint64_t> misses_{0};        /* note_traffic() */
     std::atomic<uint64_t> bytes_in_{0};
 };

@@ -286,6 +286,9 @@ public:
     }
     int  init_stream(RadStream s) { return stream_.init(plans_, s); }
     void free_stream(MemAllocator& host_alloc) { stream_.release(host_alloc); }
+    /* lever HSHARE (kvstream/hshare.h): read host copies from another rank's store (set before stream_cost / alloc_stream). */
+    void share_stream(const KVHostShare& s) { stream_.share(s); }
+    const KVStreamStore& stream_store() const { return stream_; }
     StreamStats stream_stats() const { return stream_.stats(plans_); }
     void note_stream_traffic(int64_t misses, int64_t bytes) {
         stream_.note_traffic(misses, bytes);

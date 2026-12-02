@@ -38,6 +38,7 @@ using IqrGpuRelayout = int (*)(const void*, void*, int64_t, int64_t, uint32_t, u
 #include "kvstream/slotc.h"
 #include "kvstream/cst.h"
 #include "kvstream/bks.h"
+#include "kvstream/hshare.h"
 #include "kvstream/bind.h"
 #include "kvstream/plan.h"
 #include "runtime/xprefetch.h"
@@ -4502,6 +4503,52 @@ int Engine::configure_kv() {
     /* The mirrors are checked once, before any rank pins one, against the host tiers still to be
      * pinned after them: the prefix cache's, the activation arenas and, when sized already, the
      * checkpoint store. */
+    /* Qwen KV-capacity steps L3c / L3d, lever HSHARE (RADIANCE_FN4_KVS_HSHARE=<bits>, kvstream/hshare.h): host copies that hold
+     * the same bytes on several ranks are pinned once -- the streamed group's mirror by the ranks of one KV head span (bit 1), lever
+     * BKS's block-key copy by every rank (bit 2). Set on every rank's store before the gate below sums what the ranks pin and
+     * before any rank pins (an owner is a lower rank, and the ranks allocate in index order). A part asked for that cannot be
+     * shared is refused by name and the start fails. Unset: nothing here runs. */
+    if (const int hs = kvstream_hshare(); hs > 0) {
+        std::string why;
+        if (pp_on()) why = "a two-node pipeline (the follower's builds are the leader's)";
+        else if (LaneSet::bg1m_env()) why = "a second lane (RADIANCE_BG_LANE_1M)";
+        bool streams = false, bks = false;
+        for (auto& r : ranks_) {
+            const KVManager::StreamCost c = r->kv.stream_cost();
+            streams |= c.groups > 0;
+            bks |= c.bks_bytes > 0;
+        }
+        std::vector<const Program*> progs;
+        for (auto& r : ranks_) progs.push_back(&r->program);
+        const KVHSharePlan hp = kvhshare_plan(progs, hs, streams, bks);
+        if (why.empty() && (hs & 1)) why = hp.mirror_why;
+        if (why.empty() && (hs & 2)) why = hp.bks_why;
+        if (!why.empty()) {
+            RAD_ERR("lever HSHARE (RADIANCE_FN4_KVS_HSHARE=%d) refused: %s", hs, why.c_str());
+            return RAD_E_INVAL;
+        }
+        std::string groups;
+        for (size_t i = 0; i < ranks_.size(); ++i) {
+            KVHostShare sh;
+            const int mo = hp.mirror_owner[i], bo = hp.bks_owner[i];
+            if ((hs & 1) && mo != (int)i) { sh.mirror = &ranks_[(size_t)mo]->kv.stream_store(); sh.mirror_rank = mo; }
+            if ((hs & 2) && bo != (int)i) { sh.bks = &ranks_[(size_t)bo]->kv.stream_store(); sh.bks_rank = bo; }
+            ranks_[i]->kv.share_stream(sh);
+            if (hs & 1) {
+                if (mo == (int)i) groups += std::string(groups.empty() ? "" : "} ") + "{" + std::to_string(i);
+                else groups += "," + std::to_string(i);
+            }
+        }
+        if (!groups.empty()) groups += "}";
+        RAD_INFO("lever HSHARE (RADIANCE_FN4_KVS_HSHARE=%d): %s%s%s -- every rank writes its own (identical) bytes into the "
+                 "shared rows and reads a row only after its own write of it (rule A: today's bytes, one pinned copy)", hs,
+                 (hs & 1) ? ("the streamed group's host mirror one a KV head span, ranks " + groups + " (" +
+                             std::to_string(hp.kv_weights_checked) + " k / v / k-norm weight slices equal inside a group, "
+                             "different between groups)").c_str() : "",
+                 (hs & 3) == 3 ? "; " : "",
+                 (hs & 2) ? ("lever BKS's block-key host copy one for all " + std::to_string(ranks_.size()) + " ranks (" +
+                             std::to_string(hp.bkey_weights_checked) + " block-key weights replicated)").c_str() : "");
+    }
     KVStreamHostUse stream_host;
     for (auto& r : ranks_) kvstream_host_add(&stream_host, r->kv);
     if (stream_host.sum.host_bytes > 0) {
@@ -5336,14 +5383,18 @@ int Engine::start() {
             kvbks().set_ranks(io);
             ranks_[0]->kv.set_bks(&kvbks(), g);
             const KVBksHost* h0 = ranks_[0]->kv.bks_host(g);
+            int borrowed = 0;   /* lever HSHARE L3d: ranks reading rank 0's copy */
+            for (auto& r : ranks_) if (const KVBksHost* h = r->kv.bks_host(g); h && !h->owned) ++borrowed;
             RAD_INFO("lever BKS (RADIANCE_FN4_KVS_BKS=%lld): group '%s' -- %lld device slots (%lld tokens, %s a card) for its "
                      "%lld-block id space (%lld tokens; today %s a card); a block a sequence holds is pinned in its slot, one only "
-                     "the prefix cache holds leaves it for the pinned host copy (%s a rank) when a pin needs the slot and is copied "
+                     "the prefix cache holds leaves it for the pinned host copy (%s %s) when a pin needs the slot and is copied "
                      "back when a hit adopts it (rule A: today's bytes at other addresses)", (long long)bt,
                      gp0->name.c_str(), (long long)gp0->n_slots, (long long)(gp0->n_slots * bs),
                      humanb(gp0->n_slots * gp0->bytes_per_block).c_str(), (long long)gp0->n_blocks,
                      (long long)(gp0->n_blocks * bs), humanb(gp0->n_blocks * gp0->bytes_per_block).c_str(),
-                     humanb(h0 ? h0->bytes : 0).c_str());
+                     humanb(h0 ? h0->bytes : 0).c_str(),
+                     borrowed > 0 ? ("one copy for all " + std::to_string(ranks_.size()) + " ranks: lever HSHARE").c_str()
+                                  : "a rank");
         }
     }
 

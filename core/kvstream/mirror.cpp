@@ -94,15 +94,19 @@ KVStreamCost KVStreamStore::cost(const std::vector<KVGroupPlan>& plans, int64_t 
         const int64_t blocks = context_blocks(p, max_ctx, max_seqs);
         const int64_t slots  = std::min(resident_blocks(p), blocks);
         if (blocks <= 0 || slots <= 0) continue;
-        c.host_bytes += blocks * p.bytes_per_block;
+        /* lever HSHARE L3c: a mirror read from the rank of the same head span is not pinned here */
+        (share_.mirror ? c.shared_bytes : c.host_bytes) += blocks * p.bytes_per_block;
         c.map_bytes  += kvstream_map_bytes(blocks, slots, p.n_layers);
         ++c.groups;
     }
-    /* lever BKS: a dense-read group's host copy (its whole id space) */
+    /* lever BKS: a dense-read group's host copy (its whole id space); lever HSHARE L3d: read from rank 0's */
     for (const auto& p : plans) {
         if (kvstream_bks_tokens() <= 0 || !kvstream_dense(p, plans, *this)) continue;
         const int64_t blocks = context_blocks(p, max_ctx, max_seqs);
-        if (kvstream_bks_blocks(p.block_size, blocks) < blocks) c.host_bytes += blocks * p.bytes_per_block;
+        if (kvstream_bks_blocks(p.block_size, blocks) < blocks) {
+            (share_.bks ? c.shared_bytes : c.host_bytes) += blocks * p.bytes_per_block;
+            c.bks_bytes += blocks * p.bytes_per_block;
+        }
     }
     return c;
 }
@@ -125,6 +129,20 @@ int KVStreamStore::alloc(const std::vector<KVGroupPlan>& plans, int64_t max_ctx,
         m.block_bytes       = p.layer_bytes_per_block();
         m.host_layer_stride = blocks * m.block_bytes;
         m.host_bytes        = blocks * p.bytes_per_block;
+        if (share_.mirror) {
+            /* lever HSHARE L3c: the mirror the rank of the same KV head span pinned (and zeroed); every rank keeps writing its
+             * own identical bytes into it and reads a row only after its own write of it (kvstream/hshare.h) */
+            const Map* o = share_.mirror->map(p.index);
+            if (!o || !o->host || o->host_bytes != m.host_bytes || o->host_layer_stride != m.host_layer_stride ||
+                o->block_bytes != m.block_bytes) {
+                RAD_ERR("KV group '%s' (lever HSHARE, RADIANCE_FN4_KVS_HSHARE): rank %d holds no host mirror of the same shape "
+                        "(%s, %lld blocks) to share", p.name.c_str(), share_.mirror_rank, humanb(m.host_bytes).c_str(),
+                        (long long)blocks);
+                release(host_alloc);
+                return RAD_E_STATE;
+            }
+            m.host = o->host;
+        } else {
         m.host = static_cast<uint8_t*>(host_alloc.alloc(m.host_bytes, RAD_MEM_HOST_MAPPED));
         if (!m.host) {
             RAD_ERR("KV group '%s': the host mirror of %s (%lld blocks of %s) could not be "
@@ -135,6 +153,9 @@ int KVStreamStore::alloc(const std::vector<KVGroupPlan>& plans, int64_t max_ctx,
         }
         /* A block nothing has written is still copied in on a miss, so its bytes must be defined. */
         std::memset(m.host, 0, (size_t)m.host_bytes);
+        }
+        if ((size_t)p.index >= mirror_owned_.size()) mirror_owned_.resize((size_t)p.index + 1, 0);
+        mirror_owned_[(size_t)p.index] = share_.mirror ? 0 : 1;
 
         /* One reservation for all of the group's maps, from the KV pool so its report names them. */
         const int64_t layers = p.n_layers > 0 ? p.n_layers : 1;
@@ -145,7 +166,8 @@ int KVStreamStore::alloc(const std::vector<KVGroupPlan>& plans, int64_t max_ctx,
         if (!at) {
             RAD_ERR("KV group '%s': its residency map and ring bookkeeping (%s) did not fit the "
                     "KV pool", p.name.c_str(), humanb(map_bytes).c_str());
-            host_alloc.free(m.host, RAD_MEM_HOST_MAPPED);
+            if (!share_.mirror) host_alloc.free(m.host, RAD_MEM_HOST_MAPPED);
+            mirror_owned_[(size_t)p.index] = 0;
             release(host_alloc);
             return RAD_E_NOMEM;
         }
@@ -169,6 +191,23 @@ int KVStreamStore::alloc(const std::vector<KVGroupPlan>& plans, int64_t max_ctx,
         h.blocks       = blocks;
         h.layer_stride = blocks * p.layer_bytes_per_block();
         h.bytes        = blocks * p.bytes_per_block;
+        if (share_.bks) {
+            /* lever HSHARE L3d: rank 0's copy; every rank writes its own identical blocks back into it and loads a block only
+             * after its own write-back of it (kvstream/hshare.h) */
+            const KVBksHost* o = share_.bks->bks_host(p.index);
+            if (!o || !o->host || o->blocks != h.blocks || o->layer_stride != h.layer_stride || o->bytes != h.bytes) {
+                RAD_ERR("KV group '%s' (lever HSHARE, RADIANCE_FN4_KVS_HSHARE): rank %d holds no lever BKS host copy of the "
+                        "same shape (%s, %lld blocks) to share", p.name.c_str(), share_.bks_rank, humanb(h.bytes).c_str(),
+                        (long long)blocks);
+                release(host_alloc);
+                return RAD_E_STATE;
+            }
+            h.host = o->host;
+            h.owned = false;
+            if ((size_t)p.index >= bks_.size()) bks_.resize((size_t)p.index + 1);
+            bks_[(size_t)p.index] = h;
+            continue;
+        }
         h.host = static_cast<uint8_t*>(host_alloc.alloc(h.bytes, RAD_MEM_HOST_MAPPED));
         if (!h.host) {
             RAD_ERR("KV group '%s' (lever BKS): the host copy of %s (%lld blocks; %lld device slots) could not be "
@@ -209,15 +248,18 @@ int KVStreamStore::init(const std::vector<KVGroupPlan>& plans, RadStream s) {
 }
 
 void KVStreamStore::release(MemAllocator& host_alloc) {
-    for (auto& m : maps_) {
+    for (size_t g = 0; g < maps_.size(); ++g) {
+        Map& m = maps_[g];
         if (!m.host) continue;
-        host_alloc.free(m.host, RAD_MEM_HOST_MAPPED);
+        /* lever HSHARE: a mirror read from another rank's store is that rank's to free */
+        if (g < mirror_owned_.size() && mirror_owned_[g]) host_alloc.free(m.host, RAD_MEM_HOST_MAPPED);
         /* Cleared, so a second call is a no-op. */
         m = Map{};
     }
+    mirror_owned_.clear();
     for (auto& h : bks_) {
         if (!h.host) continue;
-        host_alloc.free(h.host, RAD_MEM_HOST_MAPPED);
+        if (h.owned) host_alloc.free(h.host, RAD_MEM_HOST_MAPPED);
         h = KVBksHost{};
     }
 }

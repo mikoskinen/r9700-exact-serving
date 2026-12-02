@@ -133,6 +133,7 @@ void kvstream_host_add(KVStreamHostUse* use, const KVManager& kv) {
     use->sum.groups     += c.groups;
     use->sum.host_bytes += c.host_bytes;
     use->sum.map_bytes  += c.map_bytes;
+    use->sum.shared_bytes += c.shared_bytes;
     use->max_rank_bytes = std::max(use->max_rank_bytes, c.host_bytes);
 }
 
@@ -176,6 +177,12 @@ void kvstream_report(const KVStreamSetup& s, const KVStreamHostUse& host, int n_
                  (long long)host.sum.groups, s.group_name.c_str(),
                  humanb(host.max_rank_bytes).c_str(), humanb(host.sum.host_bytes).c_str(), n_ranks,
                  humanb(host.sum.map_bytes).c_str());
+    /* lever HSHARE (kvstream/hshare.h): what the ranks read from another rank's copy instead of pinning it */
+    if (host.sum.shared_bytes > 0)
+        RAD_INFO("kv streaming: lever HSHARE (RADIANCE_FN4_KVS_HSHARE=%d): %s pinned over %d ranks for the host copies, %s "
+                 "of them read from another rank's copy instead of pinned again (without the lever %s)",
+                 kvstream_hshare(), humanb(host.sum.host_bytes).c_str(), n_ranks, humanb(host.sum.shared_bytes).c_str(),
+                 humanb(host.sum.host_bytes + host.sum.shared_bytes).c_str());
     if (s.stage_blocks > 0 && s.stage_blocks < s.ctx_blocks)
         RAD_INFO("kv streaming: prefill staging, group '%s' ring %lld blocks, one-layer stage %lld "
                  "blocks (lever CST, RADIANCE_FN4_KVS_CST %lld tokens: a fixed capacity addressed by translated slots, "
