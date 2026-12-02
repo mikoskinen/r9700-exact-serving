@@ -39,6 +39,7 @@ using IqrGpuRelayout = int (*)(const void*, void*, int64_t, int64_t, uint32_t, u
 #include "kvstream/cst.h"
 #include "kvstream/bks.h"
 #include "kvstream/hshare.h"
+#include "kvstream/bks_gate.h"
 #include "kvstream/bind.h"
 #include "kvstream/plan.h"
 #include "runtime/xprefetch.h"
@@ -5328,8 +5329,14 @@ int Engine::start() {
         else if (LaneSet::bg1m_env()) why = "a second lane (RADIANCE_BG_LANE_1M): its builder's tables are not the bindings'";
         /* the rule A argument rests on the architecture's ops addressing the group through its block table alone (qwen4exp_fp8's
          * QSA indexer: qsa_work / qsa_block_key / qsa_score / qsa_score_part) */
-        else if (const char* aid = ranks_[0]->program.meta.arch_id; !aid || std::strcmp(aid, "qwen4exp_fp8") != 0)
-            why = "only architecture 'qwen4exp_fp8' is known to address its block keys through the block table alone";
+        else if (!bks_arch_ok(ranks_[0]->program.meta.arch_id, plugins_.arch_plugin)) {
+            static std::string w;
+            w = std::string("only the architecture plugin 'qwen4exp_fp8' (model arch 'qwen4exp') is known to address its block keys "
+                            "through the block table alone; this start has model arch '") +
+                (ranks_[0]->program.meta.arch_id ? ranks_[0]->program.meta.arch_id : "(none)") + "' and plugin '" +
+                plugins_.arch_plugin + "'";
+            why = w.c_str();
+        }
         else if (unrest && std::atoi(unrest) == 2)
             why = "RADIANCE_PREFIX_UNREST=2 compares cached blocks' bytes at their ids (Engine::prefix_same_bytes)";
         if (!why && g < 0) {
