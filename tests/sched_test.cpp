@@ -19473,7 +19473,6 @@ TEST(lever_idcap_the_prefix_cache_keeps_finished_conversations_past_the_max_seqs
     CHECK_EQ(off.first_cached, (int64_t)0);      /* evicted under the cap */
     CHECK(off.last_cached >= 240000);
 }
-||||||| base
 
 /* qwen-amd lever PCE (port of tp8 loop D110): the room gate's GEV ask and the free reserve's trim count the cache's OWN entry -- with 64-token
  * entries (4 blocks of 16 a cached group) GEV asks a quarter of the entries the 16-token cache needs, in one call, and the prompt
