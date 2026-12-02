@@ -328,8 +328,12 @@ int64_t KVManager::ceiling(int64_t ctx) const {
         /* fn4 kvs_ctx: a streamed group and its dense-read sibling address the id space kv_context_blocks gives (the
          * budget when RADIANCE_FN4_KVS_CTX is set; the carve takes the same), so the probe prices that, not
          * max_seqs full contexts. A resident pool (nothing streams) is never capped by the budget. */
-        if (stream_.windowed(p.index) || kvstream_dense(p, plans_, stream_))
-            blocks = std::min(blocks, kv_context_blocks(p.block_size, ctx, max_seqs_));
+        if (stream_.windowed(p.index) || kvstream_dense(p, plans_, stream_)) {
+            /* lever IDCAP (kvstream/plan.h): the budget's id space also above the max_seqs contexts (a larger
+             * kv_context_blocks only when the lever is engaged; else today's min) */
+            const int64_t idb = kv_context_blocks(p.block_size, ctx, max_seqs_);
+            blocks = kvstream_idcap() && kvstream_ctx_budget_tokens() > 0 && idb > blocks ? idb : std::min(blocks, idb);
+        }
         /* lever BKS: a dense-read group's device bytes are its slots' (kvstream_bks_blocks; the id space today) */
         if (kvstream_dense(p, plans_, stream_)) blocks = kvstream_bks_blocks(p.block_size, blocks);
         need += kv_ceiling_bytes(p, blocks, stream_.resident_blocks(p));

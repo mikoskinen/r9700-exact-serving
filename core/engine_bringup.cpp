@@ -39,6 +39,7 @@ using IqrGpuRelayout = int (*)(const void*, void*, int64_t, int64_t, uint32_t, u
 #include "kvstream/cst.h"
 #include "kvstream/bks.h"
 #include "kvstream/hshare.h"
+#include "kvstream/idcap.h"
 #include "kvstream/bks_gate.h"
 #include "kvstream/bind.h"
 #include "kvstream/plan.h"
@@ -5250,6 +5251,56 @@ int Engine::start() {
                  "and drops the cache", km, ranks_[0]->program.kv_groups[(size_t)g].name.c_str(),
                  humanb(ranks_[0]->ctx.kv_binding(g)->stage.bytes).c_str(), (long long)S, layers, (long long)(S * bs),
                  km == 2 ? " (promoted ahead of the pass when nothing in flight touches them)" : "");
+    }
+
+    /* Qwen KV-capacity step L3g, lever IDCAP (RADIANCE_FN4_KVS_IDCAP=1, core/kvstream/idcap.h): the streamed group's id space
+     * is RADIANCE_FN4_KVS_CTX's also above max_seqs x max_ctx. The plan, the mirrors, the maps, the dense-read siblings (BKS's
+     * id space and host copy) and the builder's lift of every kv_resolve declaration took it from kv_context_blocks; checked
+     * here on every rank, refused by name if one did not. Unset, or a budget at most the cap: nothing here changes a thing. */
+    if (kvstream_idcap()) {
+        const int64_t max_ctx = cfg_.max_ctx > 0 ? cfg_.max_ctx : ranks_[0]->program.meta.n_ctx_train;
+        int32_t g = -1;
+        const KVGroupPlan* gp0 = nullptr;
+        for (const KVGroupPlan& p : ranks_[0]->kv.plans())
+            if (p.streamed()) { g = p.index; gp0 = &p; break; }
+        const int64_t bs = gp0 ? gp0->block_size : 0;
+        if (!gp0 || !kvstream_idcap_engaged(bs, max_ctx, cfg_.max_seqs)) {
+            RAD_INFO("lever IDCAP (RADIANCE_FN4_KVS_IDCAP=1): %s -- today's id space, nothing changes",
+                     !gp0 ? "no KV group streams (--kv-resident)"
+                          : kvstream_ctx_budget_tokens() <= 0 ? "RADIANCE_FN4_KVS_CTX is unset"
+                                                              : "RADIANCE_FN4_KVS_CTX is at most max_seqs x max_ctx");
+        } else {
+            const char* why = nullptr;
+            static std::string w;
+            KVIdcapFacts f0, f;
+            if (pp_on()) why = "a two-node pipeline (the follower's ids are the leader's; not run with the lever)";
+            for (size_t i = 0; i < ranks_.size() && !why; ++i) {
+                why = kvstream_idcap_check(ranks_[i]->program, ranks_[i]->kv, g, max_ctx, cfg_.max_seqs, &f);
+                if (why) { w = "rank " + std::to_string(i) + ": " + why; why = w.c_str(); }
+                else if (i == 0) f0 = f;
+                else if (f.resolves != f0.resolves || f.siblings != f0.siblings || f.bks_copies != f0.bks_copies)
+                    why = "ranks disagree on the group's consumers";
+            }
+            if (why) {
+                RAD_ERR("lever IDCAP (RADIANCE_FN4_KVS_IDCAP=1, RADIANCE_FN4_KVS_CTX=%lld) refused: %s",
+                        (long long)kvstream_ctx_budget_tokens(), why);
+                return RAD_E_INVAL;
+            }
+            const RadKVStream* v = ranks_[0]->kv.stream_view(g);
+            const int64_t maps_now = kvstream_map_bytes(f0.id_blocks, v ? v->slots : 0, gp0->n_layers),
+                          maps_cap = kvstream_map_bytes(f0.cap_blocks, v ? v->slots : 0, gp0->n_layers);
+            RAD_INFO("lever IDCAP (RADIANCE_FN4_KVS_IDCAP=1): group '%s' and its %lld dense-read sibling(s) address %lld blocks "
+                     "(%lld tokens, RADIANCE_FN4_KVS_CTX %lld) instead of the cap's %lld (%lld sequences x %lld tokens); the host "
+                     "mirror %s a rank (%s at the cap), ring maps %s a card (%s at the cap), %lld lever BKS host cop%s over the id "
+                     "space, %lld kv_resolve declaration(s) a rank lifted to %lld blocks (rule A: a block's bytes at its id as today; "
+                     "only more ids for the prefix cache)",
+                     gp0->name.c_str(), (long long)f0.siblings, (long long)f0.id_blocks, (long long)(f0.id_blocks * bs),
+                     (long long)kvstream_ctx_budget_tokens(), (long long)f0.cap_blocks, (long long)cfg_.max_seqs,
+                     (long long)max_ctx, humanb(f0.id_blocks * gp0->bytes_per_block).c_str(),
+                     humanb(f0.cap_blocks * gp0->bytes_per_block).c_str(), humanb(maps_now).c_str(), humanb(maps_cap).c_str(),
+                     (long long)f0.bks_copies, f0.bks_copies == 1 ? "y" : "ies", (long long)f0.resolves,
+                     (long long)f0.id_blocks);
+        }
     }
 
     /* Qwen CORUN-STRUCT lane, lever CST (RADIANCE_FN4_KVS_CST, core/kvstream/cst.h): the streamed group's stage beside the

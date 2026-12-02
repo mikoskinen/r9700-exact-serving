@@ -12,6 +12,9 @@
 #include "sched/advance_impl.h"
 #include "kvstream/plan.h"
 #include "kvstream/bks.h"
+#include "mem/kv.h"
+#include "mem/pools.h"
+#include "mem/prefix.h"
 #include "sched/derive.h"
 #include "server/sink.h"
 
@@ -29,6 +32,7 @@
 #include <new>
 #include <string>
 
+#include <malloc.h>
 #include <unistd.h>
 
 using namespace rad;
@@ -69,6 +73,25 @@ void  operator delete(void* p, size_t) noexcept { std::free(p); }
 void  operator delete[](void* p, size_t) noexcept { std::free(p); }
 
 #include "sched_fakes.h"
+#include "device/device.h"
+
+/* Lever IDCAP's case (the last below) runs the scheduler over the REAL KVManager, Pools and PrefixCache, whose objects reach
+ * these device entry points besides the ones sched_fakes.h fakes; weak here as well, so no core/device/ backend object is pulled
+ * into this binary (the_device_fakes_are_the_ones_linked). Host memory, no elastic pools. */
+extern "C" {
+__attribute__((weak)) const char* rad_dev_last_error(void) { return ""; }
+__attribute__((weak)) int rad_memcpy_2d_async(void* d, int64_t dp, const void* s, int64_t sp, int64_t w, int64_t h, RadStream) {
+    for (int64_t r = 0; r < h; ++r) std::memmove((char*)d + r * dp, (const char*)s + r * sp, (size_t)w);
+    return RAD_OK;
+}
+}  /* extern "C" */
+namespace rad {
+__attribute__((weak)) bool VMem::supported() { return false; }
+__attribute__((weak)) int VMem::reserve(int64_t, int64_t) { return RAD_E_UNSUPPORTED; }
+__attribute__((weak)) void VMem::release() { base_ = nullptr; size_ = committed_ = 0; }
+__attribute__((weak)) int VMem::commit(int64_t, int64_t) { return RAD_E_UNSUPPORTED; }
+__attribute__((weak)) int VMem::decommit(int64_t, int64_t) { return RAD_E_UNSUPPORTED; }
+}  /* namespace rad */
 
 using namespace sched_fake;
 
@@ -19281,4 +19304,172 @@ TEST(lever_bks_builds_name_the_group_s_slots_in_tables_and_flat_slots) {
         CHECK(bb.build(p, f.kv, 2) == nullptr);
     }
     bb.fini();
+}
+
+/* Qwen KV-capacity step L3g, lever IDCAP (RADIANCE_FN4_KVS_IDCAP=1, core/kvstream/plan.h): the scheduler over the REAL KVManager
+ * (a streamed group and its dense-read sibling, 4-token blocks as kv_attn / kv_qsa_bkey, carved at RADIANCE_FN4_KVS_CTX
+ * 12,582,912 = 3,145,728 ids, above the 32 x 262,144 = 8,388,608-token cap) and the REAL prefix cache (4-token entries), at the
+ * served sizes and RADIANCE_PC_KEEP=8 (the served reserve): 44 finished conversations of 240,000 tokens (10.56 M) stay cached --
+ * more than 8,388,608 tokens, on block ids above the cap's 2,097,152 -- and a later turn of the FIRST one resumes its whole
+ * prefix. Without the lever (the same budget) the cap binds: the cache stays under 8,388,608 tokens, evicts, and the first
+ * conversation's turn finds nothing. The cache's host heap a cached token is measured (mallinfo2) for the lever's pricing. */
+TEST(lever_idcap_the_prefix_cache_keeps_finished_conversations_past_the_max_seqs_contexts) {
+    struct Res {
+        int64_t ids = 0, resident_tokens = 0, evictions = 0, top = 0, first_cached = 0, last_cached = 0, steps = 0;
+        double heap_per_token = 0;   /* the host heap the cache's entries take, a cached token (mallinfo2) */
+        bool ok = false;
+        std::string why;
+    };
+    auto run = [&](int idcap) {
+        Res R;
+        kvstream_ctx_test().store(12582912);
+        kvstream_idcap_test().store(idcap);
+        kvstream_bks_test().store(0);           /* the id space alone: no block-key slots (kvbks_test / kvidcap_test run those) */
+        setenv("RADIANCE_PC_KEEP", "8", 1);
+        struct Reset {
+            ~Reset() {
+                kvstream_ctx_test().store(-1);
+                kvstream_idcap_test().store(-1);
+                kvstream_bks_test().store(-1);
+                unsetenv("RADIANCE_PC_KEEP");
+            }
+        } reset;
+        constexpr int64_t CTX = 262144, PROMPT = 240000;
+        constexpr int N = 44;
+        Program prog;
+        prog.meta.n_ctx_train = CTX;
+        prog.meta.n_vocab = 1 << 24;
+        prog.ops.emplace_back();
+        prog.buffers.emplace_back();
+        prog.kv_groups.emplace_back();          /* handle 0, the null group, as the builder reserves it */
+        KVGroupInfo a;
+        a.name = "attn";
+        a.decl.kind = RAD_KV_FULL;
+        a.decl.dtype = RAD_BF16;
+        a.decl.n_head_kv = 1;
+        a.decl.head_dim = 4;
+        a.block_size = 4;
+        a.layers = { 0 };
+        prog.kv_groups.push_back(a);
+        KVGroupInfo k;                          /* its dense-read sibling, as the QSA block keys beside kv_attn */
+        k.name = "bkey";
+        k.decl.kind = RAD_KV_FULL;
+        k.decl.dtype = RAD_BF16;
+        k.decl.n_head_kv = 1;
+        k.decl.head_dim = 4;
+        k.block_size = 4;
+        k.layers = { 1 };
+        k.dense_read = true;
+        prog.kv_groups.push_back(k);
+        Config cfg;
+        cfg.vram_weights_mib = 1;
+        cfg.vram_kv_mib = 1;
+        cfg.gpu_headroom_mib = 1;
+        cfg.host_pool_mib = 0;
+        cfg.max_tok = 8192;
+        cfg.max_seqs = 32;
+        cfg.max_ctx = CTX;
+        cfg.checkpoint_interval = 8192;
+        cfg.checkpoint_slots = 0;
+        cfg.prefix_cache = true;
+        cfg.prefill_room_gate = false;
+        cfg.prefix_exact = false;
+        cfg.n_spec = 0;
+        KVManager kv;
+        Pools pools;
+        auto fail = [&](const char* what, int rc) { R.why = std::string(what) + ": " + rad_strerror(rc); return R; };
+        int rc = kv.plan_groups(prog.kv_groups, cfg);
+        if (rc < 0) return fail("plan_groups", rc);
+        kv.cap_resident_tokens(1, 64);          /* the group streams */
+        const int64_t need = kv.pool_mib_for_tokens(CTX, (int64_t)1 << 16);
+        if (need <= 0) return fail("pool_mib_for_tokens", (int)need);
+        cfg.vram_kv_mib = need;
+        if ((rc = pools.configure(cfg, 0, &rad_malloc_allocator(), &rad_malloc_allocator())) < 0) return fail("pools", rc);
+        if ((rc = kv.alloc_stream(rad_malloc_allocator(), pools.kv())) < 0) return fail("alloc_stream", rc);
+        if ((rc = kv.carve(pools.kv())) < 0) return fail("carve", rc);
+        R.ids = kv.total_blocks(1);
+        PrefixCache pc;
+        if ((rc = pc.configure(cfg, &kv, cfg.checkpoint_interval)) < 0) return fail("prefix cache", rc);
+        KVBinding<KVManager> kb(&kv);
+        PCBinding<PrefixCache> pb(&pc);
+        Scheduler sch;
+        std::vector<BatchBuilder::RankIO> rio;
+        rio.push_back({ 0, nullptr, &prog });
+        if ((rc = sch.init(prog, cfg, &kb, &pb, rio)) < 0) return fail("scheduler init", rc);
+        auto prompt_of = [&](int conv, int64_t n) {
+            std::vector<int32_t> p((size_t)n);
+            for (int64_t i = 0; i < n; ++i) p[(size_t)i] = (int32_t)(conv * CTX + i % CTX);
+            return p;
+        };
+        uint64_t next = 1;
+        auto serve = [&](std::vector<int32_t> prompt, int64_t* cached) {
+            auto r = std::make_unique<Request>();
+            r->id = next++;
+            r->max_tokens = 1;
+            r->ignore_eos = true;
+            r->prompt = std::move(prompt);
+            const uint64_t id = r->id;
+            if (const int a = sch.add(std::move(r)); a < 0) { R.why = std::string("add: ") + rad_strerror(a); return false; }
+            bool first = true;
+            for (int i = 0; i < 4000 && sch.step(); ++i) {
+                if (first) { if (const Request* q = sch.find(id)) *cached = q->n_cached; first = false; }
+                const StepPlan& p = sch.plan();
+                std::vector<int32_t> acc(p.e.size(), 0), tok(p.e.size(), 7);
+                std::vector<uint8_t> eos(p.e.size(), 0);
+                Scheduler::StepResult s;
+                s.n_seq = (int)p.e.size();
+                s.n_accepted = acc.data();
+                s.token = tok.data();
+                s.eos = eos.data();
+                if (const int cr = sch.commit(s); cr < 0) { R.why = std::string("commit: ") + rad_strerror(cr); return false; }
+                ++R.steps;
+            }
+            return true;
+        };
+        int64_t dummy = 0;
+        auto heap = [] { const struct mallinfo2 m = mallinfo2(); return (int64_t)(m.uordblks + m.hblkhd); };
+        int64_t h1 = 0, t1 = 0;
+        for (int c = 0; c < N; ++c) {
+            if (!serve(prompt_of(c, PROMPT), &dummy)) return R;
+            if (c == 0) { h1 = heap(); t1 = pc.resident() * pc.block_size(); }
+        }
+        R.resident_tokens = pc.resident() * pc.block_size();
+        if (R.resident_tokens > t1) R.heap_per_token = (double)(heap() - h1) / (double)(R.resident_tokens - t1);
+        R.evictions = pc.stats().evictions;
+        R.top = kv.held_top_blocks(1);
+        /* later turns: the first conversation (the lowest ids) and the last (the highest), each prompt ++ its answer ++ more */
+        for (int c : { 0, N - 1 }) {
+            std::vector<int32_t> p = prompt_of(c, PROMPT);
+            p.push_back(7);
+            for (int i = 0; i < 2000; ++i) p.push_back((int32_t)(c * CTX + 250000 + i));
+            if (!serve(std::move(p), c == 0 ? &R.first_cached : &R.last_cached)) return R;
+        }
+        sch.fini();
+        R.ok = true;
+        return R;
+    };
+    const Res on = run(1), off = run(0);
+    fprintf(stderr, "  lever on: %lld ids (blocks of 4), %lld steps; the cache holds %lld tokens after 44 x 240,000, %lld "
+                    "evictions, held ids up to %lld; a later turn resumes %lld (first conversation) / %lld (last) tokens; the cache's host heap "
+                    "%.1f B a cached token\n",
+            (long long)on.ids, (long long)on.steps, (long long)on.resident_tokens, (long long)on.evictions, (long long)on.top,
+            (long long)on.first_cached, (long long)on.last_cached, on.heap_per_token);
+    fprintf(stderr, "  lever off: %lld ids, %lld steps; the cache holds %lld tokens, %lld evictions, held ids up to %lld; a later "
+                    "turn resumes %lld / %lld tokens\n", (long long)off.ids, (long long)off.steps, (long long)off.resident_tokens,
+            (long long)off.evictions, (long long)off.top, (long long)off.first_cached, (long long)off.last_cached);
+    if (!on.ok || !off.ok) fprintf(stderr, "  stopped: on '%s', off '%s'\n", on.why.c_str(), off.why.c_str());
+    REQUIRE(on.ok);
+    REQUIRE(off.ok);
+    CHECK_EQ(on.ids, (int64_t)3145728);
+    CHECK_EQ(off.ids, (int64_t)2097152);
+    CHECK(on.resident_tokens > 8388608);         /* more than the old id space of finished prefixes */
+    CHECK(on.resident_tokens >= 44 * 240000);
+    CHECK_EQ(on.evictions, (int64_t)0);
+    CHECK(on.top > 2097152);                     /* held ids above the old cap */
+    CHECK(on.first_cached >= 240000);            /* the first conversation's whole prefix */
+    CHECK(on.last_cached >= 240000);
+    CHECK(off.resident_tokens <= 8388608);
+    CHECK(off.evictions > 0);
+    CHECK_EQ(off.first_cached, (int64_t)0);      /* evicted under the cap */
+    CHECK(off.last_cached >= 240000);
 }

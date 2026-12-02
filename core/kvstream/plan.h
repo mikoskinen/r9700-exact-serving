@@ -161,28 +161,81 @@ inline int64_t kv_ring_bytes(const KVGroupPlan& p, int64_t slots) {
  * --max-model-len (the budget is raised to one full context at least), and when the sum of the sequences' contexts and
  * the cached prefixes reaches the budget the scheduler evicts and preempts as it does for a full resident pool. Nothing
  * reads a block id as sequence x pitch: the block tables keep their --max-model-len pitch. */
+inline std::atomic<int64_t>& kvstream_ctx_test() {   /* tests: tokens in place of the environment (0 off), -1 = the environment */
+    static std::atomic<int64_t> v{-1};
+    return v;
+}
 inline int64_t kvstream_ctx_budget_tokens() {
+    if (const int64_t t = kvstream_ctx_test().load(std::memory_order_relaxed); t >= 0) return t;
     static const int64_t v = [] { const char* e = std::getenv("RADIANCE_FN4_KVS_CTX");
                                   const long long t = e && *e ? std::atoll(e) : 0; return t > 0 ? (int64_t)t : (int64_t)0; }();
     return v;
 }
 
-/* Blocks the group's context addresses: `max_seqs` sequences of `max_ctx` tokens, each rounded up
- * to whole blocks (fn4 kvs_ctx: at most the budget's blocks, at least one full context). The one
- * definition of the id space, for the mirror's size and the ring decision alike. */
-inline int64_t kv_context_blocks(int64_t block_size, int64_t max_ctx, int64_t max_seqs) {
+/* Qwen KV-capacity step L3g, lever IDCAP (02.12.2026, qwen-cstruct LOG [KV-IDCAP]; RADIANCE_FN4_KVS_IDCAP=1 at start, a
+ * start-time knob since it sizes allocations; unset / 0 = today in every pass, byte for byte): fn4 kvs_ctx's budget is the id
+ * space ITSELF, not at most `max_seqs` full contexts. Today RADIANCE_FN4_KVS_CTX above max_seqs x max_ctx (32 x 262,144 =
+ * 8,388,608 tokens at the served flags) buys nothing: the id space stays at the cap (GO-HSH gpu02 asked 10,747,904 and pinned
+ * 8,388,608 x 13.8125 KiB). With the lever the allocator, refcounts, block tables' ids, the prefix cache's pool, the host
+ * mirror, the ring's residency maps, CST's translation and BKS's id space and host copy all count KVS_CTX / block_size
+ * blocks -- every consumer sizes from kv_context_blocks below -- so the prefix cache keeps more evicted prefixes; the running
+ * set is still bounded by --max-num-seqs and --max-model-len. The one consumer outside the core, the architecture's
+ * kv_resolve declaration (arch/common/rad_arch.h kv_resolve_declare: `blocks`, which libr4d's resolve takes as the id range
+ * it resolves and evicts), is lifted to the same id space by the builder (kvstream_idcap_resolve_blocks) and checked at start.
+ * Rule A: a block's bytes live at its id exactly as today (mirror row, BKS host row / slot); only more ids exist. With
+ * RADIANCE_FN4_KVS_CTX unset or at most the cap the lever changes nothing. */
+inline std::atomic<int>& kvstream_idcap_test() {   /* tests: 0 / 1 in place of the environment, -1 = the environment */
+    static std::atomic<int> v{-1};
+    return v;
+}
+inline bool kvstream_idcap() {
+    if (const int t = kvstream_idcap_test().load(std::memory_order_relaxed); t >= 0) return t > 0;
+    static const bool v = [] { const char* e = std::getenv("RADIANCE_FN4_KVS_IDCAP");
+                               return e && *e && std::atoi(e) == 1; }();
+    return v;
+}
+
+/* The id space's rule with the cap explicit: `max_seqs` sequences of `max_ctx` tokens, each rounded up to whole blocks;
+ * with a budget (fn4 kvs_ctx) its blocks, at least one full context, and at most the max_seqs contexts unless `idcap`. */
+inline int64_t kv_context_blocks_rule(int64_t block_size, int64_t max_ctx, int64_t max_seqs, int64_t budget, bool idcap) {
     if (block_size <= 0) return 0;
     const int64_t seqs = max_seqs > 0 ? max_seqs : 1;
     const int64_t ctx  = max_ctx > 0 ? max_ctx : 0;
     const int64_t one  = (ctx + block_size - 1) / block_size;
     int64_t blocks = seqs * one;
-    const int64_t bud = kvstream_ctx_budget_tokens();
-    if (bud > 0) {
-        int64_t b = (bud + block_size - 1) / block_size;
+    if (budget > 0) {
+        int64_t b = (budget + block_size - 1) / block_size;
         if (b < one) b = one;
-        if (b < blocks) blocks = b;
+        if (b < blocks || idcap) blocks = b;
     }
     return blocks;
+}
+
+/* Blocks the group's context addresses: `max_seqs` sequences of `max_ctx` tokens, each rounded up
+ * to whole blocks (fn4 kvs_ctx: at most the budget's blocks, at least one full context; lever
+ * IDCAP: the budget's blocks also above the max_seqs contexts). The one definition of the id
+ * space, for the mirror's size and the ring decision alike. */
+inline int64_t kv_context_blocks(int64_t block_size, int64_t max_ctx, int64_t max_seqs) {
+    return kv_context_blocks_rule(block_size, max_ctx, max_seqs, kvstream_ctx_budget_tokens(), kvstream_idcap());
+}
+
+/* Lever IDCAP engaged: the id space kv_context_blocks gives is above the max_seqs contexts (the switch on and the budget
+ * above the cap). False whenever the lever changes nothing. */
+inline bool kvstream_idcap_engaged(int64_t block_size, int64_t max_ctx, int64_t max_seqs) {
+    if (!kvstream_idcap() || kvstream_ctx_budget_tokens() <= 0) return false;
+    return kv_context_blocks(block_size, max_ctx, max_seqs) >
+           kv_context_blocks_rule(block_size, max_ctx, max_seqs, kvstream_ctx_budget_tokens(), false);
+}
+
+/* Lever IDCAP, the architecture's kv_resolve declaration (Builder::decl_op): `declared` is the `blocks` the plugin declared
+ * for a resolve over a group of `block_size` tokens a block -- today's rule (arch/common/rad_arch.h kv_resolve_declare: the
+ * max_seqs contexts, at most the budget's blocks) -- and the return is the id space the core carves for it (kv_context_blocks).
+ * A declared value that is not today's rule is returned unchanged (the start check, kvstream_idcap_check, refuses a mismatch
+ * by name). Unset / not engaged: `declared`. */
+inline int64_t kvstream_idcap_resolve_blocks(int64_t declared, int64_t block_size, int64_t max_ctx, int64_t max_seqs) {
+    if (!kvstream_idcap_engaged(block_size, max_ctx, max_seqs)) return declared;
+    if (declared != kv_context_blocks_rule(block_size, max_ctx, max_seqs, kvstream_ctx_budget_tokens(), false)) return declared;
+    return kv_context_blocks(block_size, max_ctx, max_seqs);
 }
 
 /* The group's one allocation: max(ring, stage) for `slots` resident blocks of `context_blocks`.

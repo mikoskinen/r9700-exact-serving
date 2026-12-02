@@ -51,6 +51,15 @@ int kvstream_configure(const Config& cfg, int64_t ctx, const std::vector<KVGroup
                  gi.name.c_str(), (long long)(shape.ctx_blocks * bs), (long long)kvstream_ctx_budget_tokens(),
                  (long long)(cfg.max_seqs > 0 ? cfg.max_seqs : 1), (long long)ctx,
                  (long long)(ctx * (cfg.max_seqs > 0 ? cfg.max_seqs : 1)), (long long)ctx);
+    /* lever IDCAP (plan.h): the budget above the max_seqs contexts is the id space */
+    if (kvstream_idcap_engaged(bs, ctx, cfg.max_seqs))
+        RAD_INFO("kv streaming: fn4 kvs_ctx + lever IDCAP (RADIANCE_FN4_KVS_IDCAP=1): group '%s' addresses %lld tokens "
+                 "(RADIANCE_FN4_KVS_CTX %lld) shared by every sequence, above %lld sequences x %lld tokens = %lld (the id space "
+                 "without the lever); one sequence still reaches %lld, at most %lld run",
+                 gi.name.c_str(), (long long)(shape.ctx_blocks * bs), (long long)kvstream_ctx_budget_tokens(),
+                 (long long)(cfg.max_seqs > 0 ? cfg.max_seqs : 1), (long long)ctx,
+                 (long long)(ctx * (cfg.max_seqs > 0 ? cfg.max_seqs : 1)), (long long)ctx,
+                 (long long)(cfg.max_seqs > 0 ? cfg.max_seqs : 1));
     out->ring_blocks    = shape.ring_blocks;
     out->ring_tokens    = shape.ring_blocks * bs;
     out->block_size     = bs;
@@ -144,9 +153,11 @@ int kvstream_host_gate(const KVStreamHostUse& use, int n_ranks, int64_t still, i
     RAD_ERR("kv streaming: the host mirror for %lld streamed KV group(s) needs up to %s of "
             "pinned host memory a rank (%s over %d ranks), and %s. It holds one full context a "
             "sequence: lower --max-model-len or --max-num-seqs, or set --kv-resident 0 "
-            "(--host-pool-mib sizes the experts' tier, not this one)",
+            "(--host-pool-mib sizes the experts' tier, not this one)%s",
             (long long)use.sum.groups, humanb(use.max_rank_bytes).c_str(),
-            humanb(use.sum.host_bytes).c_str(), n_ranks, why.c_str());
+            humanb(use.sum.host_bytes).c_str(), n_ranks, why.c_str(),
+            kvstream_idcap() && kvstream_ctx_budget_tokens() > 0
+                ? "; lever IDCAP (RADIANCE_FN4_KVS_IDCAP=1): RADIANCE_FN4_KVS_CTX sizes it, lower that" : "");
     return RAD_E_NOMEM;
 }
 
