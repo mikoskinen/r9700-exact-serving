@@ -633,6 +633,11 @@ void rad_dev_host_wrote(void)                     { dev()->host_wrote(); }
 void rad_dev_stamp_live(int begin, int phase, int n_seq, int n_tok) {   /* Qwen loop round 72 */
     if (const auto f = dev()->stamp_live) f(begin, phase, n_seq, n_tok);
 }
+int rad_memcpy_async_rec(void* dst, const void* src, int64_t bytes, RadStream s, RadEvent e) {   /* fix TC-a */
+    if (const auto f = dev()->memcpy_rec) return f(dst, src, bytes, s, e);
+    const int rc = rad_memcpy_async(dst, src, bytes, s);
+    return rc < 0 ? rc : rad_event_record(e, s);
+}
 
 /* Whether launches chain, from the engine (rad_dev_chain_infer), and the answer once taken. Only
  * where the backend chains: the AQL backend writes the record a chained form reads, while a HIP

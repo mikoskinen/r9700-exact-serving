@@ -40,6 +40,11 @@ extern "C" void rad_dev_host_wrote(void);
  * its batch's phase / n_seq / n_tok) or closes (begin 0); in every Nth window each dispatch the thread issues on card 0 (not
  * played from a tape) is timestamped. A no-op elsewhere and unset. */
 extern "C" void rad_dev_stamp_live(int begin, int phase, int n_seq, int n_tok);
+/* qwen-amd decode-fusion lane fix TC-a (02.12.2026): rad_memcpy_async + rad_event_record(e, s) where the record RIDES on the copy's own
+ * dispatch (its completion signal at system release scope) instead of a barrier packet of its own -- GO-F2: the tok_end_ record's
+ * barrier with a system release held the next dispatch ~27 us at every decode load. The same ordering: the copy's packet keeps its
+ * barrier bit, so its completion covers everything before it. A backend / state without the ride path does the two calls. */
+extern "C" int rad_memcpy_async_rec(void* dst, const void* src, int64_t bytes, RadStream s, RadEvent e);
 /* Chained launches: chainable rows run their chained forms (RadKernelChainFn), and the backend
  * lets a chained kernel (named r4dchain*) wait in its prologue instead of behind the barrier bit.
  * Only on the AQL backend, whose queues keep the completion counter, and only where the model's
@@ -386,6 +391,9 @@ struct DeviceBackend {
     /* Qwen loop round 72: see rad_dev_stamp_live (last, so the positional initializers leave it null). Null on a backend
      * without dispatch timestamps. */
     void    (*stamp_live)(int begin, int phase, int n_seq, int n_tok);
+    /* qwen-amd decode-fusion lane fix TC-a: see rad_memcpy_async_rec (last, so the positional initializers leave it null). Null
+     * on a backend without it: the wrapper then copies and records as two calls. */
+    int     (*memcpy_rec)(void* dst, const void* src, int64_t bytes, RadStream s, RadEvent e);
 };
 
 

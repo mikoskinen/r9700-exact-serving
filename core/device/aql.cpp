@@ -729,6 +729,7 @@ struct Stream {
     int64_t         last_oacq = -2 * (int64_t)kQueuePackets;
     uint64_t        epoch = 0;                /* host epoch at the last system acquire */
     hsa_signal_t    ride{};                   /* rad_ride: the next dispatch's completion signal */
+    bool            ride_sys = false;         /* fix TC-a: the ride is an event record's at system scope: the carrier releases so */
     bool            agent_only = false;       /* rad_xp_stream_create: never a system-scope acquire */
     std::atomic<int> gates{0};                /* closed gates (rad_stream_gate) on this queue */
     std::atomic<int> fault{0};
@@ -1385,12 +1386,15 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     const bool aside = (fence & kFenceAside) != 0;
     /* Attach the ride after the tape copied the packet: a recorded packet carries no signal, and
      * a play attaches whichever ride is pending then (PlayRun::put). */
+    bool ride_sys = false;
     if (s->ride.handle && !aside) {
         p->completion_signal = s->ride;
         s->ride.handle = 0;
+        ride_sys = s->ride_sys;   /* fix TC-a: an event record riding here releases at its own scope */
+        s->ride_sys = false;
     }
     const int acq = aside ? HSA_FENCE_SCOPE_AGENT : acquire_scope(s, idx, (fence & kFenceAcquireSystem) != 0);
-    const int rel = (fence & kFenceReleaseSystem) ? HSA_FENCE_SCOPE_SYSTEM : HSA_FENCE_SCOPE_AGENT;
+    const int rel = ((fence & kFenceReleaseSystem) || ride_sys) ? HSA_FENCE_SCOPE_SYSTEM : HSA_FENCE_SCOPE_AGENT;
     /* Behind another chained kernel a chained one waits in its prologue; a completion signal keeps
      * the bit, since its completion must cover everything before it. */
     const bool keep = !(chain && s->prev_chained && !s->plain_inflight && !p->completion_signal.handle);
@@ -2149,6 +2153,55 @@ int a_event_record(RadEvent re, RadStream rs) {
     if (rc < 0) return rc;               /* the queue faulted; the signal stays armed and unused */
     record_adopt(e, g);
     return RAD_OK;
+}
+
+/* qwen-amd decode-fusion lane fix TC-a (rad_memcpy_async_rec): the event's armed signal rides on the copy's dispatch -- a blit kernel
+ * on `rs` -- instead of a barrier packet behind it. Only where the copy is one plain dispatch onto `rs` (device / pinned memory, no
+ * capture, no ride pending); the carrier keeps its barrier bit (a dispatch with a completion signal keeps it), so the signal covers
+ * everything before it, as the barrier's would; its release goes to the record's scope (system for a host-waited event). Elsewhere, or
+ * when the copy did not take the ride, the copy and today's record. */
+int a_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream rs);
+int a_memcpy_rec(void* dst, const void* src, int64_t bytes, RadStream rs, RadEvent re) {
+    Event* e = ev_of(re);
+    Stream* s = ours(rs);
+    if (!e || !s) { device_set_error("rad_memcpy_async_rec: null or foreign argument"); return RAD_E_INVAL; }
+    const void* gd = nullptr;
+    const void* gs = nullptr;
+    const bool plain = bytes > 0 && !capturing() && locate(dst, s, &gd) != kPageable && locate(src, s, &gs) != kPageable;
+    if (plain) {
+        int rel = HSA_FENCE_SCOPE_NONE;
+        Sig* g = record_arm(e, s, &rel);
+        if (g) {
+            s->lock();
+            const bool busy = s->ride.handle != 0;
+            if (!busy) { s->ride = g->h; s->ride_sys = rel == HSA_FENCE_SCOPE_SYSTEM; }
+            s->unlock();
+            if (!busy) {
+                const int rc = a_memcpy_async(dst, src, bytes, rs);
+                s->lock();
+                const bool taken = s->ride.handle != g->h.handle;
+                if (!taken) { s->ride.handle = 0; s->ride_sys = false; }
+                s->unlock();
+                if (rc < 0) return rc;
+                if (taken) {
+                    record_adopt(e, g);
+                    static std::atomic<int> said{0};
+                    if (!said.exchange(1, std::memory_order_relaxed))
+                        std::fprintf(stderr, "aql: fix TC-a: an event record rides on its copy's dispatch (no barrier packet; %s release)\n",
+                                     rel == HSA_FENCE_SCOPE_SYSTEM ? "system" : "agent");
+                    return RAD_OK;
+                }
+                /* the copy went out without the ride (another path): the record as today, behind it */
+                hsa_signal_silent_store_relaxed(g->h, 0);
+                sig_retire(g);
+                return a_event_record(re, rs);
+            }
+            hsa_signal_silent_store_relaxed(g->h, 0);
+            sig_retire(g);
+        }
+    }
+    const int rc = a_memcpy_async(dst, src, bytes, rs);
+    return rc < 0 ? rc : a_event_record(re, rs);
 }
 
 /* Lever WAITK (DRAFTER track 21.11.2026 round 49; RADIANCE_AQL_WAITK, read once: 0 / unset = off, 1 = event waits, 2 = + ride waits):
@@ -5003,6 +5056,7 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.event_sync = a_event_sync;
         g_aql.host_wrote = a_host_wrote;
         g_aql.stamp_live = a_stamp_live;   /* Qwen loop round 72 (RADIANCE_AQL_STAMP_LIVE) */
+        g_aql.memcpy_rec = a_memcpy_rec;   /* qwen-amd decode-fusion lane fix TC-a */
         g_aql.event_elapsed_ms = a_event_elapsed_ms;
         g_aql.memcpy_async = a_memcpy_async;
         g_aql.memcpy_2d_async = a_memcpy_2d_async;

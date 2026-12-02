@@ -1166,6 +1166,9 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kStructForm,    /* qwen-amd CORUN-STRUCT lane (01.12.2026; sched_form / dec_form full): the Qwen plugin, the prefill step's
                                * structure in step_pipelined (bit 1 lever PR: the last mixer reduce-scatter right after the block + per-piece
                                * waits; 2 with 1: lever TBO, two micro-batches each with its own joint routed pass; 4..128 the lane's; 0 = today) */
+              kCoreForm,      /* qwen-amd decode-fusion lane (02.12.2026; every plugin form switch full): the CORE's decode-step forms, read by
+                               * the core only (bit 1 fix TC-a: the sampled ids' copy carries the tok_end_ record, no barrier packet;
+                               * 2..128 the lane's; 0 = today). Start env RADIANCE_FN4_CORE_FORM. */
               kSwitches };
 static constexpr int kQwenFirst = kNoRoute;
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
@@ -1193,6 +1196,7 @@ int  sched_bi_srpt();                         /* lever SRB (round 58): 0 off, 1 
 int  sched_ahead_all();                       /* lever AHA (round 59): 1 = a step that would leave a decoder out is planned in full */
 int  sched_bi_ride();                         /* lever TLR (round 60): N > 0 = a prompt's last piece of at most N rows rides BI5's decode turn */
 int  aql_waitk();                             /* lever WAITK in process (round 64): 0 off, 1 event waits, 2 + ride waits; start = RADIANCE_AQL_WAITK */
+int  core_form();                             /* qwen-amd decode-fusion lane: the core's decode-step forms (bit 1 fix TC-a); 0 = today */
 int  pc_walk();                               /* lever PCW (round 65): 1 = the prefix cache finds a chain entry once an insert / lookup */
 int  sched_bi_kpiece();                       /* IDEAS lever KPC: k >= 2 = up to k lone pieces in a row before BI5's decode turn (0 / 1 = today) */
 int  draft_vba();                             /* IDEAS lever VBA: P > 0 = P verify rows a step allocated by joint draft survival (0 = today) */

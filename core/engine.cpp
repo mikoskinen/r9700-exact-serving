@@ -962,7 +962,9 @@ void Engine::rank_loop(int index) {
                     /* qwen-amd decode-fusion lane PROBE TC (RADIANCE_AQL_STAMP_CORE=1, measurement only): card 0's sampler chain in a
                      * stamp window of its own (phase 89); unset: nothing */
                     static const bool tc_on = [] { const char* e = std::getenv("RADIANCE_AQL_STAMP_CORE"); return e && *e && *e != '0'; }();
-                    const bool tcw = tc_on && index == 0;
+                    /* with RADIANCE_AQL_STAMP_RANKS=1 every rank's sampler chain on its own card (the gather's skew vs its bytes) */
+                    static const bool tc_ranks = [] { const char* e = std::getenv("RADIANCE_AQL_STAMP_RANKS"); return e && *e && *e != '0'; }();
+                    const bool tcw = tc_on && (index == 0 || tc_ranks);
                     if (tcw) rad_dev_stamp_live(1, 89, (int)b->n_seq, (int)b->n_tok);
                     /* The scored rows first: the sampler may rewrite a row in place. */
                     if (b->draft_pass == 0 && !score_rows_.empty()) s = issue_scored_rows(r);
@@ -1986,6 +1988,15 @@ int Engine::collect_issue(StepOut& so, bool fence) {
     }
     so.rb = readback_.reserve(so.n_rows);
     if (!so.rb) return RAD_E_NOMEM;
+    /* qwen-amd decode-fusion lane fix TC-a (fn4 core_form bit 1): the ids' copy carries tok_end_'s record itself -- no barrier packet
+     * with a system release behind it (GO-F2: +27 us before the history pass's advance at every decode load). The same order: the
+     * copy's packet keeps its barrier bit. Only where the record would follow the copy directly (fence, early ids, no -vv row). */
+    const int64_t nv0 = meta_.n_vocab;
+    if (fence && early_ids_ && (fn4::core_form() & 1) && !((int)log_level() >= (int)Log::Trace && nv0 > 0)) {
+        RAD_TRY(rad_memcpy_async_rec(so.rb, src, (int64_t)so.n_rows * 4, r0.cx().stream(), tok_end_));
+        so.early = true;
+        return RAD_OK;
+    }
     RAD_TRY(rad_memcpy_async(so.rb, src, (int64_t)so.n_rows * 4, r0.cx().stream()));
 
     /* The first logits row at -vv, the only direct view of the forward pass's output (rad-kbench
