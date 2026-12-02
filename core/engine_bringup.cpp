@@ -5375,17 +5375,9 @@ int Engine::start() {
                 RAD_ERR("lever BKS (RADIANCE_FN4_KVS_BKS=%lld) refused: %s", (long long)bt, why);
                 return RAD_E_INVAL;
             }
-            /* each card's copy-list queue set up now (an empty list does only that), not at the first reload mid-serving */
-            for (size_t i = 0; i < ranks_.size(); ++i) {
-                RAD_TRY(rad_dev_set(ranks_[i]->device));
-                if (const int st = rad_memcpy_list_async(nullptr, 0, 0u, io[i].stream); st < 0) {
-                    (void)rad_dev_set(ranks_[0]->device);
-                    RAD_ERR("lever BKS (RADIANCE_FN4_KVS_BKS=%lld) refused: rank %d's copy lists -> %s (%s)", (long long)bt,
-                            ranks_[i]->index, rad_strerror(st), rad_dev_last_error());
-                    return RAD_E_INVAL;
-                }
-            }
-            (void)rad_dev_set(ranks_[0]->device);
+            /* GO-BKS2 fix (02.12.2026): no DMA-lane warm-up here -- BKS's copies are blits on each rank's compute stream
+             * (KVBks::issue), and opening the card's DMA lane (an empty rad_memcpy_list_async did) turns on the backend's link
+             * holds around every overlap-1 prefill collective: +210 ms a 4096-row mid step on gpu03 with no copy issued. */
             RAD_TRY(kvbks().configure(g, gp0->n_blocks, gp0->n_slots, gp0->n_layers, gp0->layer_bytes_per_block(), bs));
             kvbks().set_ranks(io);
             ranks_[0]->kv.set_bks(&kvbks(), g);

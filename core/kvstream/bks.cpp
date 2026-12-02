@@ -238,6 +238,19 @@ void KVBks::clear_queue() {
     ld_.clear();
 }
 
+/* GO-BKS2 fix (02.12.2026): the copies go stream-ordered on the rank's compute stream as blits (rad_memcpy_async, segment by
+ * segment), NOT through the card's DMA lane (rad_memcpy_list_async opens it): an open DMA lane turns on the AQL backend's link
+ * holds -- a barrier on the holding stream around every overlap-1 prefill collective -- and paces the stage / prefetch lists
+ * behind them; GO-BKS2 gpu03 measured E's prefill mid steps 314 -> 529 ms with no copy issued at all. The same bytes in the same
+ * stream order (a blit is ordered on its stream as the list was). */
+static int bks_copy_segs(const std::vector<RadCopySeg>& v, RadStream s) {
+    for (const RadCopySeg& c : v) {
+        const int st = rad_memcpy_async(c.dst, c.src, c.bytes, s);
+        if (st < 0) return st;
+    }
+    return RAD_OK;
+}
+
 int KVBks::issue() {
     if (group_ < 0 || !queued()) return RAD_OK;
     const bool loads_first = test_mutation().load(std::memory_order_relaxed) == 4;
@@ -250,17 +263,17 @@ int KVBks::issue() {
         const std::vector<RadCopySeg>& a = loads_first ? ld : wb;
         const std::vector<RadCopySeg>& b = loads_first ? wb : ld;
         if (!a.empty()) {
-            const int st = rad_memcpy_list_async(a.data(), (int)a.size(), 0u, r.stream);
+            const int st = bks_copy_segs(a, r.stream);
             if (st < 0) {
-                RAD_ERR("lever BKS: rank on card %d: the %s copy list (%zu segments) -> %s", r.device,
+                RAD_ERR("lever BKS: rank on card %d: the %s copies (%zu segments) -> %s", r.device,
                         loads_first ? "load" : "write-back", a.size(), rad_strerror(st));
                 return st;
             }
         }
         if (!b.empty()) {
-            const int st = rad_memcpy_list_async(b.data(), (int)b.size(), 0u, r.stream);
+            const int st = bks_copy_segs(b, r.stream);
             if (st < 0) {
-                RAD_ERR("lever BKS: rank on card %d: the %s copy list (%zu segments) -> %s", r.device,
+                RAD_ERR("lever BKS: rank on card %d: the %s copies (%zu segments) -> %s", r.device,
                         loads_first ? "write-back" : "load", b.size(), rad_strerror(st));
                 return st;
             }
