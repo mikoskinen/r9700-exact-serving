@@ -187,6 +187,13 @@ extern "C" void    rad_ride_release(void* token, RadStream after, int64_t packet
 /* `flags` RAD_XP_ENGINE0 (Qwen lane L2 lever KVX): the list goes to the card's own DMA queue on engine 0 instead of the prefetch
  * queue (engine 1, which libr4d's SDMA-AR copies share); the same packets in the same order. A backend without one ignores it. */
 #define RAD_XP_ENGINE0 2u
+/* `flags` RAD_XP_GATE_AR (Qwen lane L2 lever KVX-T): before every piece of at most 1 MiB the list waits until the card's SDMA-AR
+ * busy word (rad_kvx_busy_word) reads 0: the collective copies and the list's never share the copy engines' time. The same bytes in the
+ * same order (only the cut differs). A copy the compute stream waits on may set it: the word is 1 only while an SDMA-AR launch runs
+ * past its first poll, which never waits on a DMA list (L2 STATE: tools/kvx_gate_model.py). */
+#define RAD_XP_GATE_AR 4u
+/* lever KVX-T: card `device`'s SDMA-AR busy word (libr4d finds it by dlsym), null without one */
+extern "C" uint32_t* rad_kvx_busy_word(int device);
 extern "C" int     rad_xp_list(int device, void* mark, int n, const uint64_t* src, const uint64_t* dst,
                                const uint64_t* bytes, uint32_t* done, uint32_t done_val,
                                unsigned flags);

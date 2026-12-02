@@ -388,15 +388,22 @@ bool arm_and_submit(Ctx* c, int group, int layer, const StageSrc& s, void* mark)
      * card's engine-0 DMA queue instead of the prefetch queue, which shares engine 1 with libr4d's SDMA-AR copies (one engine
      * round-robins the two queues a packet at a time). The same packets in the same order, the same `done` word and ride: timing
      * only. Each rank thread says when its lists change engine (the kit's engagement line). */
-    const bool kvx = (fn4::core_form() & 64) != 0;
+    const int cf = fn4::core_form();
+    const bool kvx = (cf & 64) != 0;
+    /* lever KVX-T (core_form bit 32): every 1-MiB piece of the list waits for the card's SDMA-AR busy word to read 0 (time
+     * separation; libr4d marks its launches while rad_kvx_gate_on() says so). The same bytes in the same order; no deadlock: the
+     * word is 1 only between an SDMA-AR launch's first poll and its done, and that span never waits on a DMA list. */
+    const bool kvt = (cf & 32) != 0;
     thread_local int kvx_last = -1;
-    if ((kvx ? 1 : 0) != kvx_last) {
-        RAD_INFO("rank %d: kv streaming: lever KVX (core_form bit 64): the stage lists now go to DMA engine %d (%s)", c->rank(),
-                 kvx ? 0 : 1, kvx ? "a queue of their own; the SDMA-AR copies keep engine 1" : "the prefetch queue, beside the SDMA-AR copies");
-        kvx_last = kvx ? 1 : 0;
+    if ((kvx ? 1 : 0) + (kvt ? 2 : 0) != kvx_last) {
+        RAD_INFO("rank %d: kv streaming: lever KVX (core_form bit 64): the stage lists now go to DMA engine %d (%s); lever KVX-T "
+                 "(core_form bit 32): %s", c->rank(), kvx ? 0 : 1,
+                 kvx ? "a queue of their own; the SDMA-AR copies keep engine 1" : "the prefetch queue, beside the SDMA-AR copies",
+                 kvt ? "gated on the SDMA-AR busy word a 1-MiB piece" : "not gated");
+        kvx_last = (kvx ? 1 : 0) + (kvt ? 2 : 0);
     }
     if (rad_xp_list(c->device(), mark, (int)s.len.size(), s.src.data(), s.dst.data(), s.len.data(),
-                    word, 0, RAD_XP_NO_YIELD | (kvx ? RAD_XP_ENGINE0 : 0u)) != RAD_OK)
+                    word, 0, RAD_XP_NO_YIELD | (kvx ? RAD_XP_ENGINE0 : 0u) | (kvt ? RAD_XP_GATE_AR : 0u)) != RAD_OK)
         return false;
     g_pipe.inflight = layer;
     g_pipe.group = group;
@@ -613,3 +620,7 @@ extern "C" int rad_kv_stage_next(RadCtx* c, rad_kvgroup group, int layer) {
     if (!c) return 0;
     return kvstage_next(static_cast<Ctx*>(c), group, layer);
 }
+
+/* Qwen lane L2 lever KVX-T: libr4d asks at every SDMA-AR launch whether to mark it on the card's busy word (dlsym from the engine
+ * binary): 1 while fn4 core_form bit 32 is set. */
+extern "C" int rad_kvx_gate_on(void) { return (rad::fn4::core_form() & 32) != 0; }

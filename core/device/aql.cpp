@@ -30,6 +30,7 @@
  */
 #include "../runtime/fn4_switch.h"   /* fn4 aql_acq */
 #include "device.h"
+#include "xp_pieces.h"   /* Qwen lane L2 lever KVX-T: a prefetch list's copy section */
 
 #if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
 
@@ -3956,6 +3957,31 @@ DmaQueue* xp_queue(int ord) {
     return q.ok ? &q : nullptr;
 }
 
+/* lever KVX-T: card `ord`'s SDMA-AR busy word (64 bytes of host fine-grained memory every card may reach), allocated on the first
+ * ask; libr4d FENCEs 1 into it after a launch's first POLL and 0 after the launch's done FENCE while rad_kvx_gate_on() says so, and a
+ * gated KV stage list POLLs it before each piece. Null when it cannot be had (the list then runs ungated). */
+std::mutex g_kvx_busy_mu;
+uint32_t* g_kvx_busy[kMaxDevices] = { nullptr };
+uint32_t* kvx_busy_word(int ord) {
+    if (ord < 0 || ord >= kMaxDevices || ord >= (int)G().dev.size()) return nullptr;
+    std::lock_guard<std::mutex> lk(g_kvx_busy_mu);
+    if (!g_kvx_busy[ord]) {
+        void* p = nullptr;
+        std::vector<hsa_agent_t> ag;
+        for (const auto& d : G().dev) ag.push_back(d.agent);
+        if (hsa_amd_memory_pool_allocate(G().host_fine, 64, 0, &p) != HSA_STATUS_SUCCESS ||
+            hsa_amd_agents_allow_access((uint32_t)ag.size(), ag.data(), nullptr, p) != HSA_STATUS_SUCCESS) {
+            if (p) (void)hsa_amd_memory_pool_free(p);
+            RAD_WARN("device: card %d: lever KVX-T: no busy word could be had; the KV stage lists run ungated", ord);
+            return nullptr;
+        }
+        std::memset(p, 0, 64);
+        g_kvx_busy[ord] = (uint32_t*)p;
+        RAD_INFO("device: card %d: lever KVX-T: the SDMA-AR busy word at %p (gated KV stage lists poll it before each 1-MiB piece)", ord, p);
+    }
+    return g_kvx_busy[ord];
+}
+
 /* lever KVX: card `ord`'s engine-0 KV queue, opened on first use; null (after one line) if the driver refuses. Each list ends
  * by writing its number to a signal's value, as the prefetch queue's do. */
 DmaQueue* kv0_queue(int ord) {
@@ -4126,7 +4152,7 @@ int64_t a_gate_room(RadStream rs) {
  * and the calibration into <...>.dma.cal. The copies, polls, fences and their order are today's. Unset: no packet, no ring. */
 constexpr uint32_t kSdmaTimestamp = 13u | (2u << 8);   /* TIMESTAMP, sub-op GET_GLOBAL_TIMESTAMP */
 constexpr int kDtsRecs = 4096, kDtsN = 3, kDtsWords = 4, kDtsCal = 64;
-struct DtsMeta { uint32_t list = 0; int nseg = 0; uint64_t bytes = 0, h2d = 0, d2h = 0, d2d = 0, submit_ns = 0; bool bad = false; };
+struct DtsMeta { uint32_t list = 0; int nseg = 0; uint64_t bytes = 0, h2d = 0, d2h = 0, d2d = 0, submit_ns = 0; bool bad = false; int gated = 0; };   /* gated: lever KVX-T (queue column + 10) */
 struct DmaTs {
     int ord = 0, kind = 0;
     uint64_t* host = nullptr;                    /* (kDtsRecs * kDtsN + kDtsCal) * kDtsWords words in the host pool */
@@ -4256,7 +4282,7 @@ bool dts_drain() {
                 }
                 if (a.f) {
                     std::fprintf(a.f, "%d,%d,%u,%d,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
-                                 r->ord, r->kind, m.list, m.nseg, m.bytes, m.h2d, m.d2h, m.d2d, m.submit_ns, dts_conv(r, t0, false),
+                                 r->ord, r->kind + 10 * m.gated, m.list, m.nseg, m.bytes, m.h2d, m.d2h, m.d2d, m.submit_ns, dts_conv(r, t0, false),
                                  dts_conv(r, t1, false), dts_conv(r, t2, false), (uint64_t)r->drops.load(std::memory_order_relaxed));
                     wrote = true;
                 }
@@ -4288,9 +4314,12 @@ int a_xp_list(int ord, void* mark, int n, const uint64_t* src, const uint64_t* d
     DmaTs* dts = dq->ts;
     const int drec = dts ? dts_take(dts) : -1;
     uint64_t* dtsp = drec >= 0 ? dts->host + (size_t)drec * kDtsN * kDtsWords : nullptr;
+    /* lever KVX-T (RAD_XP_GATE_AR): every piece waits for the card's SDMA-AR busy word to read 0; no word -> today's list */
+    const uint64_t busy = (flags & RAD_XP_GATE_AR) ? (uint64_t)(uintptr_t)kvx_busy_word(ord) : 0;
     if (dtsp) {
         DtsMeta& m = dts->meta[drec];
         m.nseg = n;
+        m.gated = busy != 0;
         for (int i = 0; i < n; ++i) { m.bytes += bytes[i]; m.h2d += bytes[i]; }   /* the prefetch moves host experts to the card */
         rc = dts_put_ts(dq, dtsp);
     }
@@ -4319,14 +4348,11 @@ int a_xp_list(int ord, void* mark, int n, const uint64_t* src, const uint64_t* d
         rc = dma_put(dq, gate, 6);
     }
     if (dtsp && rc == RAD_OK) rc = dts_put_ts(dq, dtsp + kDtsWords);
-    for (int i = 0; rc == RAD_OK && i < n; ++i)
-        for (uint64_t o = 0; rc == RAD_OK && o < bytes[i]; o += kSdmaMaxCopy) {
-            const uint64_t len = std::min(kSdmaMaxCopy, bytes[i] - o);
-            const uint64_t sa = src[i] + o, da = dst[i] + o;
-            const uint32_t cp[7] = { kSdmaCopy, (uint32_t)(len - 1), 0u, (uint32_t)sa, (uint32_t)(sa >> 32),
-                                     (uint32_t)da, (uint32_t)(da >> 32) };
-            rc = dma_put(dq, cp, 7);
-        }
+    /* the copy section (xp_pieces.h; ungated = today's COPY packets one by one, byte for byte) */
+    static_assert(kvx::kXpSdmaCopy == kSdmaCopy && kvx::kXpSdmaPoll == kSdmaPoll && kvx::kXpMaxCopy == kSdmaMaxCopy &&
+                  kvx::kXpGatePiece == kYieldBytes, "xp_pieces.h's packet constants are aql.cpp's");
+    if (rc == RAD_OK)
+        rc = kvx::xp_copy_section(n, src, dst, bytes, busy, [&](const uint32_t* dw, int k) { return dma_put(dq, dw, (uint64_t)k); });
     if (dtsp && rc == RAD_OK) rc = dts_put_ts(dq, dtsp + 2 * kDtsWords);
     if (rc == RAD_OK && done) {
         const uint64_t a = (uint64_t)(uintptr_t)done;
@@ -5820,6 +5846,9 @@ int rad_sdma_gate_wait(void* stream, void* gate) {
     return rc;
 }
 
+/* Qwen lane L2 lever KVX-T: the card's SDMA-AR busy word for libr4d (dlsym from the engine binary; HIP device = the backend's card) */
+uint32_t* rad_kvx_busy_word(int device) { return rad::kvx_busy_word(device); }
+
 }  // extern "C"
 
 #else
@@ -5836,5 +5865,7 @@ void waitk_set_for_test(int) {}
 int waitk_mode_now() { return 0; }
 }  // namespace aql
 }  // namespace rad
+/* Qwen lane L2 lever KVX-T: no AQL backend, no busy word (the lists run ungated) */
+extern "C" uint32_t* rad_kvx_busy_word(int) { return nullptr; }
 
 #endif /* RAD_HAVE_HIP */
