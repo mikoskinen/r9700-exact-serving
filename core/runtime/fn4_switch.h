@@ -1174,6 +1174,11 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kCoreForm,      /* qwen-amd decode-fusion lane (02.12.2026; every plugin form switch full): the CORE's decode-step forms, read by
                                * the core only (bit 1 fix TC-a: the sampled ids' copy carries the tok_end_ record, no barrier packet;
                                * 2..128 the lane's; 0 = today). Start env RADIANCE_FN4_CORE_FORM. */
+              kFusForm,       /* integration qamd-int1203 (03.12.2026; the word cherry-picked from the decode-fusion lane's 840ec061): read by
+                               * the plugin and libr4d -- bit 2 lane L4 MWT, 8 L4 LMRB, 16 L4 KVF pick (with RADIANCE_FN4_KVF=1 declared),
+                               * 32 lane L2 FWT (moved here from struct_form 32: L4's DPE + EMBV keep struct_form 32); 0 = today. The
+                               * decode-fusion (fus) line's own map differs (KVC 1, ARWS 2-3 / 16 / 64 / 128, GQRQ 32): never mix the two.
+                               * Start env RADIANCE_FN4_FUS_FORM (the kits POST it; L4's libr4d also reads that env once before any POST). */
               kSwitches };
 static constexpr int kQwenFirst = kNoRoute;
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
