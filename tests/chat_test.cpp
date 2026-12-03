@@ -543,6 +543,120 @@ TEST(a_refused_effort_comes_back_in_the_templates_own_words) {
     CHECK(p.error.find("xhigh") != std::string::npos);
 }
 
+/* ================================================================== Qwen 4 (qwen4-prelim, 03.12.2026)
+ *
+ * qwen4/chat_template.jinja is llama.cpp 33626's models/templates/Qwen4-35B-A3B.jinja (the release's own
+ * template is not public yet). Against Qwen 3.8 it differs where the reply parser looks: the reasoning
+ * block is compact ("<think>" + reasoning + "</think>" + content, no newlines), the system turn always
+ * states "Reasoning effort is set to <effort>." (xhigh / high / low / off, default high), thinking off
+ * renders an empty "<think></think>", and a tool result is its own "<|im_start|>tool" turn. The calls
+ * are Qwen's XML ones. */
+
+static const TemplateFixture& qwen4() {
+    static const TemplateFixture f("RAD_TEST_QWEN4_JINJA", "qwen4/chat_template.jinja", "", "");
+    return f;
+}
+
+static int render_q4(ChatPrompt* p, const json& msgs, bool thinking, const char* effort) {
+    ChatOptions opt;
+    opt.add_generation_prompt = true;
+    opt.enable_thinking = thinking;
+    if (effort) opt.template_kwargs["reasoning_effort"] = json(effort).dump();
+    return qwen4().t->apply(msgs, tools_json(), opt, p);
+}
+
+static json q4_user() {
+    return json::array({ { { "role", "user" }, { "content", "Read /work/a.py and summarise it." } } });
+}
+
+TEST(qwen4s_template_renders_its_effort_line_and_a_compact_reasoning_opener) {
+    if (!qwen4().need()) return;
+    ChatPrompt d;
+    CHECK_OK(render_q4(&d, q4_user(), true, nullptr));
+    CHECK(d.prompt.rfind("<|im_start|>system\nReasoning effort is set to high.", 0) == 0);
+    CHECK(d.prompt.size() >= 30 &&
+          d.prompt.compare(d.prompt.size() - 29, 29, "<|im_start|>assistant\n<think>") == 0);
+    for (const char* e : { "xhigh", "low" }) {
+        ChatPrompt p;
+        CHECK_OK(render_q4(&p, q4_user(), true, e));
+        CHECK(p.prompt.find(std::string("Reasoning effort is set to ") + e + ".") != std::string::npos);
+    }
+    /* Thinking off: effort 'off' and an empty block the reply starts after. */
+    ChatPrompt off;
+    CHECK_OK(render_q4(&off, q4_user(), false, nullptr));
+    CHECK(off.prompt.find("Reasoning effort is set to off.") != std::string::npos);
+    CHECK(off.prompt.size() >= 15 &&
+          off.prompt.compare(off.prompt.size() - 15, 15, "<think></think>") == 0);
+    /* enable_thinking=true beside 'off' is the template's own refusal (the server maps 'off' to
+     * thinking off before it renders, oai.cpp). */
+    ChatPrompt bad;
+    CHECK(render_q4(&bad, q4_user(), true, "off") < 0);
+    CHECK(!bad.error.empty());
+}
+
+TEST(qwen4s_template_renders_a_tool_result_as_its_own_turn) {
+    if (!qwen4().need()) return;
+    json msgs = q4_user();
+    msgs.push_back({ { "role", "assistant" }, { "content", "" }, { "reasoning_content", "I should read it." },
+                     { "tool_calls", json::array({ { { "id", "c1" }, { "type", "function" },
+                                                     { "function", { { "name", "read" },
+                                                                     { "arguments", { { "path", "/work/a.py" } } } } } } }) } });
+    msgs.push_back({ { "role", "tool" }, { "tool_call_id", "c1" }, { "content", "print(1)" } });
+    ChatPrompt p;
+    CHECK_OK(render_q4(&p, msgs, true, nullptr));
+    CHECK(p.prompt.find("<|im_start|>assistant\n<think>I should read it.</think><tool_call>\n"
+                        "<function=read>\n<parameter=path>\n/work/a.py\n</parameter>\n</function>\n"
+                        "</tool_call><|im_end|>\n") != std::string::npos);
+    CHECK(p.prompt.find("<|im_start|>tool\nprint(1)\n<|im_end|>\n") != std::string::npos);
+}
+
+/* The format the server derives from the template (chat_format_from_template), and a reply read
+ * through it the way the server reads one: compact reasoning, then a call or an answer. */
+TEST(qwen4s_derived_format_reads_compact_reasoning_calls_and_answers) {
+    if (!qwen4().need()) return;
+    ChatFormat f;
+    std::string refused, why;
+    CHECK_OK(chat_format_from_template(qwen4().source, "", "", &f, &refused, &why));
+    fprintf(stderr, "    qwen4 derived: %s%s%s\n", chat_format_describe(f).c_str(),
+            refused.empty() ? "" : "; tools refused: ", refused.c_str());
+    CHECK(refused.empty());
+    CHECK_EQ(f.reasoning_open, std::string("<think>"));
+    CHECK_EQ(f.reasoning_close, std::string("</think>"));
+    CHECK_EQ(f.name_prefix, std::string("<function="));
+    CHECK_EQ(f.arg_prefix, std::string("<parameter="));
+
+    ChatPrompt p;
+    REQUIRE(render_q4(&p, q4_user(), true, nullptr) >= 0);
+    const json tools = tools_json();
+    const auto rp = parser_for(qwen4().source, "", "", p, &tools, false);
+    REQUIRE(rp != nullptr);
+    {
+        ReplyMessage r = read_reply(*rp, "I'm\nthinking</think>It prints one.", false);
+        CHECK_EQ(r.reasoning, std::string("I'm\nthinking"));
+        CHECK_EQ(r.content, std::string("It prints one."));
+        CHECK_EQ(r.calls.size(), (size_t)0);
+    }
+    {
+        ReplyMessage r = read_reply(*rp,
+            "I should read it.</think><tool_call>\n<function=read>\n<parameter=path>\n/work/a.py\n"
+            "</parameter>\n</function>\n</tool_call>", false);
+        CHECK_EQ(r.reasoning, std::string("I should read it."));
+        REQUIRE(r.calls.size() == (size_t)1);
+        CHECK_EQ(r.calls[0].name, std::string("read"));
+        CHECK(r.calls[0].arguments.find("/work/a.py") != std::string::npos);
+        CHECK(r.content.find("<tool_call>") == std::string::npos);
+        CHECK(r.content.find("</think>") == std::string::npos);
+    }
+    /* Thinking off: the reply starts after the rendered "<think></think>", so it is all content. */
+    ChatPrompt off;
+    REQUIRE(render_q4(&off, q4_user(), false, nullptr) >= 0);
+    const auto rp_off = parser_for(qwen4().source, "", "", off, &tools, false);
+    REQUIRE(rp_off != nullptr);
+    ReplyMessage r = read_reply(*rp_off, "It prints one.", false);
+    CHECK_EQ(r.content, std::string("It prints one."));
+    CHECK(r.reasoning.empty());
+}
+
 /* ================================================================== MiniCPM5: the tagged format
  *
  * A second template on a different path. Qwen's calls are `<tool_call><function=f><parameter=p>`;
