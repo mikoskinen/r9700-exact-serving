@@ -177,6 +177,17 @@ void Metrics::sample(const SchedMetrics& m) {
     c_rows_unspec_.advance_to(m.decode_rows_unspeculated);
     c_step_secs_.advance_to((double)m.step_ns * 1e-9);
     c_step_secs_decode_.advance_to((double)m.step_ns_decode * 1e-9);
+    for (int c = 0; c < 5; ++c) {   /* AGX-CLEAN-1203 */
+        c_sc_[c][0].advance_to((double)m.sc_steps[c]);
+        c_sc_[c][1].advance_to((double)m.sc_ns[c] * 1e-9);
+        c_sc_[c][2].advance_to((double)m.sc_rows_dec[c]);
+        c_sc_[c][3].advance_to((double)m.sc_rows_pf[c]);
+        c_sc_[c][4].advance_to((double)m.sc_seqs_dec[c]);
+        c_sc_[c][5].advance_to((double)m.sc_tok[c]);
+        c_sc_[c][6].advance_to((double)m.sc_xwait_ns[c] * 1e-9);
+        c_sc_[c][7].advance_to((double)m.sc_held_ns[c] * 1e-9);
+    }
+    g_sc_on_.set((double)m.sc_on);
     c_prefill_tokens_.advance_to(m.prefill_tokens);
     c_decode_tokens_.advance_to(m.decode_tokens);
     c_draft_tokens_.advance_to(m.draft_tokens);
@@ -403,6 +414,52 @@ std::string Metrics::render() const {
     w.counter("radiance:engine_step_seconds_decode_total",
               "Seconds spent inside a scheduler step carrying only decode rows.",
               L, c_step_secs_decode_.get());
+    /* AGX-CLEAN-1203 (core/sched/stepcls.h; fn4 step_cls 1, else every one stays flat): the steps by CLASS, counted when a step
+     * ends, with its host time (the clock of engine_step_seconds_*), rows and tokens -- so a per-second read can keep the decode
+     * steps no prefill pass touched (decode_clean) apart from those a prefill pass was in flight inside (decode_pf: a newcomer's
+     * piece issued ahead behind it, or another lane's prefill / mixed step beside it), the mixed steps, and the lone prefill
+     * passes apart from those that shared their time with a decode step (in_decode: timed from their issue). */
+    {
+        static const char* const kQ[5][8] = {
+            { "radiance:engine_steps_decode_clean_total", "radiance:engine_step_seconds_decode_clean_total",
+              "radiance:engine_step_rows_decode_clean_total", nullptr, "radiance:engine_step_seqs_decode_clean_total",
+              "radiance:engine_step_tokens_decode_clean_total", "radiance:pp_xwait_seconds_decode_clean_total",
+              "radiance:pp_held_seconds_decode_clean_total" },
+            { "radiance:engine_steps_decode_pf_total", "radiance:engine_step_seconds_decode_pf_total",
+              "radiance:engine_step_rows_decode_pf_total", nullptr, "radiance:engine_step_seqs_decode_pf_total",
+              "radiance:engine_step_tokens_decode_pf_total", "radiance:pp_xwait_seconds_decode_pf_total",
+              "radiance:pp_held_seconds_decode_pf_total" },
+            { "radiance:engine_steps_mixed_timed_total", "radiance:engine_step_seconds_mixed_total",
+              "radiance:engine_step_rows_mixed_total", "radiance:engine_step_prefill_rows_mixed_total",
+              "radiance:engine_step_seqs_mixed_total", "radiance:engine_step_tokens_mixed_total",
+              "radiance:pp_xwait_seconds_mixed_total", "radiance:pp_held_seconds_mixed_total" },
+            { "radiance:prefill_passes_lone_total", "radiance:prefill_pass_seconds_lone_total", nullptr,
+              "radiance:prefill_pass_rows_lone_total", nullptr, nullptr, "radiance:pp_xwait_seconds_prefill_lone_total",
+              "radiance:pp_held_seconds_prefill_lone_total" },
+            { "radiance:prefill_passes_in_decode_total", "radiance:prefill_pass_seconds_in_decode_total", nullptr,
+              "radiance:prefill_pass_rows_in_decode_total", nullptr, nullptr, "radiance:pp_xwait_seconds_prefill_in_total",
+              "radiance:pp_held_seconds_prefill_in_total" } };
+        static const char* const kWhat[5] = {
+            "decode-only steps with no prefill-carrying step in flight at any point of their time",
+            "decode-only steps that had a prefill-carrying step in flight (a piece issued ahead inside them, or another lane's)",
+            "steps carrying prefill and decode rows",
+            "prefill-only steps with no decode-carrying step in flight (lone prefill passes)",
+            "prefill-only steps that shared their time with a decode-carrying step (issued ahead inside one: timed from that issue)" };
+        static const char* const kHow[8] = { "Steps: ", "Host seconds inside the steps (step_ns's clock): ", "Decode query rows of ",
+                                             "Prefill rows of ", "Decode sequences of ", "Tokens emitted by ",
+                                             "Two-node pipeline leader: cross-node wait (head issued -> X2 seen landed) of ",
+                                             "Two-node pipeline leader: held time (X2 seen -> the tail released) of " };
+        for (int c = 0; c < 5; ++c)
+            for (int q = 0; q < 8; ++q) {
+                if (!kQ[c][q]) continue;
+                const double v = c_sc_[c][q].get();
+                if (q >= 6 && v == 0.0) continue;   /* the pipeline's own: not on one machine */
+                const std::string doc = std::string(kHow[q]) + kWhat[c] + " (fn4 step_cls).";
+                w.counter(kQ[c][q], doc.c_str(), L, q == 1 || q >= 6 ? v : std::floor(v));
+            }
+        w.gauge("radiance:step_class_on", "fn4 step_cls as the scheduler reads it: 1 = the step-class counters count.", L,
+                g_sc_on_.get());
+    }
 
     /* Exact totals beside the rate gauges. Two runs with different prefill/decode mixes have
      * incomparable rates but comparable totals. vllm:generation_tokens_total is charged when a

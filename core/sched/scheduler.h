@@ -18,6 +18,7 @@
 #include "lookup.h"
 #include "metrics.h"
 #include "ngram.h"
+#include "stepcls.h"
 
 #include <chrono>
 #include <cmath>
@@ -618,6 +619,9 @@ public:
      * so the draft rounds are charged to the step (see the definition). Without it the counters
      * stay correct but there is no timing. */
     void            step_finished();
+    /* AGX-CLEAN-1203 (stepcls.h, fn4 step_cls): a pipeline leader's engine adds the step in flight's cross-node wait and held time
+     * (ns) before its step_finished; nothing when the step is not being classified. */
+    void            note_step_cross(int64_t xwait_ns, int64_t held_ns);
 
     /* ---------------------------------------------------- the serial drafter (spec §10)
      *
@@ -1595,6 +1599,13 @@ private:
 
     SchedMetrics m_{};
     std::chrono::steady_clock::time_point step_start_{};
+    /* AGX-CLEAN-1203 (stepcls.h): the step in flight's class record (opened where step_start_ is taken, closed in step_finished),
+     * a prefill piece issued ahead behind it (lever NCA: opened at its issue, current from its promotion), and the tracker every
+     * lane of the engine shares (LaneSet::init points the lanes at lane 0's) */
+    ScTrack  sc_own_;
+    ScTrack* sc_trk_ = &sc_own_;
+    ScStep   sc_cur_, sc_next_;
+    void     sc_open_plan(ScStep& s, const StepPlan& p, std::chrono::steady_clock::time_point at);
     /* When the last step ended. An idle engine runs no steps, so nothing adds time to the
      * throughput window; metrics() decays what it reports by this. */
     std::chrono::steady_clock::time_point last_step_at_ = std::chrono::steady_clock::now();

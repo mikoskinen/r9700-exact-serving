@@ -158,6 +158,12 @@ struct SchedMetrics {
     /* The single-sequence decode floor and most recent window (rad::SchedMetrics). */
     int64_t step_ns_decode_best = 0;
     int64_t step_ns_decode_recent = 0;
+    /* AGX-CLEAN-1203 (core/sched/stepcls.h; fn4 step_cls): steps by class [decode_clean, decode_pf, mixed, prefill_lone,
+     * prefill_in], cumulative -- count, host ns, decode rows, prefill rows, decode sequences, tokens emitted, and a pipeline
+     * leader's cross-node wait / held ns of its lanes' steps; sc_on = the switch now */
+    int64_t sc_steps[5] = {}, sc_ns[5] = {}, sc_rows_dec[5] = {}, sc_rows_pf[5] = {}, sc_seqs_dec[5] = {}, sc_tok[5] = {};
+    int64_t sc_xwait_ns[5] = {}, sc_held_ns[5] = {};
+    int32_t sc_on = 0;
 };
 
 

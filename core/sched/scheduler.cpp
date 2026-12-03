@@ -5465,8 +5465,10 @@ const RadBatch* Scheduler::step() {
         if (planned) { psk_step_ = step_; ++m_.psk_planned_steps; }
     }
     step_start_ = std::chrono::steady_clock::now();
+    sc_open_plan(sc_cur_, plan_, step_start_);   /* AGX-CLEAN-1203 (fn4 step_cls; nothing at 0) */
     const RadBatch* b = lost_restore ? nullptr : builder_.build(plan_, *kv_, step_);
     if (!b) {
+        sc_cancel(*sc_trk_, sc_cur_);   /* AGX-CLEAN-1203: nothing ran */
         /* Staging failed. Nothing was computed, so nothing is committed and n_computed did not
          * advance: the next step re-schedules the same chunks on the KV already allocated. The
          * step is not left open, or the engine would deadlock waiting for its commit.
@@ -5875,8 +5877,11 @@ const RadBatch* Scheduler::nca_ahead_locked() {
     if (lost)
         RAD_ERR("sequence %llu was to resume from checkpoint slot %d, which the store no longer holds; its hit is given back "
                 "and its prompt prefilled again (lever NCA)", (unsigned long long)pe.seq, (int)pe.ckpt_restore);
+    /* AGX-CLEAN-1203: the piece's class record opens at its issue, inside the step in flight (its time runs from here) */
+    sc_open_plan(sc_next_, plan_next_, std::chrono::steady_clock::now());
     const RadBatch* b = lost ? nullptr : builder_.build(plan_next_, *kv_, step_);
     if (!b) {
+        sc_cancel(*sc_trk_, sc_next_);   /* AGX-CLEAN-1203: given back, nothing ran */
         /* as step()'s failed staging: nothing ran; a restore's hit is given back and the request queued again, any other
          * stays running and the next step() plans the same chunk on the KV it holds */
         s.entry_next = -1;
@@ -6075,6 +6080,10 @@ void Scheduler::promote_next() {
             s.sched_tokens = plan_.e[i].n_tokens;
         }
         step_start_ = std::chrono::steady_clock::now();
+        /* AGX-CLEAN-1203: the piece's record (opened at its issue) is the step in flight's now */
+        sc_cancel(*sc_trk_, sc_cur_);
+        sc_cur_ = sc_next_;
+        sc_next_.on = false;
         if (!next_numbered_) ++step_;
         next_numbered_ = false;
         step_open_ = true;
@@ -6107,10 +6116,34 @@ void Scheduler::promote_next() {
     for (const StepEntry& e : plan_.e)
         if (e.n_spec == 0) ++m_.decode_rows_unspeculated;
     step_start_ = std::chrono::steady_clock::now();
+    sc_open_plan(sc_cur_, plan_, step_start_);   /* AGX-CLEAN-1203 (fn4 step_cls; nothing at 0) */
     if (!next_numbered_) ++step_;
     next_numbered_ = false;
     step_open_ = true;
     next_open_ = false;
+}
+
+/* ------------------------------------------------------------------ AGX-CLEAN-1203: step classes (stepcls.h) */
+/* Opens `s` for the step `p` describes, at `at` (the clock step_start_ uses), when fn4 step_cls is on; a record still open (a step
+ * that was never finished: the scheduler tests drive commit() alone) leaves the in-flight counts first. Under mu_. */
+void Scheduler::sc_open_plan(ScStep& s, const StepPlan& p, std::chrono::steady_clock::time_point at) {
+    sc_cancel(*sc_trk_, s);
+    if (fn4::step_cls() <= 0) return;
+    int64_t rows_dec = 0, rows_pf = 0, seqs_dec = 0;
+    for (const StepEntry& e : p.e) {
+        if (e.is_prefill) rows_pf += e.n_tokens;
+        else { rows_dec += e.n_tokens; ++seqs_dec; }
+    }
+    const int kind = rows_pf > 0 && seqs_dec > 0 ? 1 : rows_pf > 0 ? 2 : 0;
+    sc_open(*sc_trk_, s, kind, rows_dec, rows_pf, seqs_dec,
+            (int64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(at.time_since_epoch()).count());
+}
+
+void Scheduler::note_step_cross(int64_t xwait_ns, int64_t held_ns) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!sc_cur_.on) return;
+    sc_cur_.xwait_ns += std::max<int64_t>(0, xwait_ns);
+    sc_cur_.held_ns += std::max<int64_t>(0, held_ns);
 }
 
 /* ------------------------------------------------------------------ commit */
@@ -6411,6 +6444,18 @@ void Scheduler::step_finished() {
     const auto step_end = std::chrono::steady_clock::now();
     const int64_t ns =
         std::chrono::duration_cast<std::chrono::nanoseconds>(step_end - step_start_).count();
+    if (sc_cur_.on) {   /* AGX-CLEAN-1203: the step's class, its host time from its open (a piece issued ahead: its issue) */
+        const int c = sc_close(*sc_trk_, sc_cur_);
+        const int64_t end_ns = (int64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(step_end.time_since_epoch()).count();
+        ++m_.sc_steps[c];
+        m_.sc_ns[c] += std::max<int64_t>(0, end_ns - sc_cur_.t0_ns);
+        m_.sc_rows_dec[c] += sc_cur_.rows_dec;
+        m_.sc_rows_pf[c] += sc_cur_.rows_pf;
+        m_.sc_seqs_dec[c] += sc_cur_.seqs_dec;
+        m_.sc_tok[c] += step_decode_tok_;
+        m_.sc_xwait_ns[c] += sc_cur_.xwait_ns;
+        m_.sc_held_ns[c] += sc_cur_.held_ns;
+    }
     m_.step_ns += ns;
     if (plan_.phase == RAD_PHASE_DECODE) {
         m_.step_ns_decode += ns;
@@ -7247,6 +7292,7 @@ int Scheduler::observed_requests(ReqStat* out, int max) const {
 SchedMetrics Scheduler::metrics_locked() const {
     SchedMetrics m = m_;
     m.step = step_;
+    m.sc_on = fn4::step_cls();   /* AGX-CLEAN-1203 */
     m.psk_mode = psk_mode_;   /* lever PSK design 2 */
     m.psk_k = psk_k_;
     m.psk_cr = psk_mode_ < 0 ? -1 : psk_cr_;   /* lever PSK-CR */

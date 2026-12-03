@@ -20143,3 +20143,198 @@ TEST(qwen_pce_the_room_gate_asks_in_the_cache_s_own_entries) {
     CHECK_EQ(p64.evict_calls, 1);
     CHECK(p64.evicted * 4 >= u.evicted && p64.evicted * 4 < u.evicted + 4);   /* the same blocks, a quarter of the entries */
 }
+
+/* AGX-CLEAN-1203 (core/sched/stepcls.h, fn4 step_cls): the step classes on the tracker alone -- every interleaving of two lanes'
+ * steps the pipeline makes: a decode step with a prefill step opened and closed inside it, one opened before it and still in
+ * flight, a mixed step beside it, a prefill step alone, a prefill step inside a decode step, a cancelled step (out of the counts,
+ * classified nowhere). Then the NEGATIVE CONTROL: the same sequence with the overlaps taken out reads every decode step clean
+ * and every prefill step lone. */
+TEST(agx_clean_1203_step_classes_on_the_tracker) {
+    ScTrack t;
+    ScStep a, b, c;
+    /* decode A; prefill B opens and closes inside it -> A decode_pf, B prefill_in */
+    sc_open(t, a, 0, 32, 0, 32, 100);
+    sc_open(t, b, 2, 0, 4096, 0, 110);
+    CHECK_EQ(sc_close(t, b), (int)kScPfIn);
+    CHECK_EQ(sc_close(t, a), (int)kScDecPf);
+    /* prefill B in flight before decode A opens, closes after it -> both touched */
+    sc_open(t, b, 2, 0, 4096, 0, 200);
+    sc_open(t, a, 0, 32, 0, 32, 210);
+    CHECK_EQ(sc_close(t, a), (int)kScDecPf);
+    CHECK_EQ(sc_close(t, b), (int)kScPfIn);
+    /* decode alone -> clean; prefill alone -> lone */
+    sc_open(t, a, 0, 32, 0, 32, 300);
+    CHECK_EQ(sc_close(t, a), (int)kScDecClean);
+    sc_open(t, b, 2, 0, 4096, 0, 400);
+    CHECK_EQ(sc_close(t, b), (int)kScPfLone);
+    /* a mixed step beside a decode step: the decode step carried prefill work */
+    sc_open(t, a, 0, 32, 0, 32, 500);
+    sc_open(t, c, 1, 16, 512, 16, 505);
+    CHECK_EQ(sc_close(t, c), (int)kScMixed);
+    CHECK_EQ(sc_close(t, a), (int)kScDecPf);
+    /* a mixed step beside a prefill step: the prefill step shared its time with decode rows */
+    sc_open(t, b, 2, 0, 4096, 0, 600);
+    sc_open(t, c, 1, 16, 512, 16, 605);
+    CHECK_EQ(sc_close(t, c), (int)kScMixed);
+    CHECK_EQ(sc_close(t, b), (int)kScPfIn);
+    /* a cancelled prefill step leaves the counts: the decode step after it is clean */
+    sc_open(t, b, 2, 0, 4096, 0, 700);
+    sc_cancel(t, b);
+    CHECK(!b.on);
+    sc_open(t, a, 0, 32, 0, 32, 710);
+    CHECK_EQ(sc_close(t, a), (int)kScDecClean);
+    CHECK_EQ(t.pf_open.load(), 0);
+    CHECK_EQ(t.dec_open.load(), 0);
+    /* NEGATIVE CONTROL: the same steps one after another (no overlap) -> clean / lone only */
+    ScTrack u;
+    int n_dirty = 0;
+    for (int k = 0; k < 4; ++k) {
+        sc_open(u, a, 0, 32, 0, 32, 1000 + k);
+        n_dirty += sc_close(u, a) != (int)kScDecClean;
+        sc_open(u, b, 2, 0, 4096, 0, 1100 + k);
+        n_dirty += sc_close(u, b) != (int)kScPfLone;
+    }
+    CHECK_EQ(n_dirty, 0);
+}
+
+/* AGX-CLEAN-1203 in the scheduler: lever NCA's loop (the qnewc test's: step or promote, a newcomer arrives while the step is in
+ * flight, step_next, commit, step_finished, promote or step) at sched_ahead_all 3 (AHA + NCA) and 1 (AHA only), step_cls 0 and 1.
+ * RULE A AT THE SCHEDULER: the plans (every entry's sequence, kind, position, rows, snapshot row) are the same list with the
+ * counters off and on. Counters: off -> every class 0; on -> every finished step counted once in the class its plan and the
+ * pieces issued ahead inside it give (decode steps clean / with a piece inside, mixed, lone prefill / prefill issued ahead
+ * inside a decode step), the decode classes' host time = engine_step_seconds_decode's exactly, the rows = the plans' rows;
+ * the piece issued ahead is timed from its issue (its class time >= its own step time). NEGATIVE CONTROL: with NCA off (arm 1)
+ * nothing is issued ahead -> no decode_pf / prefill_in step, while arm 3 has them. */
+TEST(agx_clean_1203_step_classes_in_the_nca_loop_change_no_plan) {
+    std::string err;
+    int da[rad::fn4::kSwitches];
+    struct Rec {
+        uint64_t seq; bool pf; int32_t ctx, n, ck;
+        bool operator==(const Rec& o) const { return seq == o.seq && pf == o.pf && ctx == o.ctx && n == o.n && ck == o.ck; }
+    };
+    struct Out {
+        std::vector<std::vector<Rec>> steps;
+        SchedMetrics m;
+        int64_t dec_steps = 0, mixed_steps = 0, pf_steps = 0, rows_dec = 0, rows_pf = 0, seqs_dec = 0;
+        int64_t nca_in_dec = 0;     /* pieces issued ahead while a decode-carrying step was in flight */
+        int64_t dec_with_nca = 0;   /* decode-only steps a piece was issued ahead inside */
+        int64_t issued = 0;
+    };
+    auto run = [&](int sw, int cls, int chunk) {
+        Out o;
+        CHECK(rad::fn4::request("sched_bi_chunk", chunk, &err));
+        CHECK(rad::fn4::request("sched_ahead_all", sw, &err));
+        CHECK(rad::fn4::request("step_cls", cls, &err));
+        rad::fn4::apply_pending(0, da);
+        Fixture f;
+        f.build();
+        f.cfg.prefill_span = 2;
+        CHECK_OK(f.start());
+        f.sch.set_newcomer_ahead_capable(true);
+        auto mk = [&](int n, int mt, int base) {
+            auto r = f.request(n, mt);
+            for (int i = 0; i < n; ++i) r->prompt[(size_t)i] = base + i;
+            r->ignore_eos = true;
+            r->speculation_fixed = true;
+            f.pc.attn_by[r->id] = 0;
+            return f.add(std::move(r));
+        };
+        /* one finished step's plan into the expected counts (and the plan list) */
+        auto note = [&](const StepPlan& p, bool* dec_only, int64_t* sdo) {
+            std::vector<Rec> rs;
+            int64_t rd = 0, rp = 0, sd = 0;
+            for (const StepEntry& e : p.e) {
+                rs.push_back({ e.seq, e.is_prefill, e.ctx_len, e.n_tokens, e.ckpt_tok });
+                if (e.is_prefill) rp += e.n_tokens; else { rd += e.n_tokens; ++sd; }
+            }
+            o.steps.push_back(rs);
+            *dec_only = rp == 0 && sd > 0;
+            *sdo = sd;
+            o.dec_steps += *dec_only; o.mixed_steps += rp > 0 && sd > 0; o.pf_steps += rp > 0 && sd == 0;
+            o.rows_dec += rd; o.rows_pf += rp; o.seqs_dec += sd;
+        };
+        bool dec_only = false;
+        int64_t sd = 0;
+        mk(100, 400, 30000);
+        for (int k = 0; k < 3 && f.sch.step(); ++k) { note(f.sch.plan(), &dec_only, &sd); f.commit_plain(); f.sch.step_finished(); }
+        if (!f.sch.step()) return o;
+        bool open = true;
+        for (int k = 0; k < 48; ++k) {
+            note(f.sch.plan(), &dec_only, &sd);
+            if (k == 2) mk(700, 3, 40000);     /* arrive while the step is in flight */
+            if (k == 14) mk(300, 3, 50000);
+            if (k == 15) mk(200, 3, 60000);
+            if (k == 30) mk(900, 3, 70000);
+            const RadBatch* nb = f.sch.step_next();
+            const bool nca = nb && f.sch.next_is_newcomer();
+            if (nca) {
+                o.nca_in_dec += sd > 0;
+                o.dec_with_nca += dec_only;
+            }
+            f.commit_plain();
+            f.sch.step_finished();
+            if (nb) f.sch.promote_next();
+            else if (!f.sch.step()) { open = false; break; }
+        }
+        /* the step in flight at the loop's end: finished, as the engine finishes every step it ran */
+        if (open) {
+            note(f.sch.plan(), &dec_only, &sd);
+            f.commit_plain();
+            f.sch.step_finished();
+        }
+        o.m = f.sch.metrics();
+        o.issued = f.sch.newcomer_ahead_count(0);
+        CHECK(rad::fn4::request("sched_ahead_all", 0, &err));
+        CHECK(rad::fn4::request("sched_bi_chunk", 0, &err));
+        CHECK(rad::fn4::request("step_cls", 0, &err));
+        rad::fn4::apply_pending(1, da);
+        return o;
+    };
+    for (const int sw : { 3, 1, 0 }) {
+        const int chunk = sw == 0 ? 0 : 5;   /* arm 0: today's chunking (prefill rides beside decode rows: MIXED steps) */
+        const Out off = run(sw, 0, chunk), on = run(sw, 1, chunk);
+        REQUIRE(off.steps.size() >= 40);
+        CHECK(off.steps == on.steps);          /* the counters change no plan */
+        CHECK_EQ(off.issued, on.issued);
+        int64_t z = 0;
+        for (int c = 0; c < kScN; ++c) z += off.m.sc_steps[c] + off.m.sc_ns[c] + off.m.sc_rows_dec[c] + off.m.sc_rows_pf[c];
+        CHECK_EQ(z, (int64_t)0);               /* off: nothing counted */
+        CHECK_EQ(off.m.sc_on, 0);
+        CHECK_EQ(on.m.sc_on, 1);               /* metrics() was read while the switch was on */
+        const SchedMetrics& m = on.m;
+        CHECK_EQ(m.sc_steps[kScDecClean] + m.sc_steps[kScDecPf], on.dec_steps);
+        CHECK_EQ(m.sc_steps[kScMixed], on.mixed_steps);
+        CHECK_EQ(m.sc_steps[kScPfLone] + m.sc_steps[kScPfIn], on.pf_steps);
+        CHECK_EQ(m.sc_steps[kScDecPf], on.dec_with_nca);
+        CHECK_EQ(m.sc_steps[kScPfIn], on.nca_in_dec);
+        int64_t rd = 0, rp = 0, sd = 0;
+        for (int c = 0; c < kScN; ++c) { rd += m.sc_rows_dec[c]; rp += m.sc_rows_pf[c]; sd += m.sc_seqs_dec[c]; }
+        CHECK_EQ(rd, on.rows_dec);
+        CHECK_EQ(rp, on.rows_pf);
+        CHECK_EQ(sd, on.seqs_dec);
+        CHECK_EQ(m.sc_ns[kScDecClean] + m.sc_ns[kScDecPf], m.step_ns_decode);   /* the decode classes' time = the decode counter's */
+        int64_t all = 0;
+        for (int c = 0; c < kScN; ++c) all += m.sc_ns[c];
+        CHECK(all >= m.step_ns);               /* a piece issued ahead is timed from its issue (>= its own step time) */
+        if (sw == 3) {
+            CHECK(on.issued >= 2);
+            CHECK(m.sc_steps[kScDecPf] >= 1);  /* pieces went ahead inside decode steps */
+            CHECK(m.sc_steps[kScPfIn] >= 1);
+            CHECK(m.sc_steps[kScDecClean] >= 10);
+        } else {
+            CHECK_EQ(on.issued, (int64_t)0);   /* NEGATIVE CONTROL: no NCA, no prefill inside a decode step */
+            CHECK_EQ(m.sc_steps[kScDecPf], (int64_t)0);
+            CHECK_EQ(m.sc_steps[kScPfIn], (int64_t)0);
+            if (sw == 1) CHECK(m.sc_steps[kScPfLone] >= 2);
+            if (sw == 0) CHECK(m.sc_steps[kScMixed] >= 2);   /* the newcomers' chunks rode the decode steps */
+        }
+        fprintf(stderr, "    AGX-CLEAN step classes, sched_ahead_all %d: %zu steps; decode clean %lld / with a piece inside %lld, mixed %lld, "
+                "prefill lone %lld / inside a decode step %lld; pieces issued ahead %lld\n", sw, on.steps.size(),
+                (long long)m.sc_steps[kScDecClean], (long long)m.sc_steps[kScDecPf], (long long)m.sc_steps[kScMixed],
+                (long long)m.sc_steps[kScPfLone], (long long)m.sc_steps[kScPfIn], (long long)on.issued);
+    }
+    CHECK(rad::fn4::request("step_cls", 2, &err) == false);   /* range 0..1 */
+    CHECK(rad::fn4::request("step_cls", 1, &err));
+    CHECK(rad::fn4::request("step_cls", 0, &err));
+    rad::fn4::apply_pending(1, da);
+}

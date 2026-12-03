@@ -166,6 +166,17 @@ inline SchedMetrics bridge_metrics(const rad::SchedMetrics& m) {
     o.step_ns = m.step_ns;  o.step_ns_decode = m.step_ns_decode;
     o.step_ns_decode_best = m.step_ns_decode_best;
     o.step_ns_decode_recent = m.step_ns_decode_recent;
+    for (int c = 0; c < 5; ++c) {   /* AGX-CLEAN-1203 */
+        o.sc_steps[c] = m.sc_steps[c];
+        o.sc_ns[c] = m.sc_ns[c];
+        o.sc_rows_dec[c] = m.sc_rows_dec[c];
+        o.sc_rows_pf[c] = m.sc_rows_pf[c];
+        o.sc_seqs_dec[c] = m.sc_seqs_dec[c];
+        o.sc_tok[c] = m.sc_tok[c];
+        o.sc_xwait_ns[c] = m.sc_xwait_ns[c];
+        o.sc_held_ns[c] = m.sc_held_ns[c];
+    }
+    o.sc_on = m.sc_on;
     return o;
 }
 

@@ -60,6 +60,17 @@ struct SchedMetrics {
     int64_t step_ns_decode_best = 0;
     int64_t step_ns_decode_recent = 0;
 
+    /* AGX-CLEAN-1203 (stepcls.h; fn4 step_cls 1, else every one stays 0): steps by CLASS, counted when a step closes
+     * (step_finished), cumulative -- [kScDecClean] decode-only steps with no prefill-carrying step in flight at any point of their
+     * time, [kScDecPf] decode-only steps that had one (a piece issued ahead inside them, or another lane's), [kScMixed], [kScPfLone]
+     * prefill-only steps with no decode-carrying step in flight, [kScPfIn] prefill-only steps that shared their time with one
+     * (issued ahead inside a decode step: timed from that issue). ns = the step's host time (step_ns's clock); rows_dec / seqs_dec
+     * = its decode query rows / sequences, rows_pf = its prefill rows, tok = the tokens its commit emitted. xwait_ns / held_ns: a
+     * two-node pipeline leader's cross-node wait and held time of its lanes' steps (engine_lanes.cpp), 0 elsewhere. */
+    int64_t sc_steps[5] = {}, sc_ns[5] = {}, sc_rows_dec[5] = {}, sc_rows_pf[5] = {}, sc_seqs_dec[5] = {}, sc_tok[5] = {};
+    int64_t sc_xwait_ns[5] = {}, sc_held_ns[5] = {};
+    int32_t sc_on = 0;   /* live: fn4 step_cls as the scheduler last read it */
+
     /* Per KV group. `name` points into the Program, which outlives any scrape. */
     int n_kv_groups = 0;
     struct Group {

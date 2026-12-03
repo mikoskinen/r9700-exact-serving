@@ -1179,6 +1179,10 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
                                * 32 lane L2 FWT (moved here from struct_form 32: L4's DPE + EMBV keep struct_form 32); 0 = today. The
                                * decode-fusion (fus) line's own map differs (KVC 1, ARWS 2-3 / 16 / 64 / 128, GQRQ 32): never mix the two.
                                * Start env RADIANCE_FN4_FUS_FORM (the kits POST it; L4's libr4d also reads that env once before any POST). */
+              kStepCls,       /* AGX-CLEAN-1203 (03.12.2026; core/sched/stepcls.h): the core's step-class counters for the per-second
+                               * server metrics -- 1 = every step is classified (decode clean / decode with a prefill pass inside /
+                               * mixed / lone prefill / prefill inside a decode step) with its host time and rows; 0 = nothing counted
+                               * (today). Metrics only: read by the scheduler, never by a plugin. Start env RADIANCE_FN4_STEP_CLS. */
               kSwitches };
 static constexpr int kQwenFirst = kNoRoute;
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
@@ -1208,6 +1212,7 @@ int  sched_ahead_all();                       /* lever AHA (round 59): bit 1 = a
 int  sched_bi_ride();                         /* lever TLR (round 60): N > 0 = a prompt's last piece of at most N rows rides BI5's decode turn */
 int  aql_waitk();                             /* lever WAITK in process (round 64): 0 off, 1 event waits, 2 + ride waits; start = RADIANCE_AQL_WAITK */
 int  core_form();                             /* qwen-amd decode-fusion lane: the core's decode-step forms (bit 1 fix TC-a); 0 = today */
+int  step_cls();                              /* AGX-CLEAN-1203: the scheduler's step-class counters, 0 off (today) / 1 on */
 int  pc_walk();                               /* lever PCW (round 65): 1 = the prefix cache finds a chain entry once an insert / lookup */
 int  sched_bi_kpiece();                       /* IDEAS lever KPC: k >= 2 = up to k lone pieces in a row before BI5's decode turn (0 / 1 = today) */
 int  draft_vba();                             /* IDEAS lever VBA: P > 0 = P verify rows a step allocated by joint draft survival (0 = today) */

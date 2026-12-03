@@ -23,6 +23,10 @@ int64_t mono_us() {
 void LaneSet::init(std::vector<Scheduler*> lanes) {
     lanes_ = std::move(lanes);
     mu_ = lanes_.empty() ? nullptr : &lanes_[0]->mu_;
+    /* AGX-CLEAN-1203 (stepcls.h): every lane's step classes read one tracker (lane 0's), so a decode step of one lane sees a
+     * prefill-carrying step of another in flight */
+    for (Scheduler* l : lanes_)
+        if (l) l->sc_trk_ = &lanes_[0]->sc_own_;
     inbox_.assign(lanes_.size(), {});
     bgt0_.assign(lanes_.size(), 0);   /* tp8 loop P23b */
     bgrows_.assign(lanes_.size(), 0);
@@ -362,6 +366,16 @@ SchedMetrics LaneSet::observed_metrics() const {
         m.prefill_chunks_capped += o.prefill_chunks_capped;
         m.step_ns += o.step_ns;
         m.step_ns_decode += o.step_ns_decode;
+        for (int c = 0; c < kScN; ++c) {   /* AGX-CLEAN-1203: the lanes' step classes add */
+            m.sc_steps[c] += o.sc_steps[c];
+            m.sc_ns[c] += o.sc_ns[c];
+            m.sc_rows_dec[c] += o.sc_rows_dec[c];
+            m.sc_rows_pf[c] += o.sc_rows_pf[c];
+            m.sc_seqs_dec[c] += o.sc_seqs_dec[c];
+            m.sc_tok[c] += o.sc_tok[c];
+            m.sc_xwait_ns[c] += o.sc_xwait_ns[c];
+            m.sc_held_ns[c] += o.sc_held_ns[c];
+        }
         m.prompt_tokens += o.prompt_tokens;
         m.checkpoints_written += o.checkpoints_written;
         /* tp8 M56: the prefix cache's hits are counted by the lane that admitted the request (the cache's own
