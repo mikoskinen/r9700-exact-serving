@@ -6,6 +6,7 @@
 
 #include "server/sink.h"
 #include "runtime/fn4_switch.h"
+#include "qrdb.h"   /* qwen-amd lane L3 lever QRD-B */
 
 #include <algorithm>
 #include <cmath>
@@ -1300,6 +1301,33 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
     else if (st == ReqState::Cancelled) ++m_.cancelled;
     else                                ++m_.finished;
     completed_.push_back(s.req->id);
+}
+
+/* qwen-amd lane L3 lever QRD-B (core/sched/qrdb.h; start word RADIANCE_SCHED_QRDB=<ranks>, or in process the core word core_form bit 128 =
+ * four ranks): a PURE decode plan's entries in the order
+ * that gives lever QRD's contiguous row slices equal indexer work (no row's bytes move: QRD's construction + the step's batch
+ * invariance). Called after the decode-first partition and the row cap, before anything reads the rows' order (the card's row
+ * descriptors, the build). Returns whether the order changed; the caller rewrites the entry indices. */
+static bool qrdb_apply(StepPlan& p, int64_t* n_steps, int64_t* n_moved) {
+    /* in process (03.12.2026): the core word core_form bit 128 = QRD-B at four ranks (A / B blocks on one start; core-only, read a step) */
+    int R = qrdb_ranks();
+    if (R <= 0 && (fn4::core_form() & 128)) R = 4;
+    if (R <= 0) return false;
+    for (const StepEntry& e : p.e) if (e.is_prefill || e.home >= 0) return false;
+    const int n = (int)p.e.size();
+    std::vector<int32_t> rows((size_t)n), perm;
+    std::vector<int64_t> ctx((size_t)n);
+    for (int i = 0; i < n; ++i) { rows[(size_t)i] = p.e[(size_t)i].n_tokens; ctx[(size_t)i] = p.e[(size_t)i].ctx_len; }
+    if (!qrdb_order(n, rows.data(), ctx.data(), R, &perm)) return false;
+    std::vector<StepEntry> old(p.e);
+    int64_t moved = 0;
+    for (int i = 0; i < n; ++i) { p.e[(size_t)i] = old[(size_t)perm[(size_t)i]]; moved += perm[(size_t)i] != i; }
+    ++*n_steps; *n_moved += moved;
+    if (*n_steps == 1 || (*n_steps & 8191) == 0)   /* the engagement line: the first reordered step, then every 8,192 */
+        std::fprintf(stderr, "radiance: scheduler: lever QRD-B (RADIANCE_SCHED_QRDB=%d): %lld decode steps reordered for QRD's row slices, "
+                             "%lld entries moved (this one: %d entries, %lld moved)\n", R, (long long)*n_steps, (long long)*n_moved, n,
+                     (long long)moved);
+    return true;
 }
 
 /* Reserve a checkpoint slot for the state at `pos`, written after the entry's row `tok`. A
@@ -5326,6 +5354,12 @@ const RadBatch* Scheduler::step() {
     /* Lever CAP48: the decode rows held to the cap, after the whole step was planned (cap_rows) and before anything below
      * reads a decode entry's rows (the phase counts, the card's acceptance rows, PSK's decode rows, the build). */
     (void)cap_rows(plan_, /*ahead=*/false);
+    /* qwen-amd lane L3 lever QRD-B: a pure decode step in the indexer-balanced order (qrdb_apply), the entry indices rewritten */
+    if (!lanes_ && qrdb_apply(plan_, &qrdb_steps_, &qrdb_moved_))
+        for (size_t i = 0; i < plan_.e.size(); ++i) {
+            StepEntry& e = plan_.e[i];
+            if (e.slot >= 0 && (size_t)e.slot < reqs_.size()) reqs_[(size_t)e.slot]->entry = (int32_t)i;
+        }
 
     /* Phase from what was scheduled; the run phase indexes bucket tables by it. A step with one
      * prefill chunk is MIXED, not DECODE, or it would pick the skinny-GEMM band for a large
@@ -5990,6 +6024,8 @@ const RadBatch* Scheduler::step_next_locked() {
     cap_now_ = fn4::sched_row_cap();
     cap_seq_note(cfg_.max_seqs);
     (void)cap_rows(plan_next_, /*ahead=*/true);
+    /* qwen-amd lane L3 lever QRD-B: the step issued ahead in the indexer-balanced order too (entry_next is assigned below) */
+    if (!lanes_) (void)qrdb_apply(plan_next_, &qrdb_steps_, &qrdb_moved_);
     plan_next_.phase        = RAD_PHASE_DECODE;
     plan_next_.n_seq_decode = (int64_t)plan_next_.e.size();
     plan_next_.n_tok_decode = plan_next_.n_tok;

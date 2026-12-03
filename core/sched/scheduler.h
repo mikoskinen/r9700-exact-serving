@@ -1599,6 +1599,8 @@ private:
      * throughput window; metrics() decays what it reports by this. */
     std::chrono::steady_clock::time_point last_step_at_ = std::chrono::steady_clock::now();
     int64_t step_prefill_tok_ = 0, step_decode_tok_ = 0;
+    /* qwen-amd lane L3 lever QRD-B (qrdb.h): decode plans reordered, entries moved (start word RADIANCE_SCHED_QRDB) */
+    int64_t qrdb_steps_ = 0, qrdb_moved_ = 0;
     /* --prefill-interleave: decode-only steps still owed before the next chunk, and how many
      * prefilling requests the last step() held back. step_next_locked stops issuing ahead once
      * the hold is spent, or the chunk would wait as long as the decoders keep stepping ahead. */
