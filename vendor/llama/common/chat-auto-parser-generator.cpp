@@ -44,6 +44,9 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &  
     // Create the result structure
     common_chat_params data;
     data.prompt            = common_chat_template_direct_apply(tmpl, inputs);
+    /* RADIANCE (vLLM #71019): taken before the generation prompt's renders replace them. */
+    data.prompt_parts       = common_chat_take_render_parts();
+    data.prompt_parts_known = true;
     data.generation_prompt = common_chat_template_generation_prompt(tmpl, inputs);
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.preserved_tokens  = autoparser.preserved_tokens;
@@ -53,20 +56,48 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &  
     if (inputs.continue_final_message != COMMON_CHAT_CONTINUATION_NONE && !inputs.continue_msg.empty()) {
         // Build up generation prompt manually
         const auto & msg = inputs.continue_msg;
+        /* RADIANCE (vLLM #71019): the appended runs: the template's prefix and markers, the continued message's
+         * reasoning and content (the caller's). */
+        std::vector<common_chat_prompt_part> gp;
+        auto run = [&gp](bool is_input, size_t len) {
+            if (len == 0) {
+                return;
+            }
+            if (!gp.empty() && gp.back().is_input == is_input) {
+                gp.back().len += len;
+            } else {
+                gp.push_back({ is_input, len });
+            }
+        };
+        size_t tmpl_len = data.generation_prompt.size();
 
         if (!autoparser.reasoning.start.empty()) {
             data.generation_prompt = data.generation_prompt.substr(0, data.generation_prompt.find(autoparser.reasoning.start));
+            run(false, data.generation_prompt.size() + autoparser.reasoning.start.size());
+            run(true, msg.reasoning_content.size());
             data.generation_prompt += autoparser.reasoning.start + msg.reasoning_content;
             if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
                 data.generation_prompt += autoparser.reasoning.end;
+                run(false, autoparser.reasoning.end.size());
             }
+            tmpl_len = 0;
         }
+        run(false, tmpl_len);
 
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            data.generation_prompt += msg.render_content();
+            const std::string content = msg.render_content();
+            data.generation_prompt += content;
+            run(true, content.size());
         }
 
         data.prompt += data.generation_prompt;
+        for (const auto & r : gp) {
+            if (!data.prompt_parts.empty() && data.prompt_parts.back().is_input == r.is_input) {
+                data.prompt_parts.back().len += r.len;
+            } else {
+                data.prompt_parts.push_back(r);
+            }
+        }
     }
 
     auto parser = autoparser.build_parser(inputs, parser_generation_prompt);

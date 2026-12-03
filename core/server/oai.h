@@ -307,7 +307,16 @@ int decode_media_url(const std::string& url, const std::string& field,
  * part's processed token run; `media` is consumed in order. */
 int tokenize_with_media(const std::string& rendered, const OaiDeps& d,
                         std::vector<std::pair<MediaKind, std::vector<uint8_t>>>& media,
-                        const MediaOpts& opts, PromptInput* out, ApiError* err);
+                        const MediaOpts& opts, PromptInput* out, ApiError* err,
+                        const std::vector<ITokenizer::TextSpan>* client = nullptr);
+/* vLLM #71019 / #71270: the added tokens the caller's text in a chat prompt may spell, from
+ * RADIANCE_CHAT_CLIENT_TOKENS at the first call: none (default: every spelling is text, vLLM's rule for
+ * DeepSeek, whose role markers are flagged non-special), nonspecial (transformers' split_special_tokens=True)
+ * or all (the whole rendered prompt parsed, as before #71019). */
+ITokenizer::AddedTokens chat_client_tokens();
+/* A rendered chat prompt's ids (no media): the template's markers parsed, the render's client ranges under
+ * chat_client_tokens(). A render that does not know its client ranges encodes as before. */
+std::vector<int32_t> encode_rendered(const ITokenizer& tok, const ChatRender& r, bool add_special);
 /* Startup policy for a model-owned embedding formatter: never silently ignore an override. */
 int check_embedding_template(const IEmbedder* embed, bool overridden, std::string* why);
 /* Embeddings: fills `out->prompts` with one entry per input. */

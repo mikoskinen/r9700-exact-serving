@@ -187,9 +187,8 @@ HttpResponse Server::handle_tokenize(const HttpRequest& req) {
         std::string why;
         if (const int rs = deps_.chat->apply(*msgs, tools, opt, &render, &why); rs < 0)
             return error_response(template_refusal(opt, lim_, rs, why), req.peer);
-        toks = deps_.tok->encode(render.prompt,
-                                 get_bool_or(b, "add_special_tokens", false),
-                                 /*parse_special=*/true);
+        /* vLLM #71019: as /v1/chat/completions encodes it (the caller's ranges under the client policy). */
+        toks = encode_rendered(*deps_.tok, render, get_bool_or(b, "add_special_tokens", false));
     } else {
         if (prom == b.end() || !prom->is_string())
             return error_response(err_bad("prompt", "must be a string, or send `messages`"),

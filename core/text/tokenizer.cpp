@@ -254,6 +254,88 @@ public:
         if (pos < n) out.push_back({ -1, pos, (uint32_t)n - pos });
     }
 
+    /* vLLM #71019 (Tokenizer::encode_client). `admit(control, at, len)` judges one occurrence at byte `at` of
+     * `text`. any_refused: whether any occurrence is refused (counted into *n when given, else the first ends
+     * the scan). split_admitted: split() with the occurrences admit() refuses left as text. */
+    template <class Admit>
+    bool any_refused(std::string_view text, Admit admit, size_t* n = nullptr) const {
+        const uint8_t* s = (const uint8_t*)text.data();
+        const size_t len = text.size();
+        bool found = false;
+        auto walk = [&](size_t i) -> bool {
+            uint32_t node = 0;
+            for (size_t j = i; j < len; ++j) {
+                uint32_t next = UINT32_MAX;
+                for (const auto& k : nodes_[node].kids) if (k.first == s[j]) { next = k.second; break; }
+                if (next == UINT32_MAX) return false;
+                node = next;
+                for (uint32_t prio : nodes_[node].ends) {
+                    if (admit(toks_[prio].control, i, (size_t)toks_[prio].len)) continue;
+                    found = true;
+                    if (!n) return true;
+                    ++*n;
+                }
+            }
+            return false;
+        };
+        if (toks_.empty()) return false;
+        for (size_t i = 0; i < len; ++i)
+            if (first_[s[i]] && walk(i)) return true;
+        return found;
+    }
+
+    template <class Admit>
+    void split_admitted(std::string_view text, Admit admit, std::vector<SpecialFrag>& out) const {
+        out.clear();
+        const uint8_t* s = (const uint8_t*)text.data();
+        const size_t n = text.size();
+        struct Occ { uint32_t prio, at; };
+        std::vector<Occ> occ;
+        auto walk = [&](size_t i) {
+            uint32_t node = 0;
+            for (size_t j = i; j < n; ++j) {
+                uint32_t next = UINT32_MAX;
+                for (const auto& k : nodes_[node].kids) if (k.first == s[j]) { next = k.second; break; }
+                if (next == UINT32_MAX) return;
+                node = next;
+                for (uint32_t prio : nodes_[node].ends)
+                    if (admit(toks_[prio].control, i, (size_t)toks_[prio].len)) occ.push_back({ prio, (uint32_t)i });
+            }
+        };
+        if (!toks_.empty())
+            for (size_t i = 0; i < n; ++i) if (first_[s[i]]) walk(i);
+        if (occ.empty()) {
+            out.push_back({ -1, 0, (uint32_t)n });
+            return;
+        }
+        std::sort(occ.begin(), occ.end(), [](const Occ& a, const Occ& b) {
+            return a.prio != b.prio ? a.prio < b.prio : a.at < b.at;
+        });
+        std::map<uint32_t, std::pair<uint32_t, int32_t>> taken;     /* start -> (end, id) */
+        for (const Occ& o : occ) {
+            const uint32_t b = o.at, e = o.at + toks_[o.prio].len;
+            auto it = taken.lower_bound(b);
+            if (it != taken.end() && it->first < e) continue;
+            if (it != taken.begin() && std::prev(it)->second.first > b) continue;
+            taken.emplace(b, std::make_pair(e, toks_[o.prio].id));
+        }
+        uint32_t pos = 0;
+        for (const auto& t : taken) {
+            if (t.first > pos) out.push_back({ -1, pos, t.first - pos });
+            out.push_back({ t.second.second, t.first, t.second.first - t.first });
+            pos = t.second.first;
+        }
+        if (pos < n) out.push_back({ -1, pos, (uint32_t)n - pos });
+    }
+
+    bool empty() const { return toks_.empty(); }
+    /* Whether a policy refuses any token of this matcher (None: any; NonSpecial: a control one). */
+    bool refuses_some(Tokenizer::Added pol) const {
+        if (pol == Tokenizer::Added::All) return false;
+        for (const Tok& t : toks_) if (pol == Tokenizer::Added::None || t.control) return true;
+        return false;
+    }
+
 private:
     struct Tok { int32_t id; uint32_t len; bool control; };
     struct Node {
@@ -1509,6 +1591,125 @@ int Tokenizer::encode(std::string_view text, std::vector<int32_t>& out,
         e.cache.insert(seg, h, out.data() + start, out.size() - start);
     }
 
+    if (add_special && v_->add_eos() && v_->eos() >= 0) out.push_back(v_->eos());
+    return RAD_OK;
+}
+
+/* ================================================================== vLLM #71019 / #71270: the caller's text of a chat prompt
+ *
+ * Tokenizer::encode_client (tokenizer.h). The template's markers are matched as encode(parse_special on) matches them,
+ * the caller's byte ranges admit only the added tokens the policy names. A prompt whose client ranges spell no
+ * refused added token takes encode() itself: the scan below only decides which path runs. */
+
+namespace {
+
+struct ClientMask {
+    const std::vector<Tokenizer::Span>& spans;
+    Tokenizer::Added pol;
+    /* Whether the bytes [a, b) of the text overlap a client range. */
+    bool overlaps(size_t a, size_t b) const {
+        if (a >= b) return false;
+        auto it = std::upper_bound(spans.begin(), spans.end(), a, [](size_t x, const Tokenizer::Span& sp) {
+            return x < (size_t)sp.off + sp.len;
+        });
+        return it != spans.end() && (size_t)it->off < b;
+    }
+    bool admits(bool control) const {
+        return pol == Tokenizer::Added::All || (pol == Tokenizer::Added::NonSpecial && !control);
+    }
+    bool admit(bool control, size_t at, size_t len) const { return admits(control) || !overlaps(at, at + len); }
+};
+
+/* encode_segment with the added tokens of the normalised text judged by the mask. `base` is the segment's byte
+ * offset in the prompt. A normaliser that left the bytes as they were keeps every offset, so each occurrence is
+ * judged where it sits; one that changed them leaves no map back, so an occurrence is judged by the whole segment
+ * (refused when any byte of the segment is the caller's): the strict side. */
+int encode_segment_client(const Vocab& v, const TokEncoder& e, std::string_view seg, size_t base, const ClientMask& m,
+                          std::vector<int32_t>& out, EncodeScratch& sc, WordCache& words, bool at_start) {
+    Pieces& p = sc.p;
+    p.buf.assign(seg.data(), seg.size());
+    for (const TokEncoder::Step& st : e.norm) apply_norm(p.buf, st);
+    const std::string norm = p.buf;
+    const bool same = norm.size() == seg.size() && std::memcmp(norm.data(), seg.data(), seg.size()) == 0;
+    const bool any_client = m.overlaps(base, base + seg.size());
+    auto admit = [&](bool control, size_t at, size_t len) {
+        if (m.admits(control)) return true;
+        return same ? !m.overlaps(base + at, base + at + len) : !any_client;
+    };
+    std::vector<SpecialFrag> frags;
+    e.nspecials.split_admitted(norm, admit, frags);
+    for (const SpecialFrag& f : frags) {
+        if (f.id >= 0) { out.push_back(f.id); continue; }
+        if (f.len == 0) continue;
+        p.buf.assign(norm, f.off, f.len);
+        RAD_TRY(encode_normalized(v, e, out, sc, words, at_start && f.off == 0));
+    }
+    return RAD_OK;
+}
+
+}  /* namespace */
+
+int Tokenizer::encode_client(std::string_view text, std::vector<int32_t>& out, bool add_special,
+                             const std::vector<Span>& client, Added client_policy, size_t* refused) const {
+    if (refused) *refused = 0;
+    if (!v_ || !v_->ready()) return RAD_E_STATE;
+    if (client.empty() || client_policy == Added::All) return encode(text, out, add_special, true);
+    for (size_t i = 0; i < client.size(); ++i) {
+        const uint64_t end = (uint64_t)client[i].off + client[i].len;
+        if (end > text.size() || (i > 0 && (uint64_t)client[i].off < (uint64_t)client[i - 1].off + client[i - 1].len))
+            return RAD_E_INVAL;
+    }
+    const TokEncoder& e = *v_->enc_;
+    const ClientMask m{ client, client_policy };
+    auto admit = [&m](bool control, size_t at, size_t len) { return m.admit(control, at, len); };
+
+    /* Which path: any occurrence the policy refuses, of a raw added token or (on the raw bytes) of one matched in
+     * the normalised text. None: encode() itself. */
+    const bool nmask = e.has_nspecials && e.nspecials.refuses_some(client_policy);
+    size_t n_refused = 0;
+    if (e.specials.refuses_some(client_policy)) e.specials.any_refused(text, admit, &n_refused);
+    if (nmask) e.nspecials.any_refused(text, admit, &n_refused);
+    if (refused) *refused = n_refused;
+    if (n_refused == 0) return encode(text, out, add_special, true);
+
+    std::vector<SpecialFrag> frags;
+    e.specials.split_admitted(text, admit, frags);
+    if (add_special && v_->add_bos() && v_->bos() >= 0) {
+        int32_t first = -1;
+        for (const SpecialFrag& f : frags) {
+            if (f.id < 0 && f.len == 0) continue;
+            first = f.id;
+            break;
+        }
+        if (first != v_->bos()) out.push_back(v_->bos());
+    }
+    EncodeScratch sc;
+    WordCache words;
+    auto encode_seg = [&](std::string_view seg, bool at_start) -> int {
+        return encode_segment(*v_, e, seg, out, sc, words, at_start, /*parse_special=*/true);
+    };
+    for (const SpecialFrag& f : frags) {
+        if (f.id >= 0) { out.push_back(f.id); continue; }
+        if (f.len == 0) continue;
+        const std::string_view seg = text.substr(f.off, f.len);
+        const bool at_start = f.off == 0;
+        /* A segment with the caller's bytes in a vocab that matches refused added tokens in the normalised text:
+         * judged occurrence by occurrence, never from or into the cache (which holds the parse_special form). */
+        if (nmask && m.overlaps(f.off, (size_t)f.off + f.len)) {
+            RAD_TRY(encode_segment_client(*v_, e, seg, f.off, m, out, sc, words, at_start));
+            continue;
+        }
+        /* Otherwise as encode(): the segment's ids are a function of its bytes. */
+        if (!use_cache_ || seg.size() < kSegmentCacheMin || (at_start && e.prepend_first)) {
+            RAD_TRY(encode_seg(seg, at_start));
+            continue;
+        }
+        const uint64_t h = tok_hash(seg);
+        if (e.cache.lookup(seg, h, out)) continue;
+        const size_t start = out.size();
+        RAD_TRY(encode_seg(seg, at_start));
+        e.cache.insert(seg, h, out.data() + start, out.size() - start);
+    }
     if (add_special && v_->add_eos() && v_->eos() >= 0) out.push_back(v_->eos());
     return RAD_OK;
 }

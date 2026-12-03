@@ -63,6 +63,16 @@ struct ChatPrompt {
     std::string prompt;
     std::string generation_prompt;    /* the assistant prefix already inside `prompt` */
 
+    /* vLLM #71019: the byte ranges of `prompt` the caller wrote -- message text, reasoning, tool calls and
+     * results, tool schemas -- in order, disjoint, as the template engine tracked them (jinja's input marks).
+     * Everything else is the template's: its role and turn markers. The server encodes these ranges with its
+     * client policy, so a control token's spelling in a file or a tool result is text, not a turn boundary.
+     * `client_known` false: this render's format path did not track them (the server then encodes the whole
+     * prompt as the template's, as before). */
+    struct Span { uint32_t off, len; };
+    std::vector<Span> client;
+    bool        client_known = false;
+
     std::string grammar;              /* GBNF; empty when the request is unconstrained */
     bool        grammar_lazy = false;
     /* Triggers for a lazy grammar: the grammar starts applying only once one of these is seen.

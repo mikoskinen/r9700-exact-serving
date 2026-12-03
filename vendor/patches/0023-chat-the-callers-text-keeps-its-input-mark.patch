@@ -1,0 +1,286 @@
+diff --git a/common/chat-auto-parser-generator.cpp b/common/chat-auto-parser-generator.cpp
+index 71520dbf..27ebb338 100644
+--- a/common/chat-auto-parser-generator.cpp
++++ b/common/chat-auto-parser-generator.cpp
+@@ -44,6 +44,9 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &
+     // Create the result structure
+     common_chat_params data;
+     data.prompt            = common_chat_template_direct_apply(tmpl, inputs);
++    /* RADIANCE (vLLM #71019): taken before the generation prompt's renders replace them. */
++    data.prompt_parts       = common_chat_take_render_parts();
++    data.prompt_parts_known = true;
+     data.generation_prompt = common_chat_template_generation_prompt(tmpl, inputs);
+     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
+     data.preserved_tokens  = autoparser.preserved_tokens;
+@@ -53,20 +56,48 @@ common_chat_params peg_generator::generate_parser(const common_chat_template &
+     if (inputs.continue_final_message != COMMON_CHAT_CONTINUATION_NONE && !inputs.continue_msg.empty()) {
+         // Build up generation prompt manually
+         const auto & msg = inputs.continue_msg;
++        /* RADIANCE (vLLM #71019): the appended runs: the template's prefix and markers, the continued message's
++         * reasoning and content (the caller's). */
++        std::vector<common_chat_prompt_part> gp;
++        auto run = [&gp](bool is_input, size_t len) {
++            if (len == 0) {
++                return;
++            }
++            if (!gp.empty() && gp.back().is_input == is_input) {
++                gp.back().len += len;
++            } else {
++                gp.push_back({ is_input, len });
++            }
++        };
++        size_t tmpl_len = data.generation_prompt.size();
+ 
+         if (!autoparser.reasoning.start.empty()) {
+             data.generation_prompt = data.generation_prompt.substr(0, data.generation_prompt.find(autoparser.reasoning.start));
++            run(false, data.generation_prompt.size() + autoparser.reasoning.start.size());
++            run(true, msg.reasoning_content.size());
+             data.generation_prompt += autoparser.reasoning.start + msg.reasoning_content;
+             if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+                 data.generation_prompt += autoparser.reasoning.end;
++                run(false, autoparser.reasoning.end.size());
+             }
++            tmpl_len = 0;
+         }
++        run(false, tmpl_len);
+ 
+         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+-            data.generation_prompt += msg.render_content();
++            const std::string content = msg.render_content();
++            data.generation_prompt += content;
++            run(true, content.size());
+         }
+ 
+         data.prompt += data.generation_prompt;
++        for (const auto & r : gp) {
++            if (!data.prompt_parts.empty() && data.prompt_parts.back().is_input == r.is_input) {
++                data.prompt_parts.back().len += r.len;
++            } else {
++                data.prompt_parts.push_back(r);
++            }
++        }
+     }
+ 
+     auto parser = autoparser.build_parser(inputs, parser_generation_prompt);
+diff --git a/common/chat.cpp b/common/chat.cpp
+index c2bbc244..f381490b 100644
+--- a/common/chat.cpp
++++ b/common/chat.cpp
+@@ -859,6 +859,12 @@ static void foreach_parameter(const json &
+     }
+ }
+ 
++/* RADIANCE (vLLM #71019): the last render's input / template runs on this thread. */
++static std::vector<common_chat_prompt_part> & common_chat_last_render_parts() {
++    static thread_local std::vector<common_chat_prompt_part> runs;
++    return runs;
++}
++
+ static std::string common_chat_template_direct_apply_impl(
+     const common_chat_template & tmpl,
+     const autoparser::generation_params & inputs,
+@@ -893,6 +899,14 @@ static std::string common_chat_template_direct_apply_impl(
+     }
+ 
+     jinja::global_from_json(ctx, inp, inputs.mark_input);
++    /* RADIANCE (vLLM #71019): the BOS / EOS spellings are the template's markers, never the caller's text;
++     * global_from_json marked every string of `inp` as input. Same values, unmarked. */
++    if (inputs.mark_input) {
++        jinja::global_from_json(ctx, nlohmann::ordered_json{
++            {"bos_token", tmpl.bos_token()},
++            {"eos_token", tmpl.eos_token()},
++        }, false);
++    }
+ 
+     // render
+     jinja::runtime runtime(ctx);
+@@ -901,16 +915,53 @@ static std::string common_chat_template_direct_apply_impl(
+ 
+     std::string result = parts->as_string().str();
+ 
++    /* RADIANCE (vLLM #71019): the runs of the caller's and the template's bytes, trimmed with the text. */
++    std::vector<common_chat_prompt_part> runs;
++    for (const auto & part : parts->val_str.parts) {
++        if (part.val.empty()) {
++            continue;
++        }
++        if (!runs.empty() && runs.back().is_input == part.is_input) {
++            runs.back().len += part.val.size();
++        } else {
++            runs.push_back({ part.is_input, part.val.size() });
++        }
++    }
++    auto trim_runs = [&runs](size_t n, bool front) {
++        while (n > 0 && !runs.empty()) {
++            common_chat_prompt_part & r = front ? runs.front() : runs.back();
++            const size_t k = std::min(n, r.len);
++            r.len -= k;
++            n -= k;
++            if (r.len == 0) {
++                if (front) {
++                    runs.erase(runs.begin());
++                } else {
++                    runs.pop_back();
++                }
++            }
++        }
++    };
++
+     // TODO: improve this later
+     if (inputs.add_bos && string_starts_with(result, tmpl.bos_token())) {
+         result = result.substr(tmpl.bos_token().size());
++        trim_runs(tmpl.bos_token().size(), true);
+     }
+     if (inputs.add_eos && string_ends_with(result, tmpl.eos_token())) {
+         result = result.substr(0, result.size() - tmpl.eos_token().size());
++        trim_runs(tmpl.eos_token().size(), false);
+     }
++    common_chat_last_render_parts() = std::move(runs);
+     return result;
+ }
+ 
++std::vector<common_chat_prompt_part> common_chat_take_render_parts() {
++    std::vector<common_chat_prompt_part> out;
++    out.swap(common_chat_last_render_parts());
++    return out;
++}
++
+ std::string common_chat_template_direct_apply(
+     const common_chat_template & tmpl,
+     const autoparser::generation_params & inputs) {
+diff --git a/common/chat.h b/common/chat.h
+index b9b4388a..d8ec2051 100644
+--- a/common/chat.h
++++ b/common/chat.h
+@@ -206,9 +206,21 @@ struct common_chat_templates_inputs {
+     bool                                  force_pure_content = false;
+ };
+ 
++/* RADIANCE (vLLM #71019): a run of a rendered prompt's bytes and whether the caller wrote them (a message's
++ * text, reasoning, a tool call or result, a tool schema) or the template did. In order, the runs' lengths sum to
++ * the prompt's. */
++struct common_chat_prompt_part {
++    bool   is_input = false;
++    size_t len      = 0;
++};
++
+ struct common_chat_params {
+     common_chat_format                  format = COMMON_CHAT_FORMAT_CONTENT_ONLY;
+     std::string                         prompt;
++    /* RADIANCE (vLLM #71019): `prompt` as runs of the caller's and the template's bytes; known only on the
++     * format paths that track them (the differential autoparser's), empty and false elsewhere. */
++    std::vector<common_chat_prompt_part> prompt_parts;
++    bool                                prompt_parts_known = false;
+     std::string                         grammar;
+     bool                                grammar_lazy         = false;
+     std::string                         generation_prompt;
+@@ -311,6 +323,10 @@ std::string common_chat_template_generation_prompt(
+     const common_chat_template &          tmpl,
+     const autoparser::generation_params & inputs);
+ 
++/* RADIANCE (vLLM #71019): the input / template runs of the last common_chat_template_direct_apply on this thread
++ * (after its BOS / EOS trim), handed over once: the call empties it. */
++std::vector<common_chat_prompt_part> common_chat_take_render_parts();
++
+ std::optional<common_chat_params> common_chat_try_specialized_template(
+         const common_chat_template &          tmpl,
+         const std::string &                   src,
+diff --git a/common/jinja/value.cpp b/common/jinja/value.cpp
+index b7af1ae1..5cf6676a 100644
+--- a/common/jinja/value.cpp
++++ b/common/jinja/value.cpp
+@@ -232,6 +232,38 @@ static std::string json_ensure_ascii_preserving_format(const std::string & json_
+     return output;
+ }
+ 
++/* RADIANCE (vLLM #71019): whether a value holds any string marked as the caller's input (a key or a leaf). */
++static bool value_has_input(const value & val, int depth) {
++    if (depth > 256) {
++        return true;
++    }
++    if (is_val<value_string>(val)) {
++        for (const auto & part : cast_val<value_string>(val)->val_str.parts) {
++            if (part.is_input) {
++                return true;
++            }
++        }
++        return false;
++    }
++    if (is_val<value_array>(val)) {
++        for (const auto & item : val->as_array()) {
++            if (value_has_input(item, depth + 1)) {
++                return true;
++            }
++        }
++        return false;
++    }
++    if (is_val<value_object>(val)) {
++        for (const auto & pair : val->as_ordered_object()) {
++            if (value_has_input(pair.first, depth + 1) || value_has_input(pair.second, depth + 1)) {
++                return true;
++            }
++        }
++        return false;
++    }
++    return false;
++}
++
+ static value tojson(const func_args & args) {
+     args.ensure_count(1, 5);
+     value val_ascii      = args.get_kwarg_or_pos("ensure_ascii", 1);
+@@ -258,7 +290,14 @@ static value tojson(const func_args & args) {
+     if (ensure_ascii) {
+         json_str = json_ensure_ascii_preserving_format(json_str);
+     }
+-    return mk_val<value_string>(json_str);
++    /* RADIANCE (vLLM #71019): the JSON of the caller's data -- a tool schema, a call's arguments -- is the
++     * caller's text, so a control token spelled in it must not become the token. The text is the same either
++     * way; only its input mark follows the value (any input string in it, key or leaf, marks the whole). */
++    auto res = mk_val<value_string>(json_str);
++    if (value_has_input(args.get_pos(0), 0)) {
++        res->mark_input();
++    }
++    return res;
+ }
+ 
+ /* jinja2's min()/max() over a sequence: the smallest (largest) ITEM, compared by `attribute`
+@@ -1007,8 +1046,10 @@ const func_builtins & value_array_t::get_builtins() const {
+                 throw raised_exception("join() attribute must be string or integer");
+             }
+             const int64_t attr_int = attr_is_int ? attribute->as_int() : 0;
+-            const std::string delim = val_delim->is_undefined() ? "" : val_delim->as_string().str();
+-            std::string result;
++            /* RADIANCE (vLLM #71019): the result keeps every item's (and the delimiter's) input marks, as `~`
++             * does, so the caller's text joined into one string is still known as the caller's. Same bytes. */
++            const string delim = val_delim->is_undefined() ? string() : val_delim->as_string();
++            string result;
+             for (size_t i = 0; i < arr.size(); ++i) {
+                 value val_arr = arr[i];
+                 if (!attribute->is_undefined()) {
+@@ -1021,9 +1062,9 @@ const func_builtins & value_array_t::get_builtins() const {
+                 if (!is_val<value_string>(val_arr) && !is_val<value_int>(val_arr) && !is_val<value_float>(val_arr)) {
+                     throw raised_exception("join() can only join arrays of strings or numerics");
+                 }
+-                result += val_arr->as_string().str();
++                result.append(val_arr->as_string());
+                 if (i < arr.size() - 1) {
+-                    result += delim;
++                    result.append(delim);
+                 }
+             }
+             return mk_val<value_string>(result);
+@@ -1321,7 +1362,13 @@ static value from_json(const nlohmann::ordered_json & j, bool mark_input) {
+     } else if (j.is_object()) {
+         auto obj = mk_val<value_object>();
+         for (auto it = j.begin(); it != j.end(); ++it) {
+-            obj->insert(it.key(), from_json(it.value(), mark_input));
++            /* RADIANCE (vLLM #71019): a key of the caller's JSON (an argument's name) is the caller's text too.
++             * Lookups and order are unchanged: a key hashes and compares by its bytes. */
++            auto key = mk_val<value_string>(it.key());
++            if (mark_input) {
++                key->mark_input();
++            }
++            obj->insert(key, from_json(it.value(), mark_input));
+         }
+         return obj;
+     } else {

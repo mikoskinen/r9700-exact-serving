@@ -173,6 +173,22 @@ public:
     int encode(std::string_view text, std::vector<int32_t>& out,
                bool add_special, bool parse_special) const;
 
+    /* vLLM #71270: which added tokens a text may spell. All = every one (parse_special on); NonSpecial = only
+     * those not flagged special (parse_special off; transformers' split_special_tokens=True); None = none:
+     * every spelling is its characters (vLLM's encode_ordinary). */
+    enum class Added : uint8_t { All, NonSpecial, None };
+    struct Span { uint32_t off, len; };
+    /* vLLM #71019: `text` is a rendered chat prompt whose `client` byte ranges (sorted, disjoint) the caller
+     * wrote. An added token's occurrence that overlaps none of them is matched as encode(parse_special on)
+     * matches it (the template's markers); one that overlaps a client range is matched only when
+     * `client_policy` admits its kind, and is text otherwise. A text with no refused occurrence is encoded by
+     * encode(text, out, add_special, true) itself, so its ids are that call's by construction; `refused`
+     * (optional) gets the refused occurrences counted. Limit: in a vocab whose normaliser changes the bytes,
+     * an added token matched in the normalised text is judged by its whole segment (any client byte in it). */
+    int encode_client(std::string_view text, std::vector<int32_t>& out, bool add_special,
+                      const std::vector<Span>& client, Added client_policy,
+                      size_t* refused = nullptr) const;
+
     /* Non-streaming detokenise, for tests, logging and the /v1/completions echo path. The server
      * streams through Detokenizer. */
     std::string decode(const std::vector<int32_t>& ids, bool render_special = false) const;

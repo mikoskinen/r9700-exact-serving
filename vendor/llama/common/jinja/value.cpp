@@ -232,6 +232,38 @@ static std::string json_ensure_ascii_preserving_format(const std::string & json_
     return output;
 }
 
+/* RADIANCE (vLLM #71019): whether a value holds any string marked as the caller's input (a key or a leaf). */
+static bool value_has_input(const value & val, int depth) {
+    if (depth > 256) {
+        return true;
+    }
+    if (is_val<value_string>(val)) {
+        for (const auto & part : cast_val<value_string>(val)->val_str.parts) {
+            if (part.is_input) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (is_val<value_array>(val)) {
+        for (const auto & item : val->as_array()) {
+            if (value_has_input(item, depth + 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (is_val<value_object>(val)) {
+        for (const auto & pair : val->as_ordered_object()) {
+            if (value_has_input(pair.first, depth + 1) || value_has_input(pair.second, depth + 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
 static value tojson(const func_args & args) {
     args.ensure_count(1, 5);
     value val_ascii      = args.get_kwarg_or_pos("ensure_ascii", 1);
@@ -258,7 +290,14 @@ static value tojson(const func_args & args) {
     if (ensure_ascii) {
         json_str = json_ensure_ascii_preserving_format(json_str);
     }
-    return mk_val<value_string>(json_str);
+    /* RADIANCE (vLLM #71019): the JSON of the caller's data -- a tool schema, a call's arguments -- is the
+     * caller's text, so a control token spelled in it must not become the token. The text is the same either
+     * way; only its input mark follows the value (any input string in it, key or leaf, marks the whole). */
+    auto res = mk_val<value_string>(json_str);
+    if (value_has_input(args.get_pos(0), 0)) {
+        res->mark_input();
+    }
+    return res;
 }
 
 /* jinja2's min()/max() over a sequence: the smallest (largest) ITEM, compared by `attribute`
@@ -1007,8 +1046,10 @@ const func_builtins & value_array_t::get_builtins() const {
                 throw raised_exception("join() attribute must be string or integer");
             }
             const int64_t attr_int = attr_is_int ? attribute->as_int() : 0;
-            const std::string delim = val_delim->is_undefined() ? "" : val_delim->as_string().str();
-            std::string result;
+            /* RADIANCE (vLLM #71019): the result keeps every item's (and the delimiter's) input marks, as `~`
+             * does, so the caller's text joined into one string is still known as the caller's. Same bytes. */
+            const string delim = val_delim->is_undefined() ? string() : val_delim->as_string();
+            string result;
             for (size_t i = 0; i < arr.size(); ++i) {
                 value val_arr = arr[i];
                 if (!attribute->is_undefined()) {
@@ -1021,9 +1062,9 @@ const func_builtins & value_array_t::get_builtins() const {
                 if (!is_val<value_string>(val_arr) && !is_val<value_int>(val_arr) && !is_val<value_float>(val_arr)) {
                     throw raised_exception("join() can only join arrays of strings or numerics");
                 }
-                result += val_arr->as_string().str();
+                result.append(val_arr->as_string());
                 if (i < arr.size() - 1) {
-                    result += delim;
+                    result.append(delim);
                 }
             }
             return mk_val<value_string>(result);
@@ -1321,7 +1362,13 @@ static value from_json(const nlohmann::ordered_json & j, bool mark_input) {
     } else if (j.is_object()) {
         auto obj = mk_val<value_object>();
         for (auto it = j.begin(); it != j.end(); ++it) {
-            obj->insert(it.key(), from_json(it.value(), mark_input));
+            /* RADIANCE (vLLM #71019): a key of the caller's JSON (an argument's name) is the caller's text too.
+             * Lookups and order are unchanged: a key hashes and compares by its bytes. */
+            auto key = mk_val<value_string>(it.key());
+            if (mark_input) {
+                key->mark_input();
+            }
+            obj->insert(key, from_json(it.value(), mark_input));
         }
         return obj;
     } else {

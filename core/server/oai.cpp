@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <climits>
 #include <cstdlib>
@@ -1590,9 +1591,53 @@ static int lower_content_parts(json& messages, const OaiDeps& d, const OaiLimits
  *
  * Media is processed here, on the request's worker, because decoding and resizing video is the
  * most expensive host work a request brings and must not stall the scheduler thread. */
+/* ------------------------------------------------------------------ vLLM #71019 / #71270 */
+
+ITokenizer::AddedTokens chat_client_tokens() {
+    static const ITokenizer::AddedTokens pol = [] {
+        const char* v = std::getenv("RADIANCE_CHAT_CLIENT_TOKENS");
+        const std::string w = v ? v : "";
+        ITokenizer::AddedTokens p = ITokenizer::AddedTokens::None;
+        if (w == "all") p = ITokenizer::AddedTokens::All;
+        else if (w == "nonspecial") p = ITokenizer::AddedTokens::NonSpecial;
+        else if (!w.empty() && w != "none")
+            RAD_WARN("chat: RADIANCE_CHAT_CLIENT_TOKENS=%s is not none | nonspecial | all; none is used",
+                     w.c_str());
+        RAD_INFO("chat: the caller's text in a chat prompt encodes with added tokens %s (vLLM #71019 / #71270; "
+                 "RADIANCE_CHAT_CLIENT_TOKENS none | nonspecial | all)",
+                 p == ITokenizer::AddedTokens::All ? "all (the whole prompt parsed, as before)"
+                 : p == ITokenizer::AddedTokens::NonSpecial ? "nonspecial (special-flagged spellings are text)"
+                                                            : "none (every spelling is text)");
+        return p;
+    }();
+    return pol;
+}
+
+/* A count, never the text: the first request with a spelling turned into text, then each power of ten. */
+static void note_client_spellings(size_t n) {
+    if (n == 0) return;
+    static std::atomic<uint64_t> reqs{ 0 }, occ{ 0 };
+    const uint64_t r = reqs.fetch_add(1) + 1;
+    const uint64_t o = occ.fetch_add(n) + n;
+    bool pow10 = false;
+    for (uint64_t k = 1; k <= r; k *= 10) if (k == r) { pow10 = true; break; }
+    if (pow10)
+        RAD_INFO("chat: %llu request(s) so far had an added token's spelling in the caller's text encoded as "
+                 "text (%llu occurrence(s); vLLM #71019)", (unsigned long long)r, (unsigned long long)o);
+}
+
+std::vector<int32_t> encode_rendered(const ITokenizer& tok, const ChatRender& r, bool add_special) {
+    if (!r.client_known) return tok.encode(r.prompt, add_special, /*parse_special=*/true);
+    size_t n = 0;
+    std::vector<int32_t> ids = tok.encode_chat(r.prompt, add_special, r.client, chat_client_tokens(), &n);
+    note_client_spellings(n);
+    return ids;
+}
+
 int tokenize_with_media(const std::string& rendered, const OaiDeps& d,
                         std::vector<std::pair<MediaKind, std::vector<uint8_t>>>& media,
-                        const MediaOpts& opts, PromptInput* out, ApiError* err) {
+                        const MediaOpts& opts, PromptInput* out, ApiError* err,
+                        const std::vector<ITokenizer::TextSpan>* client) {
     out->text = rendered;
     auto pm = std::make_shared<mm::PromptMedia>();
     const std::string marker = RAD_MEDIA_MARKER;
@@ -1611,8 +1656,22 @@ int tokenize_with_media(const std::string& rendered, const OaiDeps& d,
         std::string seg = rendered.substr(pos, at == std::string::npos ? std::string::npos : at - pos);
         if (!seg.empty()) {
             /* add_special is false for every segment: the template already renders the special
-             * tokens, and an extra BOS would shift every position after it. */
-            auto ids = d.tok->encode(seg, false, /*parse_special=*/true);
+             * tokens, and an extra BOS would shift every position after it. vLLM #71019: the
+             * segment's share of the caller's ranges keeps their policy. */
+            std::vector<int32_t> ids;
+            if (client) {
+                std::vector<ITokenizer::TextSpan> sub;
+                const size_t end = pos + seg.size();
+                for (const ITokenizer::TextSpan& c : *client) {
+                    const size_t a = std::max<size_t>(c.off, pos), b = std::min<size_t>((size_t)c.off + c.len, end);
+                    if (a < b) sub.push_back({ (uint32_t)(a - pos), (uint32_t)(b - a) });
+                }
+                size_t n = 0;
+                ids = d.tok->encode_chat(seg, false, sub, chat_client_tokens(), &n);
+                note_client_spellings(n);
+            } else {
+                ids = d.tok->encode(seg, false, /*parse_special=*/true);
+            }
             out->tokens.insert(out->tokens.end(), ids.begin(), ids.end());
         }
         if (at == std::string::npos) break;
@@ -2188,15 +2247,16 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     PromptInput p;
     if (media.empty()) {
         /* add_special is false: the template renders the model's special tokens; BOS is placed
-         * below. */
-        p.tokens = d.tok->encode(rendered, false, /*parse_special=*/true);
+         * below. vLLM #71019: the caller's ranges of the render keep their client policy. */
+        p.tokens = encode_rendered(*d.tok, render, false);
         p.text = rendered;
     } else {
         MediaOpts mo;
         mo.image_mode = out->image_mode;
         mo.image_base_size = out->image_base_size;
         mo.image_size = out->image_size;
-        RAD_TRY(tokenize_with_media(rendered, d, media, mo, &p, err));
+        RAD_TRY(tokenize_with_media(rendered, d, media, mo, &p, err,
+                                    render.client_known ? &render.client : nullptr));
     }
     /* A tokenizer that states add_bos gets exactly one BOS in front. The render drops a BOS the
      * template writes when add_bos is set (ChatTemplate, as llama.cpp's chat does, which leaves it

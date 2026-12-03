@@ -280,6 +280,34 @@ int ChatTemplate::apply(const ojson& messages, const ojson& tools, const ChatOpt
         }
     }
 
+    /* vLLM #71019: the caller's byte ranges, from the render's input / template runs. Runs that do not add up
+     * to the prompt are a format path's mistake: then nothing is claimed (the prompt encodes as before). */
+    out->client.clear();
+    out->client_known = false;
+    if (p.prompt_parts_known) {
+        size_t off = 0;
+        for (const common_chat_prompt_part& r : p.prompt_parts) {
+            if (r.is_input && r.len > 0 && off + r.len <= p.prompt.size() && p.prompt.size() <= UINT32_MAX)
+                out->client.push_back({ (uint32_t)off, (uint32_t)r.len });
+            off += r.len;
+        }
+        out->client_known = off == p.prompt.size() && p.prompt.size() <= UINT32_MAX;
+        if (!out->client_known) {
+            out->client.clear();
+            static std::atomic<bool> said{ false };
+            if (!said.exchange(true))
+                RAD_WARN("chat: the render's caller / template runs cover %zu of %zu prompt bytes; such a "
+                         "prompt is encoded as the template's throughout (control-token spellings in the "
+                         "caller's text stay tokens). Said once.", off, p.prompt.size());
+        }
+    } else {
+        static std::atomic<bool> said{ false };
+        if (!opt.quiet && !said.exchange(true))
+            RAD_WARN("chat: format %s does not track which prompt bytes are the caller's; its prompts are "
+                     "encoded as the template's throughout (control-token spellings in the caller's text "
+                     "stay tokens). Said once.", common_chat_format_name(p.format));
+    }
+
     out->prompt            = std::move(p.prompt);
     out->generation_prompt = std::move(p.generation_prompt);
     out->grammar           = std::move(p.grammar);
