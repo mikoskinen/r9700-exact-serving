@@ -40,6 +40,51 @@ extern "C" void rad_dev_host_wrote(void);
  * its batch's phase / n_seq / n_tok) or closes (begin 0); in every Nth window each dispatch the thread issues on card 0 (not
  * played from a tape) is timestamped. A no-op elsewhere and unset. */
 extern "C" void rad_dev_stamp_live(int begin, int phase, int n_seq, int n_tok);
+/* qwen-mem profiling kit GO22 (RADIANCE_HOST_TL=1 on the AQL backend): a point event on the calling thread's host timeline --
+ * a kind (below), two ints and a 64-bit argument -- stamped in the system timestamp domain in ns (the AQL stamps' clock); lines
+ * into RADIANCE_HOST_TL_OUT (default <RADIANCE_AQL_STAMP_OUT>.host.csv). rad_dev_htl_on: whether RADIANCE_HOST_TL is set (read
+ * once). A no-op elsewhere and unset. Timing only. */
+enum : int {
+    RAD_HTL_ENG_PHASE  = 1,    /* the step thread's phase_mark: a = phase (PH_*: the phase that ENDS here), b = step */
+    RAD_HTL_ENG_REL_B  = 2,    /* the step thread arrives at the release barrier (a = 0 fresh issue, 1 issued ahead; b = step) */
+    RAD_HTL_ENG_REL_E  = 3,    /* ... and is through it (the ranks are released) */
+    RAD_HTL_ENG_JOIN_B = 4,    /* the step thread arrives at the join barrier (waits for the ranks' issue) */
+    RAD_HTL_ENG_JOIN_E = 5,    /* ... and is through it */
+    RAD_HTL_ENG_AHEAD_B = 6,   /* issue_ahead (the next step's pass issued before this step's readback): b = step */
+    RAD_HTL_ENG_AHEAD_E = 7,
+    RAD_HTL_ENG_FIN_B  = 8,    /* finish_step (collect = the device wait, commit, the drafter's finish): b = step */
+    RAD_HTL_ENG_FIN_E  = 9,
+    RAD_HTL_ENG_DRAFT_B = 10,  /* the drafter's passes issued behind the step (issue_serial / block_drafter): b = step */
+    RAD_HTL_ENG_DRAFT_E = 11,
+    RAD_HTL_ENG_STEP   = 12,   /* a planned step: a = phase (RAD_PHASE_*), b = step, c = n_tok | n_seq << 32 */
+    RAD_HTL_RK_PARK    = 20,   /* a rank thread arrives at a barrier: a = rank, b = 0 the release wait, 1 the join */
+    RAD_HTL_RK_WAKE    = 21,   /* ... and is through it */
+    RAD_HTL_RK_ISSUE_B = 22,   /* a rank thread's run_step (it issues the pass): a = rank, b = step, c = n_tok | draft_pass << 32 */
+    RAD_HTL_RK_ISSUE_E = 23,
+    RAD_HTL_RK_BWAIT_B = 24,   /* a rank thread waits for the sampler's host staging (build_cv): a = rank, b = step */
+    RAD_HTL_RK_BWAIT_E = 25,
+    RAD_HTL_RK_SMP_B   = 26,   /* a rank thread issues the sampler chain: a = rank, b = step */
+    RAD_HTL_RK_SMP_E   = 27,
+    RAD_HTL_HW_ENTER   = 30,   /* the backend's host wait blocks (the signal not yet 0): c = the signal handle's low bits */
+    RAD_HTL_HW_WAKE    = 31,   /* ... and wakes */
+    RAD_HTL_COPY       = 40,   /* a copy issued as a blit kernel: a = card, b = kind (16 + : 2-D, 32 + : ranges) + src loc * 4 + dst loc
+                                * (0 this card, 1 a peer, 2 pinned host, 3 pageable), c = bytes (ranges in card memory: -1 - n) */
+    /* qwen-mem kit GO22b: a collective op's issue window on its rank thread (Ctx::issue_body): B = 50 + class (0 all-reduce, 1 the SP
+     * rows' reduce-scatter, 2 the SP rows' all-gather, 3 an all-gather / gather, 4 other), a = card, b = the tape record index at its start
+     * while the pass is recorded (else -1), c = the message bytes (the op's ranged numel x operand 0's wire element width); E = 59, b = the
+     * record index at its end (else -1), c = world size. Every kernel the op issued lies between B and E on that card (live) or in the
+     * tape's records [B.b, E.b) (played: the tape's serial in the played stamps' 'tape' column). */
+    RAD_HTL_COLL_AR    = 50,
+    RAD_HTL_COLL_RS    = 51,
+    RAD_HTL_COLL_AG    = 52,
+    RAD_HTL_COLL_GATHER = 53,
+    RAD_HTL_COLL_OTHER = 54,
+    RAD_HTL_COLL_E     = 59,
+    RAD_HTL_TAPE_B     = 60,   /* a capture opens on this thread (a_tape_begin) */
+    RAD_HTL_TAPE_E     = 61,   /* ... and closes kept: a = card, b = records, c = the tape's serial (the played stamps' 'tape' column) */
+};
+extern "C" void rad_dev_htl(int kind, int a, int b, long long c);
+extern "C" int  rad_dev_htl_on(void);
 /* qwen-amd decode-fusion lane fix TC-a (02.12.2026): rad_memcpy_async + rad_event_record(e, s) where the record RIDES on the copy's own
  * dispatch (its completion signal at system release scope) instead of a barrier packet of its own -- GO-F2: the tok_end_ record's
  * barrier with a system release held the next dispatch ~27 us at every decode load. The same ordering: the copy's packet keeps its
@@ -139,6 +184,16 @@ extern "C" void    rad_ride_release(void* token, RadStream after, int64_t packet
 /* `flags` RAD_XP_NO_YIELD: the list does not yield the link to a hold by a stream of this card. A
  * copy the compute stream waits on must set it, since the hold's release is behind that wait. */
 #define RAD_XP_NO_YIELD 1u
+/* `flags` RAD_XP_ENGINE0 (Qwen lane L2 lever KVX): the list goes to the card's own DMA queue on engine 0 instead of the prefetch
+ * queue (engine 1, which libr4d's SDMA-AR copies share); the same packets in the same order. A backend without one ignores it. */
+#define RAD_XP_ENGINE0 2u
+/* `flags` RAD_XP_GATE_AR (Qwen lane L2 lever KVX-T): before every piece of at most 1 MiB the list waits until the card's SDMA-AR
+ * busy word (rad_kvx_busy_word) reads 0: the collective copies and the list's never share the copy engines' time. The same bytes in the
+ * same order (only the cut differs). A copy the compute stream waits on may set it: the word is 1 only while an SDMA-AR launch runs
+ * past its first poll, which never waits on a DMA list (L2 STATE: tools/kvx_gate_model.py). */
+#define RAD_XP_GATE_AR 4u
+/* lever KVX-T: card `device`'s SDMA-AR busy word (libr4d finds it by dlsym), null without one */
+extern "C" uint32_t* rad_kvx_busy_word(int device);
 extern "C" int     rad_xp_list(int device, void* mark, int n, const uint64_t* src, const uint64_t* dst,
                                const uint64_t* bytes, uint32_t* done, uint32_t done_val,
                                unsigned flags);
@@ -394,6 +449,9 @@ struct DeviceBackend {
     /* qwen-amd decode-fusion lane fix TC-a: see rad_memcpy_async_rec (last, so the positional initializers leave it null). Null
      * on a backend without it: the wrapper then copies and records as two calls. */
     int     (*memcpy_rec)(void* dst, const void* src, int64_t bytes, RadStream s, RadEvent e);
+    /* qwen-mem profiling kit GO22: see rad_dev_htl (last, so the positional initializers leave it null). Null on a backend
+     * without it: the wrapper is then a no-op. */
+    void    (*htl)(int kind, int a, int b, long long c);
 };
 
 

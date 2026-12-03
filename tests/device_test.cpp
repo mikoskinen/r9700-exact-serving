@@ -1441,6 +1441,151 @@ TEST(a_dma_lists_mark_stays_out_of_the_pool_until_the_engine_has_read_it) {
     rad_ride_release(first, nullptr, 0);
 }
 
+/* Qwen lane L2 lever KVX (RAD_XP_ENGINE0): one stage-shaped list (three ranges, one longer than a COPY packet carries) on the
+ * prefetch queue (engine 1) and the same list on the engine-0 KV queue land the same bytes and write their `done` word; the
+ * compare can fail (an altered copy reads different). */
+TEST(kvx_an_engine0_list_lands_the_bytes_the_prefetch_queue_lands) {
+    if (rad::device_is_host()) SKIP("a card only");
+    if (!rad_xp_supported(0)) SKIP("no prefetch DMA queue on this card");
+    const int64_t L[3] = { 5 << 20, 300 << 10, 4194272 + 4096 };
+    const int64_t tot = L[0] + L[1] + L[2];
+    DevBuf<uint8_t> src(tot, RAD_MEM_HOST_PINNED), d1(tot, RAD_MEM_DEVICE), d0(tot, RAD_MEM_DEVICE), back(tot, RAD_MEM_HOST_PINNED);
+    DevBuf<uint32_t> word(64, RAD_MEM_HOST_PINNED);
+    REQUIRE(src && d1 && d0 && back && word);
+    fill(src, tot, 0x4b5658u);
+    Stream st;
+    CHECK_OK(rad_memset_async(d1, 0, tot, st.s));
+    CHECK_OK(rad_memset_async(d0, 0, tot, st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+    for (int e = 0; e < 2; ++e) {
+        uint8_t* d = e ? d0.p : d1.p;
+        uint64_t sa[3], da[3], by[3];
+        int64_t off = 0;
+        for (int i = 0; i < 3; ++i) { sa[i] = (uint64_t)(uintptr_t)(src.p + off); da[i] = (uint64_t)(uintptr_t)(d + off); by[i] = (uint64_t)L[i]; off += L[i]; }
+        ((volatile uint32_t*)word.p)[0] = 1;
+        REQUIRE_EQ(rad_xp_list(0, nullptr, 3, sa, da, by, word, 0, RAD_XP_NO_YIELD | (e ? RAD_XP_ENGINE0 : 0u)), RAD_OK);
+        const auto t0 = std::chrono::steady_clock::now();
+        while (((volatile uint32_t*)word.p)[0] != 0u && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5))
+            std::this_thread::yield();
+        CHECK_EQ(((volatile uint32_t*)word.p)[0], 0u);
+    }
+    CHECK_OK(rad_memcpy_async(back, d1, tot, st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+    CHECK_EQ(std::memcmp(back, src, (size_t)tot), 0);          /* engine 1 (today) */
+    CHECK_OK(rad_memcpy_async(back, d0, tot, st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+    CHECK_EQ(std::memcmp(back, src, (size_t)tot), 0);          /* engine 0 (lever KVX) */
+    back.p[L[0] + 17] ^= 0x5a;                                 /* the control: an altered copy must read different */
+    CHECK(std::memcmp(back, src, (size_t)tot) != 0);
+}
+
+/* lever KVX: a ride an engine-0 list polls stays out of the signal pool until that queue has read it (the mark names the engine-0
+ * queue: xp_dev = card + kMaxDevices), as a_dma_lists_mark_stays_out_of_the_pool_until_the_engine_has_read_it shows for the
+ * prefetch queue. The engine-0 queue is held on an earlier engine-0 list whose mark completes only once a gate opens. */
+TEST(kvx_an_engine0_lists_mark_stays_out_of_the_pool_until_its_queue_has_read_it) {
+    if (rad::device_is_host()) SKIP("a card only");
+    if (!rad_xp_supported(0)) SKIP("no prefetch DMA queue on this card");
+    Stream held, st;
+    DevBuf<uint8_t> a(256, RAD_MEM_DEVICE), b(256, RAD_MEM_DEVICE);
+    DevBuf<uint32_t> word(64, RAD_MEM_HOST_PINNED);
+    REQUIRE(a && b && word);
+    *(volatile uint32_t*)word.p = 0;
+    void* gate = nullptr;
+    REQUIRE_EQ(rad_stream_gate(held.s, &gate), RAD_OK);
+    void* first = nullptr;
+    REQUIRE_EQ(rad_ride(held.s, &first), RAD_OK);
+    CHECK_OK(rad_memset_async(a, 1, 256, held.s));
+    REQUIRE_EQ(rad_xp_list(0, first, 0, nullptr, nullptr, nullptr, nullptr, 0, RAD_XP_NO_YIELD | RAD_XP_ENGINE0), RAD_OK);
+    void* mark = nullptr;
+    REQUIRE_EQ(rad_ride(st.s, &mark), RAD_OK);
+    CHECK_OK(rad_memset_async(b, 2, 256, st.s));
+    REQUIRE_EQ(rad_xp_list(0, mark, 0, nullptr, nullptr, nullptr, word, 7, RAD_XP_NO_YIELD | RAD_XP_ENGINE0), RAD_OK);
+    CHECK_OK(rad_stream_sync(st.s));                 /* the mark is 0 now */
+    rad_ride_release(mark, nullptr, 0);
+    CHECK(!rad::aql::ride_reusable(mark));
+    CHECK_EQ(*(volatile uint32_t*)word.p, 0u);
+    CHECK_OK(rad_gate_open(gate));
+    CHECK_OK(rad_stream_sync(held.s));
+    const auto t0 = std::chrono::steady_clock::now();
+    while (*(volatile uint32_t*)word.p != 7u && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5))
+        std::this_thread::yield();
+    CHECK_EQ(*(volatile uint32_t*)word.p, 7u);
+    bool back = false;
+    while (!back && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(6))
+        back = rad::aql::ride_reusable(mark);
+    CHECK(back);
+    rad_ride_release(first, nullptr, 0);
+}
+
+/* Qwen lane L2 lever KVX-T (RAD_XP_GATE_AR): a gated list holds while the card's SDMA-AR busy word reads 1 and runs once it reads 0,
+ * landing the same bytes as an ungated one (pieces of <= 1 MiB instead of 4 MiB); an ungated list beside a set busy word is not held
+ * (the control: the hold comes from the gate). On both queues (prefetch engine 1, KVX engine 0). */
+TEST(kvx_t_a_gated_list_waits_for_the_busy_word_and_lands_the_same_bytes) {
+    if (rad::device_is_host()) SKIP("a card only");
+    if (!rad_xp_supported(0)) SKIP("no prefetch DMA queue on this card");
+    volatile uint32_t* busy = rad_kvx_busy_word(0);
+    REQUIRE(busy != nullptr);
+    const int64_t L[2] = { 3 << 20, (1 << 20) + 4096 + 16 };
+    const int64_t tot = L[0] + L[1];
+    DevBuf<uint8_t> src(tot, RAD_MEM_HOST_PINNED), dg(tot, RAD_MEM_DEVICE), du(tot, RAD_MEM_DEVICE), back(tot, RAD_MEM_HOST_PINNED);
+    DevBuf<uint32_t> word(64, RAD_MEM_HOST_PINNED);
+    REQUIRE(src && dg && du && back && word);
+    fill(src, tot, 0x4b565454u);
+    Stream st;
+    for (int e = 0; e < 2; ++e) {
+        const unsigned eng = e ? RAD_XP_ENGINE0 : 0u;
+        CHECK_OK(rad_memset_async(dg, 0, tot, st.s));
+        CHECK_OK(rad_memset_async(du, 0, tot, st.s));
+        CHECK_OK(rad_stream_sync(st.s));
+        auto list = [&](uint8_t* d, volatile uint32_t* w, unsigned fl) {
+            uint64_t sa[2], da[2], by[2];
+            int64_t off = 0;
+            for (int i = 0; i < 2; ++i) { sa[i] = (uint64_t)(uintptr_t)(src.p + off); da[i] = (uint64_t)(uintptr_t)(d + off); by[i] = (uint64_t)L[i]; off += L[i]; }
+            *w = 1;
+            return rad_xp_list(0, nullptr, 2, sa, da, by, (uint32_t*)w, 0, RAD_XP_NO_YIELD | eng | fl);
+        };
+        auto wait0 = [&](volatile uint32_t* w, int ms) {
+            const auto t0 = std::chrono::steady_clock::now();
+            while (*w != 0u && std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(ms)) std::this_thread::yield();
+            return *w == 0u;
+        };
+        volatile uint32_t* w0 = (volatile uint32_t*)word.p;
+        volatile uint32_t* w1 = (volatile uint32_t*)word.p + 16;
+        *busy = 1u;
+        REQUIRE_EQ(list(dg, w0, RAD_XP_GATE_AR), RAD_OK);
+        CHECK(!wait0(w0, 30));                         /* held by the busy word */
+        REQUIRE_EQ(list(du, w1, 0u), RAD_OK);          /* the control: ungated on another queue position -- on the same queue it */
+        /* queues behind the held list, so only the engine-0 / engine-1 pair shows it unheld: checked when the gated one is elsewhere */
+        *busy = 0u;
+        CHECK(wait0(w0, 5000));
+        CHECK(wait0(w1, 5000));
+        CHECK_OK(rad_memcpy_async(back, dg, tot, st.s));
+        CHECK_OK(rad_stream_sync(st.s));
+        CHECK_EQ(std::memcmp(back, src, (size_t)tot), 0);
+        CHECK_OK(rad_memcpy_async(back, du, tot, st.s));
+        CHECK_OK(rad_stream_sync(st.s));
+        CHECK_EQ(std::memcmp(back, src, (size_t)tot), 0);
+    }
+    /* the control proper: busy set, a gated list on engine 1 held, an UNGATED list on engine 0 lands meanwhile */
+    {
+        CHECK_OK(rad_memset_async(du, 0, tot, st.s));
+        CHECK_OK(rad_stream_sync(st.s));
+        volatile uint32_t* w0 = (volatile uint32_t*)word.p;
+        volatile uint32_t* w1 = (volatile uint32_t*)word.p + 16;
+        uint64_t sa[1] = { (uint64_t)(uintptr_t)src.p }, da0[1] = { (uint64_t)(uintptr_t)dg.p }, da1[1] = { (uint64_t)(uintptr_t)du.p }, by[1] = { (uint64_t)L[0] };
+        *busy = 1u; *w0 = 1u; *w1 = 1u;
+        REQUIRE_EQ(rad_xp_list(0, nullptr, 1, sa, da0, by, (uint32_t*)w0, 0, RAD_XP_NO_YIELD | RAD_XP_GATE_AR), RAD_OK);
+        REQUIRE_EQ(rad_xp_list(0, nullptr, 1, sa, da1, by, (uint32_t*)w1, 0, RAD_XP_NO_YIELD | RAD_XP_ENGINE0), RAD_OK);
+        const auto t0 = std::chrono::steady_clock::now();
+        while (*w1 != 0u && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5)) std::this_thread::yield();
+        CHECK_EQ(*w1, 0u);                             /* ungated on the other engine: not held */
+        CHECK_EQ(*w0, 1u);                             /* gated: still held */
+        *busy = 0u;
+        while (*w0 != 0u && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(10)) std::this_thread::yield();
+        CHECK_EQ(*w0, 0u);
+    }
+}
+
 /* A host wait on a stream at a closed gate could only end when the waiting thread opened it, so it
  * is refused with RAD_E_STATE instead of hanging, and works again once the gate is open. */
 TEST(a_host_wait_on_a_gated_stream_is_refused_not_a_deadlock) {
@@ -1976,6 +2121,39 @@ TEST(ika_libr4d_lists_exactly_the_kernels_that_hold_the_in_kernel_fences) {
     }
     fprintf(stderr, "    %zu listed names, %d definitions of them, %d definitions with the entry, %zu kernel definitions scanned\n",
             names.size(), listed_defs, entry_defs, defs.size());
+}
+
+/* qwen-mem profiling kit GO22: a recorded pass of two device copies, played back eight times, each play's bytes checked -- the path
+ * RADIANCE_AQL_STAMP (+ _ALLCARDS) stamps (played passes). It runs with and without the stamps: unset it checks the plays only; the
+ * xeon proof (xl-prof-remote.sh, every probe on) reads the played lines it leaves. */
+TEST(prof_a_recorded_pass_of_copies_plays_back_its_bytes_every_time) {
+    if (!rad::tape_supported()) SKIP("the backend records no passes");
+    const int64_t n = 1 << 20;
+    Stream st;
+    CHECK(st.s != nullptr);
+    DevBuf<uint8_t> a(n, RAD_MEM_DEVICE), b(n, RAD_MEM_DEVICE), c(n, RAD_MEM_DEVICE);
+    DevBuf<uint8_t> h(n, RAD_MEM_HOST_PINNED), out(n, RAD_MEM_HOST_PINNED);
+    CHECK(a && b && c && h && out);
+    if (!a || !b || !c || !h || !out) return;
+    fill(h, n, 0x5EEDu);
+    CHECK_OK(rad_memcpy_async(a, h, n, st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+    CHECK_OK(rad::tape_begin());
+    CHECK_OK(rad_memcpy_async(b, a, n, st.s));
+    CHECK_OK(rad_memcpy_async(c, b, n, st.s));
+    rad::RadTape t = rad::tape_end(true);
+    CHECK(t != nullptr);
+    if (!t) return;
+    CHECK_OK(rad_stream_sync(st.s));
+    CHECK_EQ(rad::tape_len(t) >= 2, true);
+    for (int k = 0; k < 8; ++k) {
+        CHECK_OK(rad_memset_async(c, k + 1, n, st.s));
+        CHECK_OK(rad::tape_play(t, 0, rad::tape_len(t)));
+        CHECK_OK(rad_memcpy_async(out, c, n, st.s));
+        CHECK_OK(rad_stream_sync(st.s));
+        CHECK_EQ(std::memcmp(out, h, (size_t)n), 0);
+    }
+    rad::tape_destroy(t);
 }
 
 RAD_TEST_MAIN_HOST_KARGS()

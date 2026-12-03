@@ -1117,6 +1117,15 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     const bool host_paused = rec_ && dom == RAD_DOMAIN_HOST;
     if (host_paused) tape_pause(true);
     const int rec0 = rec_ && !host_paused ? tape_mark() : 0;
+    /* qwen-mem kit GO22b (RADIANCE_HOST_TL): a collective's issue window, class and message bytes (timing only) */
+    const bool htl_coll = p.collective && dom == RAD_DOMAIN_DEVICE && rad_dev_htl_on();
+    if (htl_coll) {
+        const char* rn = ip.row && ip.row->info && ip.row->info->name ? ip.row->info->name : "";
+        const int cls = std::strstr(rn, "rs_rows") ? 1 : std::strstr(rn, "ag_rows") ? 2
+                      : (std::strstr(rn, "gather") && !std::strstr(rn, "moe_gather")) ? 3 : (std::strstr(rn, "ar_") || std::strstr(rn, "allreduce")) ? 0 : 4;
+        const int bits = n_opd > 0 ? rad_dtype_bits(t[0].dtype) : 0;
+        rad_dev_htl(RAD_HTL_COLL_AR + cls, device_, rec_ ? rec0 : -1, bits > 0 ? (long long)(n * bits / 8) : -1LL);
+    }
 
     /* In a staged pass a collective holds the card's link; the stager's copy lists yield meanwhile
      * (see rad_link_hold). Taken after every wait this op's operands put on the stream, so nothing
@@ -1236,6 +1245,7 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     }
     /* A read-ahead beside a host gather stops with its kernel (runtime/rowprefetch.h). */
     if (rowpf_beside_) row_prefetch_done();
+    if (htl_coll) rad_dev_htl(RAD_HTL_COLL_E, device_, rec_ && !host_paused ? tape_mark() : -1, (long long)ip.args.world_size);   /* GO22b */
     if (hold) {
         /* Always released, by a barrier unless the launch ended the hold itself
          * (RAD_LINK_ENDED); otherwise a list waiting on the hold never ends. */

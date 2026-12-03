@@ -810,6 +810,10 @@ void Engine::missl_close() {
     missl_.reset();
 }
 
+/* qwen-mem profiling kit GO22 (RADIANCE_HOST_TL): the step the step thread is on, for its phase events (that thread's only) */
+static thread_local int t_htl_step = -1;
+static inline bool htl() { return rad_dev_htl_on() != 0; }
+
 /* ------------------------------------------------------------------ the rank thread */
 void Engine::rank_loop(int index) {
     Rank& r = *ranks_[(size_t)index];
@@ -820,7 +824,9 @@ void Engine::rank_loop(int index) {
     }
 
     for (;;) {
+        if (htl()) rad_dev_htl(RAD_HTL_RK_PARK, index, 0, 0);   /* qwen-mem profiling kit GO22 */
         barrier_->arrive_and_wait();                    /* released against this step's batch */
+        if (htl()) rad_dev_htl(RAD_HTL_RK_WAKE, index, 0, 0);
         if (stopping_.load(std::memory_order_acquire)) break;
 
         const RadBatch* b = step_batch_.load(std::memory_order_acquire);
@@ -936,7 +942,11 @@ void Engine::rank_loop(int index) {
                     }
                 }
             }
+            if (htl() && what != kIssueSampler)   /* qwen-mem profiling kit GO22: this rank's issue window */
+                rad_dev_htl(RAD_HTL_RK_ISSUE_B, index, b->step, (long long)b->n_tok | ((long long)(b->draft_pass & 0xff) << 32) |
+                                                                 ((long long)b->phase << 40));
             int s = what == kIssueSampler ? RAD_OK : r.cx().run_step(b);
+            if (htl() && what != kIssueSampler) rad_dev_htl(RAD_HTL_RK_ISSUE_E, index, b->step, 0);
             if (tip_row > 0) (void)fn4::tip_set(index, 0, nullptr, nullptr);
             if (hs_named) {
                 (void)fn4::tip_set(index, 0, nullptr, nullptr);
@@ -954,11 +964,13 @@ void Engine::rank_loop(int index) {
                 /* Wait for the scheduler's sampler staging, which runs while the device executes
                  * the forward pass enqueued above, so the wait is hidden behind device work. */
                 int bst = RAD_OK;
+                if (htl()) rad_dev_htl(RAD_HTL_RK_BWAIT_B, index, b->step, 0);   /* qwen-mem profiling kit GO22 */
                 {
                     std::unique_lock<std::mutex> lk(build_mu_);
                     build_cv_.wait(lk, [this] { return build_ready_; });
                     bst = build_status_;
                 }
+                if (htl()) rad_dev_htl(RAD_HTL_RK_BWAIT_E, index, b->step, 0);
                 /* The sampler chain goes on the same stream behind the model with no host sync
                  * (spec §13). */
                 if (bst >= 0) {
@@ -968,11 +980,13 @@ void Engine::rank_loop(int index) {
                     /* with RADIANCE_AQL_STAMP_RANKS=1 every rank's sampler chain on its own card (the gather's skew vs its bytes) */
                     static const bool tc_ranks = [] { const char* e = std::getenv("RADIANCE_AQL_STAMP_RANKS"); return e && *e && *e != '0'; }();
                     const bool tcw = tc_on && (index == 0 || tc_ranks);
+                    if (htl()) rad_dev_htl(RAD_HTL_RK_SMP_B, index, b->step, 0);   /* qwen-mem profiling kit GO22 */
                     if (tcw) rad_dev_stamp_live(1, 89, (int)b->n_seq, (int)b->n_tok);
                     /* The scored rows first: the sampler may rewrite a row in place. */
                     if (b->draft_pass == 0 && !score_rows_.empty()) s = issue_scored_rows(r);
                     if (s >= 0) s = r.smp().run(&r.cx(), r.program.logits_buf, r.tok_buf);
                     if (tcw) rad_dev_stamp_live(0, 0, 0, 0);
+                    if (htl()) rad_dev_htl(RAD_HTL_RK_SMP_E, index, b->step, 0);
                     if (s < 0) {
                         RAD_ERR("rank %d step %d: sampler: %s", index, b->step, rad_strerror(s));
                         step_status_.store(s, std::memory_order_release);
@@ -983,7 +997,9 @@ void Engine::rank_loop(int index) {
             if (s >= 0 && b->draft_pass == 0 && what != kIssueModel) tiering_dispatch(r, b->step);
 
         }
+        if (htl()) rad_dev_htl(RAD_HTL_RK_PARK, index, 1, 0);   /* qwen-mem profiling kit GO22 */
         barrier_->arrive_and_wait();                    /* joined; the scheduler may read */
+        if (htl()) rad_dev_htl(RAD_HTL_RK_WAKE, index, 1, 0);
     }
 }
 
@@ -1348,6 +1364,7 @@ int Engine::issue_ahead(const RadBatch** out) {
 }
 
 void Engine::phase_mark(int p) {
+    if (htl()) rad_dev_htl(RAD_HTL_ENG_PHASE, p, t_htl_step, 0);   /* qwen-mem profiling kit GO22: phase p ends here */
     const auto now = std::chrono::steady_clock::now();
     const double us = std::chrono::duration<double, std::micro>(now - phase_t_).count();
     phase_us_[p] += us;
@@ -1472,7 +1489,7 @@ int Engine::step_loop() {
                      "engine's phases, the scheduler's lock / admission walk / restores / evictions by site, the step's tail",
                      step_host_ms_, step_host_ms_);
     }
-    const bool t_on = (int)log_level() >= (int)Log::Debug || step_host_ms_ >= 0;
+    const bool t_on = (int)log_level() >= (int)Log::Debug || step_host_ms_ >= 0 || htl();   /* GO22: + RADIANCE_HOST_TL */
 #ifdef RAD_ENABLE_KV_ROLLBACK_TEST_HOOK
     if (std::getenv("RADIANCE_TEST_KV_ROLLBACK_REPORT")) {
         sched_.set_kv_rollback_test_hook([this](uint64_t seq, int proposals, int accepted,
@@ -1577,6 +1594,10 @@ int Engine::step_loop() {
             continue;
         }
         idle = 0;
+        if (htl()) {   /* qwen-mem profiling kit GO22: the planned step */
+            t_htl_step = b->step;
+            rad_dev_htl(RAD_HTL_ENG_STEP, (int)b->phase, b->step, (long long)b->n_tok | ((long long)b->n_seq << 32));
+        }
         if (t_on) phase_mark(PH_PLAN);
 
         clear_fresh_states();
@@ -1720,7 +1741,9 @@ int Engine::step_loop() {
             const uint64_t pp_t0 = pp_stamps_ ? rad_mono_ns() : 0;
             const int pf1_ci = pf1_mark_a(b);   /* qfn-on-ds RADIANCE_PF_TIMELINE (the ranks are parked) */
             const uint64_t pf1_t = pf1_ci >= 0 ? rad_mono_ns() : 0;
+            if (htl()) rad_dev_htl(RAD_HTL_ENG_REL_B, 0, b->step, 0);   /* qwen-mem profiling kit GO22 */
             barrier_->arrive_and_wait();      /* release the ranks */
+            if (htl()) rad_dev_htl(RAD_HTL_ENG_REL_E, 0, b->step, 0);
             {
                 /* Stage the sampler while the ranks enqueue and the device runs the pass. */
                 bst = stage_sampler();
@@ -1731,7 +1754,9 @@ int Engine::step_loop() {
                 }
                 build_cv_.notify_all();
             }
+            if (htl()) rad_dev_htl(RAD_HTL_ENG_JOIN_B, 0, b->step, 0);   /* qwen-mem profiling kit GO22 */
             barrier_->arrive_and_wait();      /* wait for them */
+            if (htl()) rad_dev_htl(RAD_HTL_ENG_JOIN_E, 0, b->step, 0);
             pf1_mark_b(b, pf1_ci, pf1_t);
             if (pp_stamps_) {
                 /* one lane: the pass is the head (to X1's publish) and the tail (from X2's arrival) */
@@ -1753,8 +1778,12 @@ int Engine::step_loop() {
             }
             issue_what_.store(kIssueSampler, std::memory_order_release);
             step_batch_.store(b, std::memory_order_release);
+            if (htl()) rad_dev_htl(RAD_HTL_ENG_REL_B, 1, b->step, 0);   /* qwen-mem profiling kit GO22 */
             barrier_->arrive_and_wait();
+            if (htl()) rad_dev_htl(RAD_HTL_ENG_REL_E, 1, b->step, 0);
+            if (htl()) rad_dev_htl(RAD_HTL_ENG_JOIN_B, 1, b->step, 0);
             barrier_->arrive_and_wait();
+            if (htl()) rad_dev_htl(RAD_HTL_ENG_JOIN_E, 1, b->step, 0);
         }
         if (t_on) phase_mark(PH_RANKS);
 
@@ -1785,8 +1814,10 @@ int Engine::step_loop() {
         /* Queue the drafter's passes behind the step before waiting: the card computes acceptance
          * itself and every pass reads it there (sched/advance.h), so one wait covers the whole
          * step. */
+        if (htl()) rad_dev_htl(RAD_HTL_ENG_DRAFT_B, 0, b->step, 0);   /* qwen-mem profiling kit GO22 */
         st = block_drafting() ? issue_block_drafter(b->step, so)
                               : issue_serial_drafter(b->step, so);
+        if (htl()) rad_dev_htl(RAD_HTL_ENG_DRAFT_E, 0, b->step, 0);
         if (st < 0) return fail_loop(st);
         /* Behind the step's last resolve and before its end event, so collect_step's wait covers it. */
         st = stream_probe_issue(b);
@@ -1813,9 +1844,14 @@ int Engine::step_loop() {
             lane_select(0);
             continue;
         }
+        if (htl()) rad_dev_htl(RAD_HTL_ENG_AHEAD_B, 0, b->step, 0);   /* qwen-mem profiling kit GO22 */
         st = issue_ahead(&ahead);
+        if (htl()) rad_dev_htl(RAD_HTL_ENG_AHEAD_E, ahead ? 1 : 0, b->step, ahead ? ahead->step : -1);
         if (st < 0) return fail_loop(st);
-        if (const int fs = finish_step(b, so, plan, pf1_tok, t_on); fs < 0) return fail_loop(fs);
+        if (htl()) rad_dev_htl(RAD_HTL_ENG_FIN_B, 0, b->step, 0);
+        const int fs_htl = finish_step(b, so, plan, pf1_tok, t_on);
+        if (htl()) rad_dev_htl(RAD_HTL_ENG_FIN_E, 0, b->step, 0);
+        if (fs_htl < 0) return fail_loop(fs_htl);
     }
     if (fal_.on) fal_note(true);   /* RADIANCE_DRAFT_FORCE_AL: the realized AL by depth at the stop */
     {   /* lever NCA (fn4 sched_ahead_all bit 2): what it issued and declined, at the stop (once it was asked) */
