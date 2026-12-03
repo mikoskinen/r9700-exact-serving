@@ -1,0 +1,63 @@
+# qwen4moe-mxf2nl4-i8-hc8m.recipe (qwen4-prelim, 03.12.2026) -- Qwen 4 MoE (Qwen4MoeForCausalLM /
+# Qwen4MoeForConditionalGeneration, model_type qwen4_moe; e.g. Qwen4-35B-A3B) from its bf16 checkpoint, in the
+# Qwen line's own MXFP4 form: route a'0 (qwen-port/AMD-MXFP4-SURVEY.md, LOG.md 30.11.) = the served Flash-Next
+# container qwen3.8-flash-next-ap0-nl.rad's recipe with Flash-Next's own lines taken out.
+#
+# The routed experts (trunk and MTP layer alike; the MTP head's experts are declared at layer
+# num_hidden_layers, blk.40 on a 40-layer model) as libquant's w4nl codebook under MXF2's own E8M0 scale a 32
+# (rule=pow2 span=8, the block input rotated by a 128-wide Hadamard), codes by GPTQ against the bf16 model's
+# Grams ($CALIB, recorded by the engine's calibration tap, RADIANCE_CALIB_DIR, as for Flash-Next's noprot2):
+# 4.25 bits a weight, served by libr4d's MXF2 ops (dtype mxf2nl4). On Flash-Next this form read KL 0.06862 vs
+# EXL3 4.05's 0.05459 (LOG.md 30.11. 12:47) and is the served line's experts.
+#
+# Converted with RADIANCE_FN4_MXF=1 in the converter's declare (the plugin takes the w4nl codebook at E8M0 a 32
+# only on the MXF path; amd-mxfp4/xeon/run-convert-ap.sh's form):
+#
+#   RADIANCE_FN4_MXF=1 CALIB=calib/<grams> rad-convert <Qwen4 checkpoint> \
+#       --recipe data/recipes/qwen4moe-mxf2nl4-i8-hc8m.recipe -o qwen4-35b-a3b-mxf2nl4.rad
+#
+# A first container before any Grams exist: qwen4moe-mxf2nl4rtn-i8-hc8m.recipe (the same grid, round to nearest).
+#
+# What differs from Flash-Next's a'0 recipe:
+#   - no protected bf16 experts yet. Flash-Next's ten came from a 1M-token recording of its bf16 model (an expert
+#     whose share of its layer's down-input energy is >= 3 % and >= 3x its routing share, an even count on each
+#     rank's half); Qwen 4's list needs the same recording. Until then every expert is quantised.
+#   - no n-gram (PLE) line: Qwen 4 MoE's PLE is optional (transformers: ple_layer_ids may be []; llama.cpp 33626
+#     emits no PLE keys then). A release that does carry a table takes Flash-Next's line, kept below commented out.
+#   - the hc mixing matrices are [hc * n, lowrank] / [lowrank, hc * n] at hc * n = 4 x hidden; group 128 (down)
+#     and 80 (up, four scales a 320-wide row) still divide them at lowrank 320.
+#
+# Everything not named here is served as the checkpoint holds it; the first rule that matches a weight decides it.
+
+blk.*.ffn_*_exps.*.weight            gptq table=w4nl group=32 scale=e8m0 rule=pow2 span=8 transform=fwht128 calib=$CALIB
+
+# Every connection's two mixing matrices -- two a trunk layer, the final mixer and the MTP head's -- as E4M3
+# rows with an f32 scale a group of each row (a 128x128 block cannot cover lowrank 320).
+*_hc_down.weight                     rtn  codes=fp8_e4m3 group=128 scale=f32
+*_hc_up.weight                       rtn  codes=fp8_e4m3 group=80 scale=f32
+
+# The MTP head's fc_hidden and fc_embedding, the same rows. They only ever change the drafts.
+mtp.fc_hidden.weight                 rtn  codes=fp8_e4m3 group=128 scale=f32
+mtp.fc_embedding.weight              rtn  codes=fp8_e4m3 group=128 scale=f32
+
+# The trunk's block linears as int8, a scale per 128 columns of a row searched for least error (served W8A8;
+# the line's QG1 activation form is a start word, not a container property). The QSA indexer's projection stays
+# as the checkpoint holds it: its top-k is a hard choice between blocks.
+blk.*.attn_qg.weight                 rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+blk.*.attn_k.weight                  rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+blk.*.attn_v.weight                  rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+blk.*.attn_output.weight             rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+blk.*.ssm_inz.weight                 rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+blk.*.ssm_out.weight                 rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+blk.*.ffn_gate_up_shexp.weight       rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+blk.*.ffn_down_shexp.weight          rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+
+# The lm_head, int8 with a bf16 scale a row per 128 columns (logits_gemm_i8).
+output.weight                        rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+
+# The MTP head's 2-bit draft head.
+mtp.draft_head.weight                rtn  codes=u2 zero=u8 group=128 scale=f16
+
+# Only for a Qwen 4 release that carries an n-gram table (ple_layer_ids not empty): Flash-Next's line. Its fixed
+# scale is Flash-Next's table's; a new table needs its own value (qwen4exp-w4.recipe says how it was chosen).
+# blk.*.ple_ngram.weight             rtn  codes=fp8_e4m3 block=*x* scale=bf16 rule=fixed scale_value=1.99317932128906e-4

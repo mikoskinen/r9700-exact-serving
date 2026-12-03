@@ -817,10 +817,15 @@ TEST(the_ways_of_turning_thinking_off_all_reach_the_template) {
              R"({"messages":[{"role":"user","content":"hi"}],
                  "chat_template_kwargs":{"enable_thinking":false}})",
              R"({"messages":[{"role":"user","content":"hi"}],"enable_thinking":false})",
-             R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"none"})" }) {
+             R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"none"})",
+             /* qwen4-prelim: Qwen 4's template calls the thinking-off level "off" and raises on
+              * enable_thinking=true beside it, so "off" is a thinking-off word with no effort. */
+             R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"off"})" }) {
         Fixture f;
         CHECK_EQ(f.post("/v1/chat/completions", body).status, 200);
         CHECK(!f.tmpl.last_opt.enable_thinking);
+        CHECK(f.tmpl.last_opt.template_kwargs.find("reasoning_effort") ==
+              f.tmpl.last_opt.template_kwargs.end());
     }
     /* ...and the default is left alone. */
     Fixture f;

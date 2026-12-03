@@ -3310,6 +3310,42 @@ TEST(single_files_merge_by_name_and_read_their_metadata_elsewhere) {
     CHECK_EQ(ck.tok_dir(), meta);
 }
 
+/* qwen4-prelim (03.12.2026): Qwen 4's model_types are Qwen4-Exp's architecture (transformers 51678,
+ * llama.cpp 33626 converts them all to qwen4exp), and its HuggingFace-format tokenizer sits in
+ * tokenizer-compat/ when the root has none. A root tokenizer.json still wins. */
+TEST(qwen4_model_types_are_qwen4exp_and_their_tokenizer_compat_folder_is_read) {
+    for (const char* mt : { "qwen4_moe", "qwen4", "qwen4_moe_text", "qwen4_text", "qwen4_exp_text",
+                            "qwen4_exp" }) {
+        const std::string dir = write_checkpoint(
+            { bf16("w", { 2, 2 }, 1.0f) },
+            std::string("{\"model_type\":\"") + mt + "\",\"hidden_size\":64}");
+        REQUIRE_EQ(mkdir((dir + "/tokenizer-compat").c_str(), 0755), 0);
+        write_file(dir + "/tokenizer-compat/tokenizer.json", "{}");
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir), RAD_OK);
+        CHECK_EQ(ck.meta().arch, std::string("qwen4exp"));
+        CHECK_EQ(ck.tok_dir(), dir + "/tokenizer-compat");
+    }
+    {
+        const std::string dir = write_checkpoint({ bf16("w", { 2, 2 }, 1.0f) },
+                                                 "{\"model_type\":\"qwen4_moe\",\"hidden_size\":64}");
+        REQUIRE_EQ(mkdir((dir + "/tokenizer-compat").c_str(), 0755), 0);
+        write_file(dir + "/tokenizer-compat/tokenizer.json", "{}");
+        write_file(dir + "/tokenizer.json", "{}");
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir), RAD_OK);
+        CHECK_EQ(ck.tok_dir(), dir);
+    }
+    /* Not a Qwen 4 name: the architecture stays the model_type minus underscores. */
+    {
+        const std::string dir = write_checkpoint({ bf16("w", { 2, 2 }, 1.0f) },
+                                                 "{\"model_type\":\"qwen3_5_moe\",\"hidden_size\":64}");
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir), RAD_OK);
+        CHECK_EQ(ck.meta().arch, std::string("qwen35moe"));
+    }
+}
+
 RAD_TEST_MAIN()
 
 /* pack_of inverts unpack for the native-layout types: any bytes as blocks, unpacked into their

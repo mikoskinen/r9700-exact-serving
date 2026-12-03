@@ -1079,7 +1079,7 @@ void map_reasoning_effort(const OaiLimits& lim, ChatRenderOptions* opt) {
     if (over || deep || !v.is_string()) return;
     auto m = lim.reasoning_effort_map.find(v.get<std::string>());
     if (m == lim.reasoning_effort_map.end()) return;
-    if (m->second == "none" || m->second == "minimal") {
+    if (m->second == "none" || m->second == "minimal" || m->second == "off") {   /* "off": Qwen 4 (qwen4-prelim) */
         opt->enable_thinking = false;
         opt->template_kwargs.erase(it);
     } else {
@@ -1180,11 +1180,15 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
      * dropped by an effort. */
     if (effort.empty()) {
         const std::string& def = lim.default_reasoning_effort;
-        const bool off = def == "none" || def == "minimal";
+        const bool off = def == "none" || def == "minimal" || def == "off";
         if (off ? !says.thinking : !says.effort) effort = def;
     }
+    /* qwen4-prelim (03.12.2026): Qwen 4's template names its thinking-off level "off" (levels
+     * xhigh / high / low / off) and raises on enable_thinking=true with reasoning_effort=off, which
+     * the chat layer's own enable_thinking field would send; llama.cpp 33626 reads "off" as "none".
+     * So does the server: "off" is enable_thinking = false and no effort word. */
     if (!effort.empty()) {
-        if (effort == "none" || effort == "minimal") opt->enable_thinking = false;
+        if (effort == "none" || effort == "minimal" || effort == "off") opt->enable_thinking = false;
         else opt->template_kwargs.emplace("reasoning_effort", json(effort).dump());
     }
     return RAD_OK;

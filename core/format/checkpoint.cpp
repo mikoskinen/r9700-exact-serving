@@ -260,6 +260,14 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
          * spelled `deepseek41` as llama.cpp's GGUF spells it, so one plugin serves the release
          * and a GGUF of it. */
         if (out->arch == "deepseekv41") out->arch = "deepseek41";
+        /* Qwen 4 (qwen4-prelim, 03.12.2026): Qwen4MoeFor* (`qwen4_moe`) and Qwen4For* (`qwen4`)
+         * are Qwen4-Exp's architecture (transformers 51678 subclasses it; llama.cpp 33626 converts
+         * all of them to its `qwen4exp`), so one plugin serves them as it serves Flash-Next; a
+         * text-only config names the text model (`qwen4_moe_text`, `qwen4_text`,
+         * `qwen4_exp_text`). The plugin tells the forms apart by their keys (experts or not). */
+        if (out->arch == "qwen4moe" || out->arch == "qwen4moetext" || out->arch == "qwen4" ||
+            out->arch == "qwen4text" || out->arch == "qwen4exptext")
+            out->arch = "qwen4exp";
     }
     if (const char* nm = gs("_name_or_path")) out->name = nm;
 
@@ -1077,6 +1085,13 @@ int Checkpoint::open_safetensors(const std::string& path) {
     RAD_TRY(meta_merge_generation_config(md, &meta_));
     RAD_TRY(meta_merge_preprocessor_configs(md, &meta_));
     if (!meta_dir_.empty() && !path_exists(dir_ + "/tokenizer.json")) tok_dir_ = meta_dir_;
+    /* Qwen 4 (qwen4-prelim, 03.12.2026; llama.cpp 33626 does the same): the release keeps its
+     * HuggingFace-format tokenizer (tokenizer.json with `ignore_merges`, its tokenizer_config.json
+     * and chat template) in tokenizer-compat/ and none at its root. A root tokenizer.json, or a
+     * metadata folder's, still wins. */
+    if (tok_dir_.empty() && !path_exists(dir_ + "/tokenizer.json") &&
+        path_exists(dir_ + "/tokenizer-compat/tokenizer.json"))
+        tok_dir_ = dir_ + "/tokenizer-compat";
     if (!is_file && !is_index) {
         RAD_TRY(add_companions());
         RAD_TRY(add_torch_files());
