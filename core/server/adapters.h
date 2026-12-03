@@ -404,6 +404,24 @@ public:
         return out;
     }
 
+    std::vector<int32_t> encode_chat(const std::string& text, bool add_special,
+                                     const std::vector<TextSpan>& client, AddedTokens client_policy,
+                                     size_t* refused) const override {
+        std::vector<Tokenizer::Span> spans;
+        spans.reserve(client.size());
+        for (const TextSpan& c : client) spans.push_back({ c.off, c.len });
+        const Tokenizer::Added pol = client_policy == AddedTokens::All        ? Tokenizer::Added::All
+                                     : client_policy == AddedTokens::NonSpecial ? Tokenizer::Added::NonSpecial
+                                                                                : Tokenizer::Added::None;
+        std::vector<int32_t> out;
+        int st = tok_.encode_client(text, out, add_special, spans, pol, refused);
+        if (st < 0) {
+            RAD_WARN("server: tokenise failed: %s", rad_strerror(st));
+            out.clear();
+        }
+        return out;
+    }
+
     std::string decode(const std::vector<int32_t>& ids) const override {
         /* Sanitised like Detokenizer::push: byte-fallback ids need not decode to valid UTF-8,
          * and one malformed byte in a JSON string breaks the whole response. */
@@ -659,6 +677,10 @@ public:
         const bool doc = !opt.json_schema.empty();
 
         out->prompt            = std::move(p.prompt);
+        out->client.clear();
+        out->client.reserve(p.client.size());
+        for (const ChatPrompt::Span& c : p.client) out->client.push_back({ c.off, c.len });
+        out->client_known      = p.client_known;
         out->additional_stops  = std::move(p.additional_stops);
         out->generation_prompt = p.generation_prompt;
         out->preserved_tokens  = declared_ ? chat_format_markers(f) : p.preserved_tokens;

@@ -73,6 +73,7 @@ vendor/llama/common/jinja/                   <- llama.cpp common/jinja/
 
     LOCAL CHANGES: patches/0015-jinja-print-a-list-or-a-dict-as-its-repr.patch
                    patches/0021-jinja-a-dotted-integer-is-an-index.patch
+                   patches/0023-chat-the-callers-text-keeps-its-input-mark.patch (value.cpp part)
 
 vendor/llama/common/chat.{h,cpp}
 vendor/llama/common/chat-auto-parser.h
@@ -114,6 +115,17 @@ vendor/llama/common/regex-partial.{h,cpp}    <- llama.cpp common/*
                    patches/0018-json-schema-shorthand-classes-are-written-out.patch
                    patches/0019-json-schema-identity-escapes-of-punctuation.patch
                    patches/0020-json-schema-control-escapes-and-unloadable-class-escapes.patch
+                   patches/0023-chat-the-callers-text-keeps-its-input-mark.patch
+
+    On 0023 (vLLM #71019): the rendered prompt was tokenised whole with control tokens parsed, so a
+    file or a tool result spelling `<|im_end|>` or `<｜User｜>` became a real turn boundary. The jinja
+    engine already marks the caller's strings as input; the patch keeps the mark where the engine
+    dropped it -- `join` keeps each item's runs, `tojson` marks JSON of a value holding any input
+    string, a key of the caller's JSON is input -- leaves `bos_token` / `eos_token` unmarked (the
+    template's markers), and hands the render's input / template runs out with the prompt
+    (common_chat_params::prompt_parts, on the differential autoparser's path, continuation included).
+    The rendered bytes do not change; core/text/chat.cpp turns the runs into the prompt's client
+    ranges and core/text/tokenizer.cpp's encode_client parses added tokens only outside them.
 
     On 0003: a `pattern` in a `response_format` reaches _visit_pattern() as client data, and three
     of its paths do not survive that. `front()`/`back()` run on an empty string; `seq.back()` runs

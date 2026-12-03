@@ -206,9 +206,21 @@ struct common_chat_templates_inputs {
     bool                                  force_pure_content = false;
 };
 
+/* RADIANCE (vLLM #71019): a run of a rendered prompt's bytes and whether the caller wrote them (a message's
+ * text, reasoning, a tool call or result, a tool schema) or the template did. In order, the runs' lengths sum to
+ * the prompt's. */
+struct common_chat_prompt_part {
+    bool   is_input = false;
+    size_t len      = 0;
+};
+
 struct common_chat_params {
     common_chat_format                  format = COMMON_CHAT_FORMAT_CONTENT_ONLY;
     std::string                         prompt;
+    /* RADIANCE (vLLM #71019): `prompt` as runs of the caller's and the template's bytes; known only on the
+     * format paths that track them (the differential autoparser's), empty and false elsewhere. */
+    std::vector<common_chat_prompt_part> prompt_parts;
+    bool                                prompt_parts_known = false;
     std::string                         grammar;
     bool                                grammar_lazy         = false;
     std::string                         generation_prompt;
@@ -310,6 +322,10 @@ std::string common_chat_template_direct_apply(
 std::string common_chat_template_generation_prompt(
     const common_chat_template &          tmpl,
     const autoparser::generation_params & inputs);
+
+/* RADIANCE (vLLM #71019): the input / template runs of the last common_chat_template_direct_apply on this thread
+ * (after its BOS / EOS trim), handed over once: the call empties it. */
+std::vector<common_chat_prompt_part> common_chat_take_render_parts();
 
 std::optional<common_chat_params> common_chat_try_specialized_template(
         const common_chat_template &          tmpl,

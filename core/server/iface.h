@@ -334,6 +334,24 @@ public:
      * Text that must reach the model as characters is encoded with false. */
     virtual std::vector<int32_t> encode(const std::string& text, bool add_special,
                                         bool parse_special) const = 0;
+
+    /* vLLM #71270: which added tokens a text may spell. All = every one (parse_special true); NonSpecial = only
+     * those not flagged special (parse_special false; transformers' split_special_tokens=True); None = none, every
+     * spelling is its characters (vLLM's encode_ordinary). */
+    enum class AddedTokens : uint8_t { All, NonSpecial, None };
+    struct TextSpan { uint32_t off, len; };
+    /* vLLM #71019: a rendered chat prompt whose `client` byte ranges (ChatRender::client) the caller wrote: the
+     * template's markers are parsed and an added token's spelling that touches a client range is a token only
+     * when `client_policy` admits it. A prompt whose client ranges spell no refused added token encodes exactly as
+     * encode(text, add_special, true). `refused` (optional) gets the refused occurrences counted. The default
+     * (test fakes) is encode(text, add_special, true). */
+    virtual std::vector<int32_t> encode_chat(const std::string& text, bool add_special,
+                                             const std::vector<TextSpan>& client, AddedTokens client_policy,
+                                             size_t* refused = nullptr) const {
+        (void)client; (void)client_policy;
+        if (refused) *refused = 0;
+        return encode(text, add_special, true);
+    }
     virtual std::string          decode(const std::vector<int32_t>& toks) const = 0;
     virtual int32_t              eos() const = 0;
     virtual int32_t              bos() const = 0;
@@ -403,6 +421,11 @@ struct ChatRenderOptions {
  * strings. Dropping them yields tool calls no client can read. */
 struct ChatRender {
     std::string prompt;
+    /* vLLM #71019: the byte ranges of `prompt` the caller wrote (message text, reasoning, tool calls and results,
+     * tool schemas), sorted and disjoint; the rest is the template's. `client_known` false: the render could not
+     * tell, and the prompt is encoded as the template's throughout (as before). */
+    std::vector<ITokenizer::TextSpan> client;
+    bool        client_known = false;
 
     std::string grammar;                     /* the template's, merged with the caller's */
     bool        grammar_lazy = false;

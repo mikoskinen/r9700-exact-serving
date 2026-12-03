@@ -859,6 +859,12 @@ static void foreach_parameter(const json &                                      
     }
 }
 
+/* RADIANCE (vLLM #71019): the last render's input / template runs on this thread. */
+static std::vector<common_chat_prompt_part> & common_chat_last_render_parts() {
+    static thread_local std::vector<common_chat_prompt_part> runs;
+    return runs;
+}
+
 static std::string common_chat_template_direct_apply_impl(
     const common_chat_template & tmpl,
     const autoparser::generation_params & inputs,
@@ -893,6 +899,14 @@ static std::string common_chat_template_direct_apply_impl(
     }
 
     jinja::global_from_json(ctx, inp, inputs.mark_input);
+    /* RADIANCE (vLLM #71019): the BOS / EOS spellings are the template's markers, never the caller's text;
+     * global_from_json marked every string of `inp` as input. Same values, unmarked. */
+    if (inputs.mark_input) {
+        jinja::global_from_json(ctx, nlohmann::ordered_json{
+            {"bos_token", tmpl.bos_token()},
+            {"eos_token", tmpl.eos_token()},
+        }, false);
+    }
 
     // render
     jinja::runtime runtime(ctx);
@@ -901,14 +915,51 @@ static std::string common_chat_template_direct_apply_impl(
 
     std::string result = parts->as_string().str();
 
+    /* RADIANCE (vLLM #71019): the runs of the caller's and the template's bytes, trimmed with the text. */
+    std::vector<common_chat_prompt_part> runs;
+    for (const auto & part : parts->val_str.parts) {
+        if (part.val.empty()) {
+            continue;
+        }
+        if (!runs.empty() && runs.back().is_input == part.is_input) {
+            runs.back().len += part.val.size();
+        } else {
+            runs.push_back({ part.is_input, part.val.size() });
+        }
+    }
+    auto trim_runs = [&runs](size_t n, bool front) {
+        while (n > 0 && !runs.empty()) {
+            common_chat_prompt_part & r = front ? runs.front() : runs.back();
+            const size_t k = std::min(n, r.len);
+            r.len -= k;
+            n -= k;
+            if (r.len == 0) {
+                if (front) {
+                    runs.erase(runs.begin());
+                } else {
+                    runs.pop_back();
+                }
+            }
+        }
+    };
+
     // TODO: improve this later
     if (inputs.add_bos && string_starts_with(result, tmpl.bos_token())) {
         result = result.substr(tmpl.bos_token().size());
+        trim_runs(tmpl.bos_token().size(), true);
     }
     if (inputs.add_eos && string_ends_with(result, tmpl.eos_token())) {
         result = result.substr(0, result.size() - tmpl.eos_token().size());
+        trim_runs(tmpl.eos_token().size(), false);
     }
+    common_chat_last_render_parts() = std::move(runs);
     return result;
+}
+
+std::vector<common_chat_prompt_part> common_chat_take_render_parts() {
+    std::vector<common_chat_prompt_part> out;
+    out.swap(common_chat_last_render_parts());
+    return out;
 }
 
 std::string common_chat_template_direct_apply(
