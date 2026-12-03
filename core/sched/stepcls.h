@@ -21,6 +21,11 @@
  *   kScPfLone    a prefill-only step (a lone prefill pass) with no step carrying decode rows in flight at any point of its time;
  *   kScPfIn      a prefill-only step that shared its time with a step carrying decode rows: issued ahead inside a decode step
  *                (NCA; its time then runs from that issue, not from its promotion) or beside another lane's decode step.
+ * UNWAITED prefill passes: a step that samples no row (a prompt's piece that is not its last) is not waited for -- the engine's collect
+ * returns at once (collect_step: no rows, no sync) and its pass runs on in the card while the next steps are planned and issued, so its
+ * card time lands in the step(s) after it. Such a step stays IN FLIGHT for the classes (pf_open) until a step that waited (sampled a
+ * row) and opened after it has closed (that step's wait covered it, in stream order): the decode steps in between are kScDecPf. Its own
+ * class time is its host time only; the counts sc_pf_unwaited* name them (metrics.h).
  * A step opened while the switch was on is closed (and counted) even when the switch went off meanwhile, so the tracker's
  * in-flight counts never drift; a step opened while it was off is never counted.
  */
@@ -37,6 +42,11 @@ enum StepClass : int { kScDecClean = 0, kScDecPf = 1, kScMixed = 2, kScPfLone = 
 struct ScTrack {
     std::atomic<int32_t> pf_open{0}, dec_open{0};
     std::atomic<int64_t> pf_epoch{0}, dec_epoch{0};
+    /* unwaited prefill passes still on the card (counted in pf_open), the open sequence (seq) at the newest one's close; a waited step
+     * opened after that point releases them all at its close */
+    std::atomic<int64_t> seq{0};
+    std::atomic<int32_t> pf_unwaited{0};
+    std::atomic<int64_t> unwaited_seq{0};
 };
 
 /* One step's record from its open (its issue) to its close (step_finished). */
@@ -44,6 +54,7 @@ struct ScStep {
     bool    on = false;
     int     kind = 0;              /* 0 decode rows only, 1 mixed, 2 prefill rows only */
     int64_t t0_ns = 0;             /* steady_clock ns at the open */
+    int64_t open_seq = 0;          /* ScTrack::seq at the open */
     int64_t pf_e0 = 0, dec_e0 = 0; /* the epochs at the open */
     bool    pf_busy0 = false, dec_busy0 = false;
     int64_t rows_dec = 0, rows_pf = 0, seqs_dec = 0;
@@ -74,18 +85,32 @@ inline void sc_open(ScTrack& t, ScStep& s, int kind, int64_t rows_dec, int64_t r
     }
     s.pf_e0 = t.pf_epoch.load(std::memory_order_acquire);
     s.dec_e0 = t.dec_epoch.load(std::memory_order_acquire);
+    s.open_seq = t.seq.fetch_add(1, std::memory_order_acq_rel) + 1;
 }
 
-/* Closes `s` and returns its class (s.on must be set). */
-inline int sc_close(ScTrack& t, ScStep& s) {
+/* Closes `s` and returns its class (s.on must be set). `waited`: the engine waited for the step's card work (it sampled a row); a
+ * prefill-carrying step that did not stays in pf_open (UNWAITED) until a waited step opened after it closes. */
+inline int sc_close(ScTrack& t, ScStep& s, bool waited = true) {
     const bool pf_moved = t.pf_epoch.load(std::memory_order_acquire) != s.pf_e0;
     const bool dec_moved = t.dec_epoch.load(std::memory_order_acquire) != s.dec_e0;
-    if (s.kind != 0) t.pf_open.fetch_sub(1, std::memory_order_acq_rel);
+    const int c = s.kind == 1 ? (int)kScMixed
+                : s.kind == 0 ? ((s.pf_busy0 || pf_moved) ? (int)kScDecPf : (int)kScDecClean)
+                              : ((s.dec_busy0 || dec_moved) ? (int)kScPfIn : (int)kScPfLone);
     if (s.kind != 2) t.dec_open.fetch_sub(1, std::memory_order_acq_rel);
+    if (s.kind != 0) {
+        if (waited) {
+            t.pf_open.fetch_sub(1, std::memory_order_acq_rel);
+        } else {   /* still on the card: stays in flight */
+            t.pf_unwaited.fetch_add(1, std::memory_order_acq_rel);
+            t.unwaited_seq.store(t.seq.load(std::memory_order_acquire), std::memory_order_release);
+        }
+    }
+    if (waited && s.open_seq > t.unwaited_seq.load(std::memory_order_acquire)) {
+        const int32_t u = t.pf_unwaited.exchange(0, std::memory_order_acq_rel);
+        if (u > 0) t.pf_open.fetch_sub(u, std::memory_order_acq_rel);
+    }
     s.on = false;
-    if (s.kind == 1) return kScMixed;
-    if (s.kind == 0) return (s.pf_busy0 || pf_moved) ? kScDecPf : kScDecClean;
-    return (s.dec_busy0 || dec_moved) ? kScPfIn : kScPfLone;
+    return c;
 }
 
 /* A step that never ran (its staging failed, a test that never finishes it): out of the in-flight counts, counted nowhere. */

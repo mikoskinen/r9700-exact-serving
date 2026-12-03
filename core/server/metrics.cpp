@@ -187,6 +187,9 @@ void Metrics::sample(const SchedMetrics& m) {
         c_sc_[c][6].advance_to((double)m.sc_xwait_ns[c] * 1e-9);
         c_sc_[c][7].advance_to((double)m.sc_held_ns[c] * 1e-9);
     }
+    c_sc_unw_[0].advance_to((double)m.sc_pf_unwaited);
+    c_sc_unw_[1].advance_to((double)m.sc_pf_unwaited_ns * 1e-9);
+    c_sc_unw_[2].advance_to((double)m.sc_pf_unwaited_rows);
     g_sc_on_.set((double)m.sc_on);
     c_prefill_tokens_.advance_to(m.prefill_tokens);
     c_decode_tokens_.advance_to(m.decode_tokens);
@@ -457,6 +460,14 @@ std::string Metrics::render() const {
                 const std::string doc = std::string(kHow[q]) + kWhat[c] + " (fn4 step_cls).";
                 w.counter(kQ[c][q], doc.c_str(), L, q == 1 || q >= 6 ? v : std::floor(v));
             }
+        /* the prefill passes the engine did not wait for (no sampled row): their card time lands in the steps after them (stepcls.h) */
+        w.counter("radiance:prefill_passes_unwaited_total", "Prefill-only steps that sampled no row (a prompt's piece before its last): "
+                  "the engine does not wait for them, their card time lands in the next steps (decode_pf) -- a subset of prefill_lone / "
+                  "prefill_in (fn4 step_cls).", L, c_sc_unw_[0].get());
+        w.counter("radiance:prefill_pass_seconds_unwaited_total", "Host seconds of the unwaited prefill passes (their card time is not "
+                  "in it) (fn4 step_cls).", L, c_sc_unw_[1].get());
+        w.counter("radiance:prefill_pass_rows_unwaited_total", "Prefill rows of the unwaited prefill passes (fn4 step_cls).", L,
+                  c_sc_unw_[2].get());
         w.gauge("radiance:step_class_on", "fn4 step_cls as the scheduler reads it: 1 = the step-class counters count.", L,
                 g_sc_on_.get());
     }

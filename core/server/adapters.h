@@ -176,6 +176,9 @@ inline SchedMetrics bridge_metrics(const rad::SchedMetrics& m) {
         o.sc_xwait_ns[c] = m.sc_xwait_ns[c];
         o.sc_held_ns[c] = m.sc_held_ns[c];
     }
+    o.sc_pf_unwaited = m.sc_pf_unwaited;
+    o.sc_pf_unwaited_ns = m.sc_pf_unwaited_ns;
+    o.sc_pf_unwaited_rows = m.sc_pf_unwaited_rows;
     o.sc_on = m.sc_on;
     return o;
 }

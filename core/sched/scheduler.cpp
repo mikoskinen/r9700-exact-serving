@@ -6445,8 +6445,17 @@ void Scheduler::step_finished() {
     const int64_t ns =
         std::chrono::duration_cast<std::chrono::nanoseconds>(step_end - step_start_).count();
     if (sc_cur_.on) {   /* AGX-CLEAN-1203: the step's class, its host time from its open (a piece issued ahead: its issue) */
-        const int c = sc_close(*sc_trk_, sc_cur_);
+        /* the engine waited for the card iff the step sampled a row (collect_step: no rows, no sync) */
+        bool waited = false;
+        for (const StepEntry& e : plan_.e)
+            if (e.produces_token) { waited = true; break; }
+        const int c = sc_close(*sc_trk_, sc_cur_, waited);
         const int64_t end_ns = (int64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(step_end.time_since_epoch()).count();
+        if (!waited && sc_cur_.kind == 2) {
+            ++m_.sc_pf_unwaited;
+            m_.sc_pf_unwaited_ns += std::max<int64_t>(0, end_ns - sc_cur_.t0_ns);
+            m_.sc_pf_unwaited_rows += sc_cur_.rows_pf;
+        }
         ++m_.sc_steps[c];
         m_.sc_ns[c] += std::max<int64_t>(0, end_ns - sc_cur_.t0_ns);
         m_.sc_rows_dec[c] += sc_cur_.rows_dec;

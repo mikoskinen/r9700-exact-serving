@@ -151,6 +151,7 @@ private:
      * prefill_in] x [steps, seconds, decode rows, prefill rows, decode sequences, tokens, cross-node wait s, held s], and the
      * switch as a gauge (render() names them). */
     Counter c_sc_[5][8];
+    Counter c_sc_unw_[3];   /* prefill passes that sampled no row: count, host seconds, rows */
     Gauge   g_sc_on_;
     /* Exact totals behind the rate gauges; see render(). */
     Counter c_prefill_tokens_, c_decode_tokens_, c_draft_tokens_, c_draft_accepted_;

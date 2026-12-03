@@ -20195,6 +20195,33 @@ TEST(agx_clean_1203_step_classes_on_the_tracker) {
         n_dirty += sc_close(u, b) != (int)kScPfLone;
     }
     CHECK_EQ(n_dirty, 0);
+    /* UNWAITED: a prefill step that sampled no row (the engine's collect does not wait) stays in flight after its close, until a step
+     * that waited and opened after it closes -- the decode turn after a prompt's non-last piece carries the piece's card time */
+    ScTrack w;
+    sc_open(w, b, 2, 0, 4096, 0, 2000);
+    CHECK_EQ(sc_close(w, b, /*waited=*/false), (int)kScPfLone);
+    CHECK_EQ(w.pf_open.load(), 1);                   /* still on the card */
+    sc_open(w, a, 0, 32, 0, 32, 2010);               /* the decode turn after it */
+    CHECK_EQ(sc_close(w, a, true), (int)kScDecPf);   /* its wait covered the piece */
+    CHECK_EQ(w.pf_open.load(), 0);                   /* released */
+    sc_open(w, a, 0, 32, 0, 32, 2020);
+    CHECK_EQ(sc_close(w, a, true), (int)kScDecClean);
+    /* a waited step opened BEFORE the unwaited one closed does not release it (another lane's, issued before it) */
+    sc_open(w, a, 0, 32, 0, 32, 2030);
+    sc_open(w, b, 2, 0, 4096, 0, 2031);
+    CHECK_EQ(sc_close(w, b, false), (int)kScPfIn);
+    CHECK_EQ(sc_close(w, a, true), (int)kScDecPf);
+    CHECK_EQ(w.pf_open.load(), 1);                   /* not released by it */
+    sc_open(w, c, 0, 32, 0, 32, 2040);
+    CHECK_EQ(sc_close(w, c, true), (int)kScDecPf);
+    CHECK_EQ(w.pf_open.load(), 0);
+    CHECK_EQ(w.pf_unwaited.load(), 0);
+    /* NEGATIVE CONTROL: the same piece WAITED leaves the decode turn after it clean */
+    ScTrack v;
+    sc_open(v, b, 2, 0, 4096, 0, 3000);
+    CHECK_EQ(sc_close(v, b, true), (int)kScPfLone);
+    sc_open(v, a, 0, 32, 0, 32, 3010);
+    CHECK_EQ(sc_close(v, a, true), (int)kScDecClean);
 }
 
 /* AGX-CLEAN-1203 in the scheduler: lever NCA's loop (the qnewc test's: step or promote, a newcomer arrives while the step is in
@@ -20218,6 +20245,8 @@ TEST(agx_clean_1203_step_classes_in_the_nca_loop_change_no_plan) {
         int64_t dec_steps = 0, mixed_steps = 0, pf_steps = 0, rows_dec = 0, rows_pf = 0, seqs_dec = 0;
         int64_t nca_in_dec = 0;     /* pieces issued ahead while a decode-carrying step was in flight */
         int64_t dec_with_nca = 0;   /* decode-only steps a piece was issued ahead inside */
+        int64_t dec_pf_want = 0;    /* decode-only steps with a piece inside or an UNWAITED piece still on the card at their open */
+        int64_t unwaited = 0;       /* prefill-only steps that sampled no row */
         int64_t issued = 0;
     };
     auto run = [&](int sw, int cls, int chunk) {
@@ -20239,24 +20268,35 @@ TEST(agx_clean_1203_step_classes_in_the_nca_loop_change_no_plan) {
             f.pc.attn_by[r->id] = 0;
             return f.add(std::move(r));
         };
-        /* one finished step's plan into the expected counts (and the plan list) */
+        /* one step's plan (current, i.e. opened) into the expected counts (and the plan list); `pending` = an unwaited prefill
+         * piece is still on the card (stepcls.h: until a step that waited, opened after it, closes) */
+        bool pending = false, waited = false, pf_only = false;
         auto note = [&](const StepPlan& p, bool* dec_only, int64_t* sdo) {
             std::vector<Rec> rs;
             int64_t rd = 0, rp = 0, sd = 0;
+            waited = false;
             for (const StepEntry& e : p.e) {
                 rs.push_back({ e.seq, e.is_prefill, e.ctx_len, e.n_tokens, e.ckpt_tok });
                 if (e.is_prefill) rp += e.n_tokens; else { rd += e.n_tokens; ++sd; }
+                waited = waited || e.produces_token;
             }
             o.steps.push_back(rs);
             *dec_only = rp == 0 && sd > 0;
             *sdo = sd;
-            o.dec_steps += *dec_only; o.mixed_steps += rp > 0 && sd > 0; o.pf_steps += rp > 0 && sd == 0;
+            pf_only = rp > 0 && sd == 0;
+            o.dec_steps += *dec_only; o.mixed_steps += rp > 0 && sd > 0; o.pf_steps += pf_only;
             o.rows_dec += rd; o.rows_pf += rp; o.seqs_dec += sd;
+            if (*dec_only && pending) ++o.dec_pf_want;   /* the card still runs an unwaited piece at its open */
+        };
+        /* the step noted last closes (step_finished): an unwaited piece stays pending, a waited step clears what was before it */
+        auto closed = [&]() {
+            if (pf_only && !waited) { ++o.unwaited; pending = true; }
+            else if (waited) pending = false;
         };
         bool dec_only = false;
         int64_t sd = 0;
         mk(100, 400, 30000);
-        for (int k = 0; k < 3 && f.sch.step(); ++k) { note(f.sch.plan(), &dec_only, &sd); f.commit_plain(); f.sch.step_finished(); }
+        for (int k = 0; k < 3 && f.sch.step(); ++k) { note(f.sch.plan(), &dec_only, &sd); f.commit_plain(); f.sch.step_finished(); closed(); }
         if (!f.sch.step()) return o;
         bool open = true;
         for (int k = 0; k < 48; ++k) {
@@ -20270,9 +20310,11 @@ TEST(agx_clean_1203_step_classes_in_the_nca_loop_change_no_plan) {
             if (nca) {
                 o.nca_in_dec += sd > 0;
                 o.dec_with_nca += dec_only;
+                if (dec_only && !pending) ++o.dec_pf_want;   /* a piece issued ahead inside it (counted once) */
             }
             f.commit_plain();
             f.sch.step_finished();
+            closed();
             if (nb) f.sch.promote_next();
             else if (!f.sch.step()) { open = false; break; }
         }
@@ -20281,6 +20323,7 @@ TEST(agx_clean_1203_step_classes_in_the_nca_loop_change_no_plan) {
             note(f.sch.plan(), &dec_only, &sd);
             f.commit_plain();
             f.sch.step_finished();
+            closed();
         }
         o.m = f.sch.metrics();
         o.issued = f.sch.newcomer_ahead_count(0);
@@ -20305,8 +20348,10 @@ TEST(agx_clean_1203_step_classes_in_the_nca_loop_change_no_plan) {
         CHECK_EQ(m.sc_steps[kScDecClean] + m.sc_steps[kScDecPf], on.dec_steps);
         CHECK_EQ(m.sc_steps[kScMixed], on.mixed_steps);
         CHECK_EQ(m.sc_steps[kScPfLone] + m.sc_steps[kScPfIn], on.pf_steps);
-        CHECK_EQ(m.sc_steps[kScDecPf], on.dec_with_nca);
+        CHECK_EQ(m.sc_steps[kScDecPf], on.dec_pf_want);   /* a piece issued ahead inside, or an unwaited piece still on the card */
         CHECK_EQ(m.sc_steps[kScPfIn], on.nca_in_dec);
+        CHECK_EQ(m.sc_pf_unwaited, on.unwaited);
+        CHECK(m.sc_pf_unwaited_rows > 0 || on.unwaited == 0);
         int64_t rd = 0, rp = 0, sd = 0;
         for (int c = 0; c < kScN; ++c) { rd += m.sc_rows_dec[c]; rp += m.sc_rows_pf[c]; sd += m.sc_seqs_dec[c]; }
         CHECK_EQ(rd, on.rows_dec);
@@ -20316,22 +20361,24 @@ TEST(agx_clean_1203_step_classes_in_the_nca_loop_change_no_plan) {
         int64_t all = 0;
         for (int c = 0; c < kScN; ++c) all += m.sc_ns[c];
         CHECK(all >= m.step_ns);               /* a piece issued ahead is timed from its issue (>= its own step time) */
+        if (chunk == 5) CHECK(on.unwaited >= 2);   /* lone pieces: the 700 / 900-token prompts' first pieces sample no row */
         if (sw == 3) {
             CHECK(on.issued >= 2);
-            CHECK(m.sc_steps[kScDecPf] >= 1);  /* pieces went ahead inside decode steps */
+            CHECK(on.dec_with_nca >= 1);       /* pieces went ahead inside decode steps */
+            CHECK(m.sc_steps[kScDecPf] >= on.dec_with_nca);
             CHECK(m.sc_steps[kScPfIn] >= 1);
             CHECK(m.sc_steps[kScDecClean] >= 10);
         } else {
-            CHECK_EQ(on.issued, (int64_t)0);   /* NEGATIVE CONTROL: no NCA, no prefill inside a decode step */
-            CHECK_EQ(m.sc_steps[kScDecPf], (int64_t)0);
+            CHECK_EQ(on.issued, (int64_t)0);   /* NEGATIVE CONTROL: no NCA, no prefill inside a decode step ... */
             CHECK_EQ(m.sc_steps[kScPfIn], (int64_t)0);
+            /* ... and every decode_pf step is one an unwaited piece was still on the card for */
             if (sw == 1) CHECK(m.sc_steps[kScPfLone] >= 2);
             if (sw == 0) CHECK(m.sc_steps[kScMixed] >= 2);   /* the newcomers' chunks rode the decode steps */
         }
-        fprintf(stderr, "    AGX-CLEAN step classes, sched_ahead_all %d: %zu steps; decode clean %lld / with a piece inside %lld, mixed %lld, "
-                "prefill lone %lld / inside a decode step %lld; pieces issued ahead %lld\n", sw, on.steps.size(),
-                (long long)m.sc_steps[kScDecClean], (long long)m.sc_steps[kScDecPf], (long long)m.sc_steps[kScMixed],
-                (long long)m.sc_steps[kScPfLone], (long long)m.sc_steps[kScPfIn], (long long)on.issued);
+        fprintf(stderr, "    AGX-CLEAN step classes, sched_ahead_all %d: %zu steps; decode clean %lld / with a piece inside or still on the "
+                "card %lld, mixed %lld, prefill lone %lld / inside a decode step %lld; pieces issued ahead %lld, unwaited %lld\n", sw,
+                on.steps.size(), (long long)m.sc_steps[kScDecClean], (long long)m.sc_steps[kScDecPf], (long long)m.sc_steps[kScMixed],
+                (long long)m.sc_steps[kScPfLone], (long long)m.sc_steps[kScPfIn], (long long)on.issued, (long long)on.unwaited);
     }
     CHECK(rad::fn4::request("step_cls", 2, &err) == false);   /* range 0..1 */
     CHECK(rad::fn4::request("step_cls", 1, &err));

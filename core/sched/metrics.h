@@ -69,6 +69,9 @@ struct SchedMetrics {
      * two-node pipeline leader's cross-node wait and held time of its lanes' steps (engine_lanes.cpp), 0 elsewhere. */
     int64_t sc_steps[5] = {}, sc_ns[5] = {}, sc_rows_dec[5] = {}, sc_rows_pf[5] = {}, sc_seqs_dec[5] = {}, sc_tok[5] = {};
     int64_t sc_xwait_ns[5] = {}, sc_held_ns[5] = {};
+    /* prefill-only steps that sampled no row (stepcls.h UNWAITED: their card time lands in the steps after them), a subset of
+     * [kScPfLone] / [kScPfIn]: count, host ns, prefill rows */
+    int64_t sc_pf_unwaited = 0, sc_pf_unwaited_ns = 0, sc_pf_unwaited_rows = 0;
     int32_t sc_on = 0;   /* live: fn4 step_cls as the scheduler last read it */
 
     /* Per KV group. `name` points into the Program, which outlives any scrape. */

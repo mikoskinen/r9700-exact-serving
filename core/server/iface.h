@@ -163,6 +163,7 @@ struct SchedMetrics {
      * leader's cross-node wait / held ns of its lanes' steps; sc_on = the switch now */
     int64_t sc_steps[5] = {}, sc_ns[5] = {}, sc_rows_dec[5] = {}, sc_rows_pf[5] = {}, sc_seqs_dec[5] = {}, sc_tok[5] = {};
     int64_t sc_xwait_ns[5] = {}, sc_held_ns[5] = {};
+    int64_t sc_pf_unwaited = 0, sc_pf_unwaited_ns = 0, sc_pf_unwaited_rows = 0;   /* prefill passes that sampled no row */
     int32_t sc_on = 0;
 };
 

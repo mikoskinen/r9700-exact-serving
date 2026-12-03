@@ -376,6 +376,9 @@ SchedMetrics LaneSet::observed_metrics() const {
             m.sc_xwait_ns[c] += o.sc_xwait_ns[c];
             m.sc_held_ns[c] += o.sc_held_ns[c];
         }
+        m.sc_pf_unwaited += o.sc_pf_unwaited;
+        m.sc_pf_unwaited_ns += o.sc_pf_unwaited_ns;
+        m.sc_pf_unwaited_rows += o.sc_pf_unwaited_rows;
         m.prompt_tokens += o.prompt_tokens;
         m.checkpoints_written += o.checkpoints_written;
         /* tp8 M56: the prefix cache's hits are counted by the lane that admitted the request (the cache's own
