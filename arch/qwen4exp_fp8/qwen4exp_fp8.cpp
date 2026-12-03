@@ -543,6 +543,7 @@ struct TipRank {
     int64_t   k = 0;
     bool      tried = false;
     bool      noted = false;
+    bool      noted1 = false;   /* lever TMG: a one-pass step's row, said once */
 };
 static TipRank g_tipr[MAX_RANKS];
 /* qfn-on-ds Qwen tp8 S7b (round 43; RADIANCE_PP_HEAD_SNAP=1 on the leader, core Engine::head_stage): the engine names "a chunk-end
@@ -558,8 +559,14 @@ static bool fn4_tip_env() {
     static const bool on = fn4_env_on("RADIANCE_FN4_TIP");
     return on;
 }
+/* lever TMG: `row` is a 64-aligned row inside a one-pass prefill step of one sequence (T <= the pass rows: not pipelined) */
+static bool tip_one_pass_row(const RadBatch* batch, const Model& m, int64_t row) {
+    const int64_t T = batch->n_tok, R = m.pass_rows;
+    return R > 0 && T <= R && row >= 64 && row < T && row % 64 == 0 && batch->n_seq == 1 &&
+           batch->phase == RAD_PHASE_PREFILL && batch->draft_pass == 0;
+}
 /* The step's TipStage, its bounds uploaded on the step's stream; false (and the step failed) where the row is not the start
- * of a piece of this pipelined step of one prefill sequence. */
+ * of a piece of this pipelined step of one prefill sequence (lever TMG: nor a 64-aligned row of a one-pass step). */
 static bool tip_stage_for(RadCtx* c, const RadBatch* batch, const Model& m, TipStage* out) {
     *out = TipStage{};
     const int rk = rad_rank(c);
@@ -569,8 +576,12 @@ static bool tip_stage_for(RadCtx* c, const RadBatch* batch, const Model& m, TipS
     /* lever TIF (Qwen loop round 23): also a 64-aligned row inside the step's LAST piece (the delta net's scan chunks and the
      * PLE's windows hand on there as at a piece start; the scheduler plans it under sched_tail_inner 3) */
     const bool tif_row = R > 0 && t.row % 64 == 0 && t.row > (T - 1) / R * R && T > R;
+    /* lever TMG (sched_tail_inner 5, qwen-port/prefill-1130 qnewc): a 64-aligned row of a ONE-PASS step (T <= R: step_serial /
+     * step_serial_sp) -- the delta net's and the PLE's state ops run [0, row) and [row, T) in two launches there, as in a
+     * piece, the scan's chunks 64 rows from each launch's start */
+    const bool one_row = tip_one_pass_row(batch, m, t.row);
     if (batch->n_seq != 1 || batch->phase != RAD_PHASE_PREFILL || batch->draft_pass != 0 || R <= 0 ||
-        (t.row % R != 0 && !tif_row) || t.row >= T || !t.stage) {
+        (t.row % R != 0 && !tif_row && !one_row) || t.row >= T || !t.stage) {
         char why[256];
         snprintf(why, sizeof why, "qwen4exp: lever TIP: a snapshot at row %lld of a %lld-row step (%lld sequences, phase %d) "
                                   "is neither the start of a piece nor a 64-aligned row of the last piece of a pipelined "
@@ -608,11 +619,17 @@ static bool tip_stage_for(RadCtx* c, const RadBatch* batch, const Model& m, TipS
     out->cu_in = cu_d + 3;
     out->stage = t.stage;
     out->u = t.u;
-    if (!t.noted && rk == 0) {
+    if (!t.noted && rk == 0 && !one_row) {
         t.noted = true;
         fprintf(stderr, "radiance: qwen4exp: lever TIP: a %lld-row prefill step takes its tail snapshot at its row %lld (the "
                         "start of its last piece) inside the step: the delta net and the PLE run their state ops in two "
                         "launches and stage the rows between them\n", (long long)T, (long long)t.row);
+    }
+    if (!t.noted1 && rk == 0 && one_row) {
+        t.noted1 = true;
+        fprintf(stderr, "radiance: qwen4exp: lever TMG: a %lld-row ONE-PASS prefill step takes its tail snapshot at its row %lld "
+                        "inside the step: the delta net and the PLE run their state ops in two launches and stage the rows "
+                        "between them\n", (long long)T, (long long)t.row);
     }
     return true;
 }
@@ -4429,6 +4446,10 @@ static bool mlp_passes_by_role(RadCtx* c, const MoeFP8& mlp, const RadBatch* bat
 static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_t* pcu, const PpPass& pp = PpPass{}) {
     const Geom& g = m.g;
     const int64_t T = batch->n_tok;
+    /* lever TMG: a one-pass step's tail snapshot inside it (g_tipr; none named: tipp null, today's calls) */
+    TipStage tip{};
+    if (!tip_stage_for(c, batch, m, &tip)) return;
+    const TipStage* tipp = tip.on() ? &tip : nullptr;
     /* Qwen tp8 S3a: the embedding, the PLE's ids and the stream's entry are the leader's head; the follower's stream is X1 */
     if (!pp.on || (m.pp_rank == 0 && pp.head)) {
     RAD_ISSUE(c, m.op_embed,
@@ -4441,7 +4462,7 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
     bt_pt(c, m, m.a_x.x, 0, T, "emb", -1);
     /* The PLE's hash, ahead of every layer: its host gather waits for it, and the layers issued
      * between the two keep the device busy while the host gathers (rad_block_ple.h). */
-    if (m.ple_layer >= 0) m.ple.ids(c, batch);
+    if (m.ple_layer >= 0) m.ple.ids(c, batch, tipp);
     m.enter.step(c, T);
     bt_pt(c, m, m.b_h, 0, T, "enter", -1);
     } else if (m.pp_rank == 1 && !(pp.seg_in ? pp_seg_io(c, m, pp.s0, false, T)      /* Qwen tp8 S6: boundary s0's restore */
@@ -4471,13 +4492,13 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         }
         const Layer& l = m.layers[(size_t)li];
         /* Before the attention connection reads the stream, which is where the reference puts it. */
-        if (li == m.ple_layer) { m.ple.step(c, batch); ss_ok = false; bt_pt(c, m, m.b_h, 0, T, "ple", (int)li); }
+        if (li == m.ple_layer) { m.ple.step(c, batch, tipp); ss_ok = false; bt_pt(c, m, m.b_h, 0, T, "ple", (int)li); }
         bi_read_pieces(c, m, l.hc_mix, T, ss_ok);
         bt_rd(c, m, 0, T, "rd_mix", (int)li, false);
         /* The indexer runs first, since the attention reads its selection. The block's input is
          * already normed and quantised by the connection (`ext_in`), so `w.h` is final. */
         if (l.full) { l.qsa.step(c, l.attn.w.h, batch, pcu); l.attn.step(c, batch); }
-        else        l.gdn.step(c, batch);
+        else        l.gdn.step(c, batch, true, nullptr, tipp);
         bt_blk(c, m, l, T, (int)li);
         /* fn4 tracer (13.11., 222): where the next write takes the all-reduce (four ranks, <= arw_rows rows: ar_hc_write) a_x.x
          * holds this rank's PARTIAL, else the reduced sum -- named apart ("blkp" / "moep") so an alone step and a wider one are
@@ -4643,6 +4664,10 @@ static void step_serial_sp(RadCtx* c, const RadBatch* batch, Model& m, const int
                            const PpPass& pp = PpPass{}) {
     const Geom& g = m.g;
     const int64_t T = batch->n_tok, D = g.n_embd, HN = m.hccfg.hc * g.n_embd;
+    /* lever TMG: a one-pass step's tail snapshot inside it (g_tipr; none named: tipp null, today's calls) */
+    TipStage tip{};
+    if (!tip_stage_for(c, batch, m, &tip)) return;
+    const TipStage* tipp = tip.on() ? &tip : nullptr;
     if (m.spser_noted != sp.nrun) {
         m.spser_noted = sp.nrun;
         if (g.rank == 0)
@@ -4687,7 +4712,7 @@ static void step_serial_sp(RadCtx* c, const RadBatch* batch, Model& m, const int
         RAD_ISSUE_N(c, m.sp_ag, T * D, brow_slice(m.a_x.x, 0, T, D), RAD_NONE);   /* after the AR every rank holds every row: a no-op copy */
     }
     wait1();
-    if (m.ple_layer >= 0) m.ple.ids(c, batch);
+    if (m.ple_layer >= 0) m.ple.ids(c, batch, tipp);
     m.enter.step(c, T);
     } else if (m.pp_rank == 1 && !(pp.seg_in ? pp_seg_io(c, m, pp.s0, false, T)      /* Qwen tp8 S6: boundary s0's restore */
                                              : pp_cross(c, m, pp, m.op_x1, RAD_PP_X1, T))) {
@@ -4851,7 +4876,7 @@ static void step_serial_sp(RadCtx* c, const RadBatch* batch, Model& m, const int
             codes(h0, sp.run[1].r0, sp.run[1].n);
         }
     } else {
-    if (m.ple_layer == l0) m.ple.step(c, batch);
+    if (m.ple_layer == l0) m.ple.step(c, batch, tipp);
     bi_read_pieces(c, m, m.layers[(size_t)l0].hc_mix, T, false);
     }
     /* the wide stream's runs gathered raw on every rank (exact): before the output mixer / the MTP head, and before a crossing
@@ -4882,7 +4907,7 @@ static void step_serial_sp(RadCtx* c, const RadBatch* batch, Model& m, const int
         }
         if (li < spl0) {
             if (l.full) { l.qsa.step(c, l.attn.w.h, batch, pcu); l.attn.step(c, batch, !l2); }
-            else        l.gdn.step(c, batch, !l2);
+            else        l.gdn.step(c, batch, !l2, nullptr, tipp);
             if (l2) ar_all();
             const bool ss_mix = l.hc_mix.write(c, T, 0, T);
             bt_pt(c, m, m.b_h, 0, T, "h_mix", (int)li);
@@ -4899,12 +4924,12 @@ static void step_serial_sp(RadCtx* c, const RadBatch* batch, Model& m, const int
             bool ss = l.hc_ffn.write(c, T, 0, T);
             if (l.proj.step(c, batch, 0, T)) ss = false;
             bt_pt(c, m, m.b_h, 0, T, "h_ffn", (int)li);
-            if (lnx == m.ple_layer) { m.ple.step(c, batch); ss = false; }
+            if (lnx == m.ple_layer) { m.ple.step(c, batch, tipp); ss = false; }
             bi_read_pieces(c, m, m.layers[(size_t)lnx].hc_mix, T, ss);   /* (li < the PLE's layer: lnx exists) */
             continue;
         }
         if (l.full) { l.qsa.step(c, l.attn.w.h, batch, pcu); l.attn.step(c, batch, false); }
-        else        l.gdn.step(c, batch, false);
+        else        l.gdn.step(c, batch, false, nullptr, tipp);
         conn(l.hc_mix, &l.hc_ffn, none, m.bt.on ? "h_mix" : nullptr, (int)li);
         if (!mlp_passes_by_role(c, l.mlp, batch, false)) {   /* IDEAS lever IRS bit 1 */
         for (int64_t r0 = 0; r0 < T; r0 += l.mlp.c.rows)
@@ -5037,7 +5062,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
     const int32_t* pcu = pipe_bounds(c, batch, m);
     qrd_prep(c, batch, m);
     SpSer sp;
-    if (g_tipr[rad_rank(c)].row > 0 && !pipelined(m, T)) {   /* lever TIP: only a pipelined step stages its rows */
+    /* lever TIP: only a pipelined step stages its rows -- lever TMG: or a one-pass step (step_serial / step_serial_sp) at a
+     * 64-aligned row, on one machine */
+    if (g_tipr[rad_rank(c)].row > 0 && !pipelined(m, T) && (pp.on || !tip_one_pass_row(batch, m, g_tipr[rad_rank(c)].row))) {
         rad_step_fail(c, "qwen4exp: lever TIP: a snapshot inside a step that is not pipelined (one pass or less, or the "
                          "pipelined form refused): its state rows would be the step end's");
         return;

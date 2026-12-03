@@ -801,9 +801,30 @@ public:
      * to AND INCLUDING 128 rows, so a lone 128-row resume step took them where the cold run's same rows, inside a wider
      * piece, took the tiled forms (F71: u7s1 t9's 128-row hit != cold, u14s0 t11's 142-row hit = cold). */
     static constexpr int32_t kTifStrictBit = 1 << 29;
+    /* qamd L1 lever LGF (sched_tail_inner 6 = 5 + this, latched with kTifBit): where lever G's fine tail of a pipelined last
+     * chunk falls in its FIRST piece (the last piece under tail_min_of rows), the tail is the last piece's start instead --
+     * lever TIP's piece-start snapshot inside the chunk (no cut, no extra piece) at a row every longer prompt lists as a
+     * resume point (resume_cold 2), where lever G's cut row (a first-piece row) is listed by no prompt (FX1: 30 follow-ups a
+     * prof2 resumed at the grid point, 2,128 rows each). cold_starts then lists a last piece's start only where it leaves the
+     * prompt more than tail_min_of rows (admit_one's F71 check would drop such a hit to no snapshot at all). */
+    static constexpr int32_t kLgfBit = 1 << 28;
+    /* qamd L1 lever TIF-lone (sched_tail_inner 7 = 6 + this, latched with kTifBit): a one-interval last chunk (a lone step:
+     * BI chunking 5) takes lever G's fine tail INSIDE it, staged by the plugin's one-pass TIP (lever TMG's form), and its
+     * fine rows leaving more than tail_min_of rows are resume points of every prompt whose own last chunk is that one-interval
+     * chunk -- a hit there runs [row, end) as one lone step inside the cold run's own one-pass step. A last piece that can
+     * ride BI5's decode turn (lever TLR) rides without that snapshot (a ride stages nothing; the chunk start's grid snapshot
+     * stays the tail), so the lever never turns a ride into a lone step. */
+    static constexpr int32_t kLoneBit = 1 << 27;
+    /* qamd L1 lever UPS (sched_tail_inner 8 = 7 + this, latched with kTifBit; BI chunking 5, one machine): the fine rows of a
+     * spanned chunk's FIRST piece are resume points too, where the resumed plan from the row to the span's end has every piece
+     * more than tail_min_of rows; the resumed step is today's off-grid step [row, span end) -- two pieces from the row, or one
+     * pass -- which crosses the cold run's piece boundary (the 'straddle' form: rows of a piece computed in a step piece of other
+     * bounds, the piece-shape premise above 128 rows; Q116 doubted it from code, the GO-L1U chains measure it). Its tail inside:
+     * the step's last piece (TIF) or any 64-aligned row of a one-pass step (TMG's one-pass TIP). */
+    static constexpr int32_t kUpsBit = 1 << 26;
     /* the fewest rows a TIF point leaves under the request's latched grid (kTailMinPiece, + 1 with kTifStrictBit) */
     static int64_t tail_min_of(int64_t fine) { return (fine & kTifStrictBit) ? kTailMinPiece + 1 : kTailMinPiece; }
-    static int64_t tail_grid_f(int64_t fine) { return fine & ~(int64_t)(kTifBit | kTifStrictBit); }
+    static int64_t tail_grid_f(int64_t fine) { return fine & ~(int64_t)(kTifBit | kTifStrictBit | kLgfBit | kLoneBit | kUpsBit); }
     /* The least recompute a snapshot at a shared head (CacheHit::branch_at) must save each later
      * request for the chunk split that takes it. */
     static constexpr int64_t kSharedHeadMin = 256;
@@ -1001,6 +1022,22 @@ private:
      * room of the step being planned, set around bi_chunk_plan / bypass_piece's plan_chunk; unbounded elsewhere, where
      * plan_chunk's own budget is the room). */
     int           tail_inner_sw_ = 0;
+    /* lever TMG (sched_tail_inner 5): a resumed follow-up's one-pass rest of its cold last piece takes its tail inside */
+    bool          tmg_inside(int64_t n_computed, int64_t n_target, int64_t tail, int64_t fine) const;
+    /* lever TIF-lone (sched_tail_inner 7, kLoneBit): a lone step of a one-interval last chunk (or the rest of one, resumed
+     * inside it) takes its fine tail inside; the TLR decision drops such a snapshot where the piece rides */
+    bool          lone_inside(int64_t n_computed, int64_t n_target, int64_t tail, int64_t fine) const;
+    /* lever UPS (sched_tail_inner 8, kUpsBit): a resumed one-pass step from a first-piece row across the cold piece boundary takes
+     * its tail inside (one-pass TIP); ups_listable: a first-piece row whose resumed plan to the span's end has no piece of
+     * tail_min_of rows or fewer */
+    bool          ups_inside(int64_t n_computed, int64_t n_target, int64_t tail, int64_t fine) const;
+    bool          ups_listable(const Request& r, int64_t p, int64_t end) const;
+    /* lever LGF / TIF-lone / UPS counts: [0] LGF tails planned at a last piece's start, [1] TIF-lone snapshots planned inside a
+     * lone step, [2] TIF-lone snapshots dropped for a ride, [3] last-piece starts cold_starts left out (LGF guard), [4] UPS
+     * straddle steps planned (a resumed step from a first-piece row across the cold piece boundary), [5] UPS inside snapshots,
+     * [6] first-piece rows cold_starts left out (a resumed piece of <= tail_min_of rows) */
+    mutable int64_t tfl_n_[7] = {};
+    int64_t       tfl_logged_ = 0;
     bool          tail_inner_ok_ = false;
     bool          tail_inner_pieces_ = false;   /* lever TIP: inside snapshots only at a piece start */
     int64_t       ti_limit_ = INT64_MAX;
@@ -1080,7 +1117,27 @@ private:
     std::function<int64_t()> srb_clock_;
     int64_t       srb_logged_ = 0;
     int           pcr_sel_ = 0;   /* qfn-on-ds lever PCR: RADIANCE_PC_KEEP / 4 (the publish trim's reserve; 0 = a quarter, today) */
-    void          srb_choose(bool admit_possible, int v, int32_t& lone_slot);
+    /* `ahead` (lever NCA): the choice step() makes once the step in flight has committed -- a running prompt whose LAST piece
+     * that step carries decodes by then and is no candidate (false = today's call, unchanged) */
+    void          srb_choose(bool admit_possible, int v, int32_t& lone_slot, bool ahead = false);
+    /* qfn-on-ds lever NCA (fn4 sched_ahead_all bit 2; qwen-port/prefill-1130 qnewc, HOST-CUTS-1130 item 3): under BI chunking 5
+     * a waiting newcomer's FIRST lone piece -- exactly the step step() plans for it once the step in flight has committed:
+     * the same SRB choice, the same admit_one, the same piece -- planned while that step runs and issued right behind it
+     * (step_next), so the cards do not wait for the commit, the drafter's tail and the admission walk (q5m1s: 14.4 ms p50 /
+     * 19.8 mean a new prompt, 887 a 20-min window). Declined (step() plans it after the commit, as today) wherever that
+     * step could plan otherwise or differently: a running prompt mid-prefill, the decode rows' turn next, a full engine, a
+     * preempted / kept / media / embedding request in front, another chunking or lane set, the co-batch hold, and -- unless
+     * bit 4 -- an admission that would evict from the prefix cache (the walk after the commit may not need to). Only WHEN
+     * the piece is issued changes. nca_ahead_locked() returns the batch (nullptr: declined, counted by reason). */
+    const RadBatch* nca_ahead_locked();
+    const RadBatch* nca_no(int why);
+    bool          nca_capable_ = false;   /* set by the engine: a step loop that can issue a prefill step ahead */
+    bool          nca_next_ = false;      /* plan_next_ is a newcomer's lone piece (promote_next / the engine read it) */
+    bool          nca_noevict_ = false;   /* pc_evict gives nothing back while a newcomer is admitted ahead (bit 4 unset) */
+    static constexpr int kNcaWhy = 9;
+    int64_t       nca_n_[kNcaWhy + 1] = {};   /* [0] issued, [1 + why] declined by reason (nca_no) */
+    int64_t       nca_evict_blocked_ = 0;     /* pc_evict calls nca_noevict_ refused (all time) */
+    int64_t       nca_logged_ = 0;
 public:
     void          set_srb_clock(std::function<int64_t()> now_us) { srb_clock_ = std::move(now_us); }
 private:
@@ -1132,8 +1189,19 @@ public:
     const int64_t* preempt_keep_counts() const { return pk_n_; }
     const int64_t* keep_reclaim_counts() const { return kr_n_; }
     int64_t ahead_all_count() const { return aha_n_; }
+    /* lever NCA: [0] newcomers' first pieces issued ahead, [1 + why] declined (scheduler.cpp kNca*) */
+    int64_t newcomer_ahead_count(int i) const { return i >= 0 && i <= kNcaWhy ? nca_n_[i] : 0; }
+    /* lever NCA: the engine's step loop issues a prefill step ahead (no pipeline link, lane set, block drafter, embedding
+     * program, scored-row harness); without it sched_ahead_all bit 2 acts as unset */
+    void    set_newcomer_ahead_capable(bool ok) { std::lock_guard<std::mutex> lk(mu_); nca_capable_ = ok; }
+    /* lever NCA: the step issued ahead (open until promote_next) is a newcomer's lone piece; plan_next() is its plan (the
+     * engine restores its prefix hit and clears its fresh states before releasing it, and lever TIP names its row from it) */
+    bool    next_is_newcomer() const { std::lock_guard<std::mutex> lk(mu_); return next_open_ && nca_next_; }
+    const StepPlan& plan_next() const { return plan_next_; }
     /* lever TLR: [0] last pieces that rode a BI5 decode turn, [1] last pieces a turn left to their lone step */
     int64_t tail_ride_count(int k) const { return k == 0 || k == 1 ? tlr_n_[k] : 0; }
+    /* levers LGF / TIF-lone (sched_tail_inner 6 / 7): Scheduler::tfl_n_ */
+    int64_t tail_lone_count(int k) const { return k >= 0 && k < 7 ? tfl_n_[k] : 0; }
     /* IDEAS lever KPC: 0 = BI5 decode turns deferred for a lone piece, 1 = turns taken under k >= 2 */
     int64_t kpiece_count(int i) const { return i >= 0 && i < 2 ? kpc_n_[i] : 0; }
     /* IDEAS lever VBA: 0 = steps allocated, 1 = drafts cut, 2 = steps left at two depths or more */
