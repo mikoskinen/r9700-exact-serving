@@ -715,4 +715,43 @@ TEST(lever_bksr_ranged_copies_give_the_blits_bytes_and_catch_the_mutations) {
     }
 }
 
+/* lever BKSR's launch split (qwen4-prelim-core-bksr, 04.12.2026; bks.h range_chunk): a list longer than KVBks::range_chunk() goes
+ * as several launches in list order on the rank's stream. Forced to 7 ranges a launch, the same random conversations give today's
+ * blits' bytes (every read equal to the reference's, every pool and host copy equal at the end), carry the same ranges in more
+ * launches of at most 7, and loads-before-write-backs is still caught. */
+TEST(lever_bksr_split_launches_give_the_blits_bytes) {
+    struct Chunk {
+        int64_t old;
+        explicit Chunk(int64_t c) : old(KVBks::range_chunk().load()) { KVBks::range_chunk().store(c); }
+        ~Chunk() { KVBks::range_chunk().store(old); }
+    };
+    int64_t whole = 0, split = 0, ranges = 0;
+    for (uint32_t seed = 1; seed <= 6; ++seed) {
+        Run r1, r2, r7;
+        { Mode md(1); r1 = drive(seed, 3000, 2048); }
+        { Mode md(2); r2 = drive(seed, 3000, 2048); }
+        { Mode md(2); Chunk ch(7); r7 = drive(seed, 3000, 2048); }
+        CHECK_EQ(r7.bad, (int64_t)0);
+        CHECK_EQ(r7.reads, r1.reads);
+        CHECK_EQ(r7.hash, r1.hash);
+        CHECK_EQ(r2.hash, r1.hash);
+        CHECK_EQ(r7.rng_ranges, r2.rng_ranges);
+        CHECK_EQ(r7.rng_issues, r2.rng_issues);
+        CHECK(r7.rng_dispatches * 7 >= r7.rng_ranges * RANKS);   /* at most 7 ranges a launch */
+        whole += r2.rng_dispatches; split += r7.rng_dispatches; ranges += r7.rng_ranges;
+    }
+    fprintf(stderr, "  6 seeds: %lld ranges a rank in %lld launches whole, %lld launches at 7 ranges a launch, every pool and "
+                    "host copy = the blits'\n", (long long)ranges, (long long)whole, (long long)split);
+    CHECK(split > whole);
+    {
+        Mode md(2);
+        Chunk ch(7);
+        Mut mu(4);
+        int64_t mb = 0;
+        for (uint32_t seed = 1; seed <= 8 && mb == 0; ++seed) mb += drive(seed, 3000, 2048).bad;
+        fprintf(stderr, "  split launches, mutation 4 (loads before write-backs): %lld bad\n", (long long)mb);
+        CHECK(mb > 0);
+    }
+}
+
 RAD_TEST_MAIN()

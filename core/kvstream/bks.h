@@ -109,6 +109,14 @@ public:
     void ranges(std::vector<RadCopyRange>* wb, std::vector<RadCopyRange>* ld, int64_t cut, int64_t* segs = nullptr) const;
     /* The form issue() takes: 1 = ranged (RADIANCE_FN4_BKS_RANGES=1 at start), 0 = today's blits. Tests store it. */
     static std::atomic<int>& ranged_form();
+    /* lever BKSR's launch split (qwen4-prelim-core-bksr, 04.12.2026): the most ranges ONE rad_memcpy_ranges_async carries. The copy
+     * kernel runs a 256-thread workgroup a range and an AQL dispatch counts its grid in 32-bit work-items, so one launch must stay
+     * under 2^32 / 256 = 16,777,216 ranges (a 1M session's scattered reload is ~2.9 M ranges a list; several in one build can pass
+     * it). A longer list goes as several launches of at most range_chunk() ranges, in list order, on the same stream: a list's
+     * ranges write disjoint bytes and read none of the bytes their own list writes, so any split gives the list's bytes (rule A).
+     * Default kRangeChunk; tests store a small value (a value above kRangeChunk is capped there). */
+    static constexpr int64_t kRangeChunk = (int64_t)1 << 23;
+    static std::atomic<int64_t>& range_chunk();
     /* Issue the queued copies on every rank's stream (two lists a rank, write-backs first), then clear the queue. RAD_OK with
      * nothing queued. */
     int issue();

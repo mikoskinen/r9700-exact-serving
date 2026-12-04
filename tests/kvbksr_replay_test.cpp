@@ -233,6 +233,7 @@ TEST(qwen4_bksr_replay_of_agentx_full_conversations_blits_vs_ranged_at_1m) {
     const int MUT = (int)envi("BKSR_MUT", 0);
     const bool EXPECT_DIFF = envi("BKSR_EXPECT_DIFF", 0) == 1;
     const uint32_t SEED = (uint32_t)envi("BKSR_SEED", 1);
+    const int64_t CHUNK = envi("BKSR_CHUNK", 0);   /* > 0: KVBks::range_chunk() forced (lever BKSR's launch split on the host) */
 
     /* the trace */
     std::vector<User> us;
@@ -260,6 +261,9 @@ TEST(qwen4_bksr_replay_of_agentx_full_conversations_blits_vs_ranged_at_1m) {
     REQUIRE(max_in + OUTCAP + 8 <= MAX_CTX);
 
     /* the two worlds: A today's blits, B lever BKSR */
+    const int64_t chunk_was = KVBks::range_chunk().load();
+    if (CHUNK > 0) KVBks::range_chunk().store(CHUNK);
+    const int64_t cmax = std::max<int64_t>(1, std::min<int64_t>(KVBks::range_chunk().load(), KVBks::kRangeChunk));
     kvstream_bks_test().store(BKS_TOK);
     kvstream_ctx_test().store(KVS_CTX);
     KVBks::test_mutation().store(0);
@@ -288,7 +292,7 @@ TEST(qwen4_bksr_replay_of_agentx_full_conversations_blits_vs_ranged_at_1m) {
     int64_t diff = 0, bad = 0, refused = 0, waits = 0, cache_evicts = 0, cold = 0, hits_tok = 0, finished = 0;
     int64_t builds = 0, copy_builds = 0, segs_total = 0, segs_max = 0, segs_10k = 0, segs_100k = 0, ld_blocks_max = 0;
     int64_t wb_checked = 0, ld_checked = 0, reads = 0, fullcmps = 0, steps = 0, max_ctx_seen = 0, max_running = 0;
-    int64_t rng_disp_prev = 0, disp_max = 0;
+    int64_t rng_disp_prev = 0, disp_max = 0, disp_bad = 0, split_builds = 0;
     double tA = 0, tB = 0, tAmax = 0, tBmax = 0;
     int64_t pinned_bound = 0;   /* the running set's worst case, blocks */
     std::vector<uint8_t> want((size_t)lbb);
@@ -463,6 +467,14 @@ TEST(qwen4_bksr_replay_of_agentx_full_conversations_blits_vs_ranged_at_1m) {
                 segs_100k += segs >= 100000 ? 1 : 0;
                 ld_blocks_max = std::max(ld_blocks_max, ld_blocks);
             }
+            int64_t want_disp = 0;   /* B's launches this build: every rank, each list in pieces of <= cmax ranges */
+            {
+                std::vector<RadCopyRange> rw, rl;
+                B.bks.ranges(&rw, &rl, 4096);
+                const int64_t per = ((int64_t)rw.size() + cmax - 1) / cmax + ((int64_t)rl.size() + cmax - 1) / cmax;
+                want_disp = per * RANKS;
+                if (per > 2) ++split_builds;
+            }
             {
                 KVBks::ranged_form().store(0);
                 double t0 = now_s();
@@ -479,6 +491,7 @@ TEST(qwen4_bksr_replay_of_agentx_full_conversations_blits_vs_ranged_at_1m) {
                 const int64_t d = B.bks.stats().rng_dispatches - rng_disp_prev;
                 rng_disp_prev = B.bks.stats().rng_dispatches;
                 disp_max = std::max(disp_max, d);
+                if (d != want_disp) ++disp_bad;
             }
             for (int r = 0; r < RANKS; ++r) {   /* every byte the copies wrote, A vs B (the host copy is shared: rank 0's) */
                 if (r == 0)
@@ -619,10 +632,12 @@ TEST(qwen4_bksr_replay_of_agentx_full_conversations_blits_vs_ranged_at_1m) {
                     "worst build = %.1f-%.1f s of stall, all builds %.0f-%.0f s\n",
             (long long)segs_total, (long long)copy_builds, (long long)segs_max, (long long)ld_blocks_max, (long long)segs_10k,
             (long long)segs_100k, segs_max * 20e-6, segs_max * 30e-6, segs_total * 20e-6, segs_total * 30e-6);
-    fprintf(stderr, "  lever BKSR (B): %lld ranged builds, %lld dispatches (%lld a rank a build at most), %lld ranges a rank "
-                    "(most %lld in one build), %.1f MiB a rank; A ranged builds %lld\n",
-            (long long)sb.rng_issues, (long long)sb.rng_dispatches, (long long)(disp_max / std::max(1, RANKS)),
-            (long long)sb.rng_ranges, (long long)sb.max_rng, (double)sb.rng_bytes / 1048576.0, (long long)sa.rng_issues);
+    fprintf(stderr, "  lever BKSR (B): %lld ranged builds, %lld dispatches (%lld a rank a build at most; launches of <= %lld "
+                    "ranges, %lld builds split past 2 a rank, %lld builds off the expected launch count), %lld ranges a rank (most "
+                    "%lld in one build), %.1f MiB a rank; A ranged builds %lld\n",
+            (long long)sb.rng_issues, (long long)sb.rng_dispatches, (long long)(disp_max / std::max(1, RANKS)), (long long)cmax,
+            (long long)split_builds, (long long)disp_bad, (long long)sb.rng_ranges, (long long)sb.max_rng,
+            (double)sb.rng_bytes / 1048576.0, (long long)sa.rng_issues);
     fprintf(stderr, "  host backend (not card time): copies A %.1f s (most %.2f s a build), B %.1f s (most %.2f s)\n", tA, tAmax,
             tB, tBmax);
     fprintf(stderr, "  rule A: plan hash A %016llx B %016llx; %lld written-back + %lld loaded blocks checked (every layer, every "
@@ -639,7 +654,8 @@ TEST(qwen4_bksr_replay_of_agentx_full_conversations_blits_vs_ranged_at_1m) {
         CHECK(sb.rng_issues > 0);
         CHECK_EQ(sb.rng_issues, sb.issues);   /* every build of B took the ranged form (no fall-back to blits) */
         CHECK_EQ(sa.rng_issues, (int64_t)0);
-        CHECK(disp_max <= 2 * RANKS);
+        CHECK_EQ(disp_bad, (int64_t)0);   /* every build: the launches the split gives, no more, no fewer */
+        if (CHUNK > 0) CHECK(split_builds > 0);
         CHECK(finished == n_req);
         CHECK(sa.loads > 0);
         CHECK(wb_checked > 0);
@@ -647,6 +663,7 @@ TEST(qwen4_bksr_replay_of_agentx_full_conversations_blits_vs_ranged_at_1m) {
     }
     kvstream_bks_test().store(-1);
     kvstream_ctx_test().store(-1);
+    KVBks::range_chunk().store(chunk_was);
 }
 
 RAD_TEST_MAIN()
