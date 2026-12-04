@@ -20,12 +20,15 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
 #include <vector>
 
 using namespace rad;
+
+#define MUST(x) do { if (!(x)) { fprintf(stderr, "MUST failed %s:%d: %s\n", __FILE__, __LINE__, #x); std::abort(); } } while (0)
 
 namespace {
 
@@ -89,6 +92,16 @@ struct Mut {
     ~Mut() { KVBks::test_mutation().store(0); }
 };
 
+/* lever BKSR (qamd-bksr): how run_copies() moves the builder's copies -- 0 the lists' segments by memmove (the model above),
+ * 1 KVBks::issue()'s blits on a host-backend stream a rank, 2 KVBks::issue()'s RANGED form (one rad_memcpy_ranges_async a list a
+ * rank) on those streams, 3 KVBks::ranges() by memmove with each list's ranges in a SHUFFLED order (the card kernel's workgroups
+ * are unordered). */
+int g_mode = 0;
+struct Mode {
+    explicit Mode(int m) { g_mode = m; KVBks::ranged_form().store(m == 2 ? 1 : 0); }
+    ~Mode() { g_mode = 0; KVBks::ranged_form().store(0); }
+};
+
 struct Rig {
     Config cfg;
     Pools pools;
@@ -98,6 +111,12 @@ struct Rig {
     int64_t n_ids = 0, n_slots = 0, lbb = 0;
     std::vector<std::vector<uint8_t>> dev_own, host_own;   /* rank 1's pool and host copy (rank 0's are the carve's) */
     std::vector<KVBksRank> io;
+    std::vector<RadStream> streams;   /* modes 1 / 2: a host-backend stream a rank */
+    std::mt19937 shuf{ 12345 };       /* mode 3's shuffle */
+    ~Rig() {
+        if (lever) bks.reset();       /* the ranged form's pinned buffers and events */
+        for (RadStream st : streams) if (st) rad_stream_destroy(st);
+    }
     std::vector<uint8_t> ref;   /* today: [NL][n_ids][lbb] */
 
     /* slots_tokens 0: the lever off (today's carve) */
@@ -141,6 +160,13 @@ struct Rig {
         }
         /* stale bytes in every slot (a slot handed out fresh holds whatever was there) */
         for (int64_t l = 0; l < NL; ++l) std::memset(r0.dev + l * r0.dev_layer_stride, 0x77, (size_t)(n_slots * lbb));
+        if (lever && (g_mode == 1 || g_mode == 2))
+            for (KVBksRank& x : io) {
+                RadStream st = nullptr;
+                RAD_TRY(rad_stream_create(&st, 0));
+                streams.push_back(st);
+                x.stream = st;
+            }
         if (lever) {
             RAD_TRY(bks.configure(G_BKEY, n_ids, n_slots, NL, lbb, BS));
             bks.set_ranks(io);
@@ -155,6 +181,27 @@ struct Rig {
     /* the builder's copies: write-backs then loads on every rank (mutation 4: loads first, as issue() would) */
     void run_copies() {
         if (!lever) return;
+        if (g_mode == 1 || g_mode == 2) {
+            MUST(bks.issue() == RAD_OK);
+            for (RadStream st : streams) MUST(rad_stream_sync(st) == RAD_OK);
+            return;
+        }
+        if (g_mode == 3) {
+            std::vector<RadCopyRange> rw, rl;
+            bks.ranges(&rw, &rl, 4096);
+            std::shuffle(rw.begin(), rw.end(), shuf);
+            std::shuffle(rl.begin(), rl.end(), shuf);
+            const bool lf = KVBks::test_mutation().load() == 4;
+            for (const KVBksRank& r : io)
+                for (int k = 0; k < 2; ++k) {
+                    const bool w = (k == 0) != lf;
+                    for (const RadCopyRange& x : w ? rw : rl)
+                        if (w) std::memmove(r.host + x.dst, r.dev + x.src, (size_t)x.bytes);
+                        else   std::memmove(r.dev + x.dst, r.host + x.src, (size_t)x.bytes);
+                }
+            bks.clear_queue();
+            return;
+        }
         std::vector<RadCopySeg> wb, ld;
         const bool loads_first = KVBks::test_mutation().load() == 4;
         for (const KVBksRank& r : io) {
@@ -190,6 +237,8 @@ struct Run {
     int64_t reads = 0, bad = 0, untranslated = 0, steps = 0, prefill = 0, decode = 0, verify = 0, rollbacks = 0;
     int64_t turns = 0, reactivated = 0, keeps = 0, rejoins = 0, evicted_convs = 0, refused = 0, finishes = 0;
     int64_t loads = 0, writebacks = 0, clean_ev = 0, evictions = 0;
+    int64_t rng_dispatches = 0, rng_ranges = 0, rng_issues = 0, segs = 0;
+    uint64_t hash = 0;   /* every rank's pool and host copy at the end (lever BKSR: one value across the copy modes) */
     std::string first_bad;
 };
 
@@ -438,6 +487,15 @@ Run drive(uint32_t seed, int64_t steps, int64_t slots_tokens) {
     if (g.lever) {
         const KVBks::Stats& s = g.bks.stats();
         R.loads = s.loads; R.writebacks = s.writebacks; R.clean_ev = s.clean_evictions; R.evictions = s.evictions;
+        R.rng_dispatches = s.rng_dispatches; R.rng_ranges = s.rng_ranges; R.rng_issues = s.rng_issues; R.segs = s.wb_segs + s.ld_segs;
+        uint64_t h = 1469598103934665603ull;
+        auto mix = [&h](const uint8_t* p, int64_t n) { for (int64_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; } };
+        for (const KVBksRank& r : g.io)
+            for (int l = 0; l < NL; ++l) {
+                mix(r.dev + l * r.dev_layer_stride, g.n_slots * g.lbb);
+                mix(r.host + l * r.host_layer_stride, g.n_ids * g.lbb);
+            }
+        R.hash = h;
     }
     return R;
 }
@@ -615,6 +673,44 @@ TEST(lever_bks_reads_today_s_bytes_under_random_conversations_and_catches_every_
         }
         fprintf(stderr, "  mutation %d (%s): %lld bad%s%s\n", m, name[m], (long long)mb,
                 first.first_bad.empty() ? "" : " -- first: ", first.first_bad.c_str());
+        CHECK(mb > 0);
+    }
+}
+
+/* lever BKSR (qamd-bksr): the builder's copies as ONE ranged copy a list a rank give, byte for byte, what today's blits give --
+ * the same random conversations through KVBks::issue() on host-backend streams in both forms (and the ranges by memmove in a
+ * shuffled order, the card kernel's unordered workgroups), every read equal to the reference's, and every rank's pool and host
+ * copy identical at the end in all four modes; the mutations stay caught in the ranged form. */
+TEST(lever_bksr_ranged_copies_give_the_blits_bytes_and_catch_the_mutations) {
+    int64_t reads = 0, dispatches = 0, ranges = 0, segs = 0, loads = 0;
+    for (uint32_t seed = 1; seed <= 6; ++seed) {
+        Run r[4];
+        for (int m = 0; m < 4; ++m) {
+            Mode md(m);
+            r[m] = drive(seed, 3000, 2048);
+            CHECK_EQ(r[m].bad, (int64_t)0);
+            CHECK_EQ(r[m].reads, r[0].reads);
+            CHECK_EQ(r[m].hash, r[0].hash);
+        }
+        CHECK(r[2].rng_issues > 0);
+        CHECK(r[2].rng_dispatches > 0);
+        CHECK_EQ(r[1].rng_issues, (int64_t)0);
+        CHECK_EQ(r[2].segs, r[1].segs);   /* the ranged line counts the segments the blits took */
+        reads += r[2].reads; dispatches += r[2].rng_dispatches; ranges += r[2].rng_ranges; segs += r[1].segs; loads += r[2].loads;
+    }
+    fprintf(stderr, "  6 seeds x 4 copy modes: %lld reads a mode, all equal; ranged form: %lld dispatches, %lld ranges where the blits "
+                    "took %lld segments, %lld blocks loaded back\n", (long long)reads, (long long)dispatches, (long long)ranges,
+            (long long)segs, (long long)loads);
+    CHECK(loads > 500);
+    CHECK(segs > dispatches);
+    const char* name[] = { "", "a load not queued", "a write-back not queued", "a pinned block also evictable",
+                           "loads before write-backs", "the clean mark kept across a free" };
+    for (int m = 1; m <= 5; ++m) {
+        Mode md(2);
+        Mut mu(m);
+        int64_t mb = 0;
+        for (uint32_t seed = 1; seed <= 8 && mb == 0; ++seed) mb += drive(seed, 3000, 2048).bad;
+        fprintf(stderr, "  ranged form, mutation %d (%s): %lld bad\n", m, name[m], (long long)mb);
         CHECK(mb > 0);
     }
 }

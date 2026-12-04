@@ -30,6 +30,20 @@
  * order before the pass), and no other block shares the slot while b is pinned. The pool's layer stride is n_slots blocks
  * (the binding's shape and stride follow the plan). Only the addresses differ.
  *
+ * Lever BKSR (RADIANCE_FN4_BKS_RANGES=1 at start, qamd-bksr 03.12.2026; off = today's blits): the SAME two lists as ONE ranged copy
+ * a list a rank (rad_memcpy_ranges_async: the card's copy kernel, one workgroup a range, the range list read from pinned host memory
+ * when the kernel runs). Today each (run, layer) is its own rad_memcpy_async blit on the compute stream, issued rank after rank before
+ * the build's upload: a returning session's prefix reloaded into scattered slots is ~10^5 blits (FX1F4 AgentX: 56,672 blocks in
+ * 108,290 segments held 21-32 decoding sequences 3.16 s; ~20-30 us a segment). The ranged form copies the same bytes to the same
+ * addresses (ranges = the runs of lists(), cut into pieces of <= 4 KiB, as offsets from the rank's two bases: every rank's layer
+ * strides are rank 0's), on the same stream, write-backs (one dispatch) before loads (one dispatch), so every pass that read an
+ * evicted slot still runs before its write-back is overwritten and every pass that reads a loaded slot after the load (rule A:
+ * only the copy's launch shape changes). Within one list no two ranges write the same bytes (a host row is written back once a
+ * build: a block loaded from its host copy is clean and never written back; a slot is loaded once a build: lists()'s "once a
+ * slot") and no range reads what its own list writes (write-backs read slots, write host rows; loads the reverse), so the kernel's
+ * unordered workgroups give the list-order result. The range lists live in two pinned buffers (double-buffered, an event a rank
+ * each): a buffer is refilled only after every rank passed the copies that read it.
+ *
  * Capacity: the pinned blocks never exceed n_slots: the manager's room (n_slots - pinned) bounds what ensure() hands out
  * (available_blocks), and adopt() / rejoin() refuse (RAD_E_FULL) a hit whose blocks would not fit, before any reference
  * moves; the scheduler then waits or re-plans as for a full pool. Size <tokens> above the running set's context. */
@@ -90,6 +104,11 @@ public:
     /* The copies queued since the last issue(), as one rank's two lists (write-backs, then the loads still current). Pure:
      * the queue is kept. */
     void lists(const KVBksRank& r, std::vector<RadCopySeg>* wb, std::vector<RadCopySeg>* ld) const;
+    /* lever BKSR: the queued copies as ranges of a rank's two bases (src / dst offsets from `dev` / `host`), the runs of lists()
+     * cut into pieces of at most `cut` bytes; *segs gets the segment count lists() would give a rank (runs x layers). Pure. */
+    void ranges(std::vector<RadCopyRange>* wb, std::vector<RadCopyRange>* ld, int64_t cut, int64_t* segs = nullptr) const;
+    /* The form issue() takes: 1 = ranged (RADIANCE_FN4_BKS_RANGES=1 at start), 0 = today's blits. Tests store it. */
+    static std::atomic<int>& ranged_form();
     /* Issue the queued copies on every rank's stream (two lists a rank, write-backs first), then clear the queue. RAD_OK with
      * nothing queued. */
     int issue();
@@ -101,6 +120,8 @@ public:
     struct Stats {
         int64_t pins = 0, fresh = 0, loads = 0, writebacks = 0, clean_evictions = 0, evictions = 0, frees = 0;
         int64_t issues = 0, wb_segs = 0, ld_segs = 0, max_wb = 0, max_ld = 0, max_pinned = 0, refused = 0, full = 0;
+        /* lever BKSR: ranged builds, dispatches (a list a rank), ranges (a rank), bytes (a rank), the most ranges in one build */
+        int64_t rng_issues = 0, rng_dispatches = 0, rng_ranges = 0, rng_bytes = 0, max_rng = 0;
     };
     const Stats& stats() const { return stats_; }
     void note_refused() { ++stats_.refused; }
@@ -134,6 +155,18 @@ private:
     /* issue()'s scratch */
     mutable std::vector<uint32_t> stamp_;
     mutable uint32_t cur_ = 0;
+    /* lever BKSR: the two pinned range buffers (each with an event a rank, pending until every rank passed its copies) */
+    struct RangeBuf {
+        RadCopyRange*         host = nullptr;
+        int64_t               cap = 0;
+        std::vector<RadEvent> ev;
+        bool                  pending = false;
+    };
+    RangeBuf rbuf_[2];
+    int      rbuf_cur_ = 0;
+    std::vector<RadCopyRange> rwb_, rld_;
+    int  issue_ranged();
+    void free_ranged();
 };
 
 /* The engine's one instance (null group = the lever is off). */

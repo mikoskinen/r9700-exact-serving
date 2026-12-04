@@ -61,6 +61,8 @@ struct SchedReq {
     /* Lever DST (sched_short_bypass): an admission on a held step turned this request away because its uncached rest is
      * longer than the bypass or not one alone piece; held steps do not ask it again (its next admission is an ordinary one). */
     bool     bypass_no = false;
+    bool    rwc_no = false;      /* qamd lever RWC: its ride was tried and the admission refused it (history > 0, not one piece,
+                                  * room, blocks): it takes its lone step, never a ride again */
     /* sched_bypass_total: the bypass took this request; it runs its alone plan piece by piece (Scheduler::bypass_piece),
      * held steps included, until its prompt is done. */
     bool     bypass_run = false;
@@ -1185,6 +1187,28 @@ private:
      * last pieces the turn saw but left to a lone step (over N rows, no room beside the decoders, blocks) ([1]) */
     int64_t       tlr_n_[2] = {0, 0};
     int64_t       tlr_logged_ = 0;
+    /* qamd lever RWC (fn4 sched_bi_rwc, 03.12.2026): the run's own ride model -- the lone-step fit L(rows) = a + b x rows
+     * (exponentially weighted least squares, decay kRwcDecay, over BI5 lone steps of a last piece) and, by the turn's
+     * decoders in buckets of 8 (1-8 .. 25-32), the EMAs of a ride step's wall time less L(rows) (x) and of a decode-only
+     * step's (d); elig = eligible turns a bucket (the probe clock). rwc_n_: [0] rides, [1] turns the model declined, [2]
+     * probes (the model's other branch, either way), [3] exploring rides, [4] exploring lone steps, [5] turns whose first
+     * waiting request was not eligible (not fresh, history > 0, not one alone piece, over N, no room, blocks, CST), [6] / [7]
+     * / [8] the model's L / X / D samples. */
+    struct RwcModel {
+        double  w = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+        int64_t nl = 0;
+        double  x[4] = {0, 0, 0, 0}, d[4] = {0, 0, 0, 0};
+        int64_t nx[4] = {0, 0, 0, 0}, nd[4] = {0, 0, 0, 0}, elig[4] = {0, 0, 0, 0};
+    };
+    RwcModel      rwc_{};
+    int64_t       rwc_n_[9] = {};
+    int64_t       rwc_logged_ = 0;
+    bool          rwc_admit_ = false;   /* admit_one: this attempt is RWC's (whole_max = N, own history 0 only) */
+    static int    rwc_bucket(int64_t n_dec) { return n_dec <= 8 ? 0 : n_dec <= 16 ? 1 : n_dec <= 24 ? 2 : 3; }
+    void          rwc_note_locked(int kind, int64_t rows, int64_t n_dec, double ms);
+    void          rwc_sample_locked(double ms);
+    void          rwc_log(int64_t n);
+    bool          rwc_head_ok(int64_t n, int64_t n_dec);
     bool          keep_possible();
     int           rejoin_kept(SchedReq& s);
     void          unkeep(SchedReq& s);
@@ -1204,6 +1228,17 @@ public:
     const StepPlan& plan_next() const { return plan_next_; }
     /* lever TLR: [0] last pieces that rode a BI5 decode turn, [1] last pieces a turn left to their lone step */
     int64_t tail_ride_count(int k) const { return k == 0 || k == 1 ? tlr_n_[k] : 0; }
+    /* qamd lever RWC: its counts (rwc_n_), the model (L(rows), < 0 unfitted; x / d of a bucket, < 0 unmeasured), the decision
+     * for a turn of n_dec decoders (1 ride, 2 exploring ride, 3 probe ride; 0 declined, 4 exploring lone step, 5 probe lone
+     * step -- it advances the bucket's probe clock), and for tests one sample (kind 0 lone step of a last piece, 1 ride step,
+     * 2 decode-only step; ms its wall time) or the plan in force classified as step_finished does */
+    int64_t rwc_count(int k) const { return k >= 0 && k < 9 ? rwc_n_[k] : 0; }
+    double  rwc_lone(double rows) const;
+    double  rwc_x(int b) const { return b >= 0 && b < 4 && rwc_.nx[b] > 0 ? rwc_.x[b] : -1.0; }
+    double  rwc_d(int b) const { return b >= 0 && b < 4 && rwc_.nd[b] > 0 ? rwc_.d[b] : -1.0; }
+    int     rwc_decide(int64_t n_dec);
+    void    rwc_note(int kind, int64_t rows, int64_t n_dec, double ms);
+    void    rwc_sample_now(double ms);
     /* levers LGF / TIF-lone (sched_tail_inner 6 / 7): Scheduler::tfl_n_ */
     int64_t tail_lone_count(int k) const { return k >= 0 && k < 7 ? tfl_n_[k] : 0; }
     /* IDEAS lever KPC: 0 = BI5 decode turns deferred for a lone piece, 1 = turns taken under k >= 2 */

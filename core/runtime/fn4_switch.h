@@ -1043,6 +1043,22 @@
  *                   decode rows are their decode rows (a MIXED step; on a streamed form with lever RIDE, RADIANCE_FN4_KVS_RIDE=1,
  *                   the riders stay on the ring -- without it the step stages every sequence). Non-last pieces never ride (FINDINGS
  *                   DEV answer 10:30: RIDE beside non-last pieces is not exact yet). 0 today, N = rows        RADIANCE_SCHED_BI_RIDE
+ *   sched_bi_rwc    scheduler (qamd lever RWC, 03.12.2026; GO-BISC's read: under chunking 6 a fresh newcomer's piece beside the
+ *                   decode rows cost 31.6 ms over its lone step, the c32 decode turn it saved ~45 ms + 3.3 ms of the first decode
+ *                   after a newcomer): under BI chunking 5, in the decode rows' turn where no running prompt rode (TLR), the
+ *                   queue's FIRST request rides the turn when it is FRESH (no output, not preempted / kept, no media / embed), its
+ *                   OWN HISTORY IS 0 (no prefix-cache hit: its rows start at position 0), its uncached rest is ONE piece of its
+ *                   alone plan (alone's span rule, the tail snapshot row: the DST bypass's whole-piece test) of at most N rows,
+ *                   it fits the step's shared budget beside the turn's decoders, its blocks come without another sequence's
+ *                   and, under lever CST, the turn's MTP history pass can stage every sequence with it (TLR's own tests) --
+ *                   AND the run's own ride model says riding is cheaper: X(b) < D(b) + 3.3 ms, X(b) = a ride step's wall time
+ *                   less the lone-step fit L(rows) = a + b x rows (BI5 lone steps of a last piece), D(b) = a decode-only step's
+ *                   wall time, both EMAs by the turn's decoders in buckets of 8 (step_finished feeds them). Until a bucket holds
+ *                   2 rides and the lone fit 4 steps it explores (rides while X is unknown, a lone step while L is); after that
+ *                   every 16th eligible turn takes the other branch (rwc_probe), so both stay measured. The rider is its alone
+ *                   piece and the decode rows are their decode rows (TLR / BI6's MIXED step: exact by batch invariance, rule B);
+ *                   which turn carries it follows the device's timing (as --prefill-interleave auto). RADIANCE_SCHED_RWC_MARGIN_US
+ *                   (default 3300) the margin at start. 0 today, N = rows                                 RADIANCE_SCHED_BI_RWC
  *   aql_waitk       core/device (Qwen loop round 64, lever WAITK in process = the DS line's tp8 loop W1s form of switch 106 in the
  *                   Qwen range): 0 an event / ride wait is its barrier-AND alone; 1 an event wait still pending at enqueue gets the
  *                   one-wave wait kernel (aql_blit.hip aql_wait_signal, an aside packet) ahead of its UNCHANGED barrier-AND; 2 = 1
@@ -1183,6 +1199,9 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
                                * server metrics -- 1 = every step is classified (decode clean / decode with a prefill pass inside /
                                * mixed / lone prefill / prefill inside a decode step) with its host time and rows; 0 = nothing counted
                                * (today). Metrics only: read by the scheduler, never by a plugin. Start env RADIANCE_FN4_STEP_CLS. */
+              kSchedBiRwc,    /* qamd lever RWC (03.12.2026, GO-BISC's read): the scheduler, a fresh prompt's one alone piece rides BI5's
+                               * decode turn where the run's own ride model says it is cheaper than the turn it saves; start env
+                               * RADIANCE_SCHED_BI_RWC */
               kSwitches };
 static constexpr int kQwenFirst = kNoRoute;
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
@@ -1210,6 +1229,8 @@ int  sched_bi_srpt();                         /* lever SRB (round 58): 0 off, 1 
 int  sched_ahead_all();                       /* lever AHA (round 59): bit 1 = a step that would leave a decoder out is planned in
                                                * full; lever NCA (qnewc): bit 2 = a newcomer's first piece issued ahead, bit 4 = + evict */
 int  sched_bi_ride();                         /* lever TLR (round 60): N > 0 = a prompt's last piece of at most N rows rides BI5's decode turn */
+int  sched_bi_rwc();                          /* qamd lever RWC: N > 0 = a fresh prompt (history 0) of at most N rows rides BI5's decode turn
+                                               * when the run's ride model says it is cheaper than that turn */
 int  aql_waitk();                             /* lever WAITK in process (round 64): 0 off, 1 event waits, 2 + ride waits; start = RADIANCE_AQL_WAITK */
 int  core_form();                             /* qwen-amd decode-fusion lane: the core's decode-step forms (bit 1 fix TC-a); 0 = today */
 int  step_cls();                              /* AGX-CLEAN-1203: the scheduler's step-class counters, 0 off (today) / 1 on */
