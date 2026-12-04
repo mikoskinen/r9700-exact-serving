@@ -130,7 +130,7 @@ int qwen_hi(int i) {
          : i == kFusForm ? 255          /* integration qamd-int1203 (03.12.2026; the word from the decode-fusion lane 840ec061): THIS LINE's bits = 2 lane L4 MWT, 8 L4 LMRB (libr4d), 16 L4 KVF pick (plugin), 32 lane L2 FWT (libr4d; moved from struct_form 32, which L4's DPE + EMBV keep); 0 = today. NOT the fus line's map (KVC 1, ARWS 2-3 / 16 / 64 / 128, GQRQ 32) */
          : i == kCoreForm ? 255         /* qwen-amd decode-fusion lane (02.12.2026): the core's decode-step forms, bit 1 fix TC-a; 0 = today */
          : i == kStructForm ? 255       /* qwen-amd CORUN-STRUCT lane (01.12.2026): the Qwen plugin's prefill step structure, bit 1 lever PR, 2 (with 1) lever TBO; 0 = today */
-         : i == kMtpFlat ? 3   /* bit 1 the flat pre-fc norm (MTP-FLAT); bit 2 qwen4-g3 lever MIS: vLLM's MTP iteration rule (the plugin's) */
+         : i == kMtpFlat ? 15  /* bit 1 the flat pre-fc norm (MTP-FLAT); bit 2 qwen4-g3 lever MIS: vLLM's MTP iteration rule; bits 4 / 8 the qwen4-mtpd diagnostics MDN / MTPDBG (the plugin's) */
          : i == kMtpDec ? 31   /* levers MTD / MTE / W2K / W2N (Qwen loop rounds 45 / 47 / 49): the MTP draft passes' decode forms, bit 1 the EXL3 chain, bit 2 the bi_dec reads (the plugins), bit 4 mtp_enter's split-K form, bit 8 the w2a8 draft head at sk 4 / nt 0, bit 16 with 8: at sk 4 / nt 1 (libr4d) */
          : 1;   /* exl3_drz 4..7: DRZ's reading values (exl3r4d accepts 0, 1, 4..7; F43); rg_tail 0..4095: rows + 256 x lever
                     RGU's form (libr4d refuses a row field above 128 and KU code 3, Qwen loop round 36) */
