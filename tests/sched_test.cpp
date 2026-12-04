@@ -2265,6 +2265,173 @@ TEST(qamd_l84_a_lone_prompt_takes_the_lone_span_from_the_grid_everything_else_th
     CHECK_EQ(s3.c[0] + s8.c[0], (int64_t)0);
 }
 
+/* QC3 (04.12.2026, the QC3 served candidate: levers L84 + RWF in ONE core, qamd-qc3-core): fn4 sched_lone_span S and fn4 sched_bi_rwf
+ * M in one start, under the served scheduling words (BI chunking 5, SRB 20000, TLR 1536). L84 takes the lone span only for a prompt
+ * running ALONE (no decode row, nobody waiting); RWF rides only beside >= M decoders. Here interval 256, the start's span 2 (grid 512
+ * from 256), max_tok 1024 (four intervals: the 8192 / 2 start's analog; run alone with RADIANCE_SCHED_SHARED_TOK=256 for the served
+ * shared budget, the full run takes the computed one), arms (S, M) = (0, 0) (4, 0) (0, 17) (4, 17), the same events in every arm:
+ *   phase 1 an idle engine's one prompt P1 (2,900 rows, 2 tokens) -- alone: S 4 takes 1,024-row chunks grid to grid;
+ *   phase 2 twenty decoders (16 rows, ignore_eos) ramp up, then ONE fresh newcomer N1 (200 rows): at M 17 it rides the decode rows'
+ *           step (its alone piece [0, 200), all twenty decoders beside it), at M 0 it takes its lone step;
+ *   phase 3 a long prompt P3 (2,900 rows) arrives beside the twenty decoders: every piece at the start's span (<= 512 rows), RWF
+ *           never takes it (over the rows cap, not one piece), no lone-span step.
+ * CHECKS: (1) engagement -- lone-span steps only at S 4 and only in phase 1, RWF rides only at M 17; (2) phase 1, S 4 vs S 0: every
+ * chunk end a start-span chunk end, the snapshot rows a subset with the same last row, >= one 1,024-row chunk (rule A's plan side);
+ * M 17 vs M 0 at the same S: phase 1's plans identical; (3) phases 2-3 (from the decoders' arrival), S 4 vs S 0 at the same M: every
+ * step's plan identical, the same RWF counts; (4) N1 at M 17 rides at once with its alone piece, at M 0 takes a lone step; (5) P3's
+ * pieces <= 512 rows in every arm. */
+TEST(qamd_qc3_lone_span_and_rwf_in_one_start) {
+    std::string err;
+    int da[rad::fn4::kSwitches];
+    auto setsw = [&](const char* n, int v) {
+        CHECK(rad::fn4::request(n, v, &err));
+        rad::fn4::apply_pending(0, da);
+    };
+    const int nlong = 2900, ndec = 20, nnew = 200, M = 17;
+    using Step = std::vector<std::array<int64_t, 5>>;   /* (seq, position, rows, prefill, snapshot row) */
+    struct Out {
+        std::vector<Step> p1, rest;                      /* phase 1's steps; phases 2-3 from the decoders' arrival */
+        std::vector<int32_t> s, n, ck;                   /* P1's pieces: position, rows, snapshot row (absolute, -1 none) */
+        std::vector<int32_t> p3n;                        /* P3's piece rows */
+        int64_t lone1 = 0, lone_all = 0, rwf[7] = {};
+        int n1_ride = -1, n1_lone = -1, n1_rows = -1, n1_pos = -1, n1_beside = -1, ramp_clean = 0, p3_steps = 0;
+        bool p1_done = false, p3_done = false;
+    };
+    auto distinct = [&](Fixture& f, int n, int max_tokens, int base, bool eos_off) {
+        auto r = f.request(n, max_tokens);
+        for (int i = 0; i < n; ++i) r->prompt[(size_t)i] = base + i;
+        r->ignore_eos = eos_off;
+        return r;
+    };
+    auto snap = [](const StepPlan& p) {
+        Step st;
+        for (const StepEntry& e : p.e) st.push_back({ (int64_t)e.seq, e.ctx_len, e.n_tokens, e.is_prefill ? 1 : 0, e.ckpt_tok });
+        return st;
+    };
+    auto run = [&](int S, int m) -> Out {
+        setsw("sched_bi_chunk", 5);
+        setsw("sched_bi_srpt", 20000);
+        setsw("sched_bi_ride", 1536);
+        setsw("sched_lone_span", S);
+        setsw("sched_bi_rwf", m);
+        CHECK_EQ(rad::fn4::sched_lone_span(), S);
+        CHECK_EQ(rad::fn4::sched_bi_rwf(), m);
+        Out o;
+        Fixture f;
+        f.build(4096, 64, 1024);          /* interval 256, budget 1024 = four intervals */
+        f.cfg.prefill_span = 2;
+        f.cfg.prefix_exact = true;
+        CHECK_OK(f.start());
+        f.sch.set_tail_inner_capable(true);
+        f.sch.set_tail_inner_pieces(true);
+        /* phase 1: P1 alone on an idle engine, until the engine is idle again (P1 done) */
+        const uint64_t p1 = f.add(distinct(f, nlong, 2, 30000, false));
+        CHECK(p1 != 0);
+        for (int k = 0; k < 60; ++k) {
+            if (!f.sch.step()) { o.p1_done = true; break; }
+            o.p1.push_back(snap(f.sch.plan()));
+            for (const StepEntry& e : f.sch.plan().e)
+                if (e.seq == p1 && e.is_prefill) {
+                    o.s.push_back(e.ctx_len); o.n.push_back(e.n_tokens); o.ck.push_back(e.ckpt_tok >= 0 ? e.ctx_len + e.ckpt_tok + 1 : -1);
+                }
+            f.commit_plain();
+        }
+        o.lone1 = f.sch.lone_span_count(0);
+        /* phase 2: twenty decoders ramp up (two decode-only steps of all twenty), then N1 */
+        std::vector<uint64_t> ds;
+        for (int i = 0; i < ndec; ++i) ds.push_back(f.add(distinct(f, 16, 600, 40000 + 100 * i, true)));
+        uint64_t n1 = 0, p3 = 0;
+        int k_n1 = -1, k_p3 = -1;
+        for (int k = 0; k < 400; ++k) {
+            if (n1 == 0 && o.ramp_clean >= 2) { n1 = f.add(distinct(f, nnew, 2, 50000, false)); k_n1 = k; }
+            if (n1 != 0 && p3 == 0 && k >= k_n1 + 12) { p3 = f.add(distinct(f, nlong, 2, 60000, false)); k_p3 = k; }
+            if (!f.sch.step()) break;
+            const StepPlan& p = f.sch.plan();
+            o.rest.push_back(snap(p));
+            int ndc = 0;
+            bool pf = false;
+            for (const StepEntry& e : p.e) { if (!e.is_prefill) ++ndc; else pf = true; }
+            if (n1 == 0) o.ramp_clean = !pf && ndc == ndec ? o.ramp_clean + 1 : 0;
+            for (const StepEntry& e : p.e) {
+                if (n1 != 0 && e.seq == n1 && e.is_prefill && o.n1_pos < 0) {
+                    o.n1_pos = e.ctx_len; o.n1_rows = e.n_tokens; o.n1_beside = ndc;
+                    if (ndc > 0) o.n1_ride = k - k_n1; else o.n1_lone = k - k_n1;
+                }
+                if (p3 != 0 && e.seq == p3 && e.is_prefill) {
+                    o.p3n.push_back(e.n_tokens);
+                    if (e.ctx_len + e.n_tokens >= nlong) o.p3_done = true;
+                }
+            }
+            if (p3 != 0 && !o.p3_done) ++o.p3_steps;
+            f.commit_plain();
+            if (o.p3_done && k > k_p3 + 4) break;
+        }
+        o.lone_all = f.sch.lone_span_count(0);
+        for (int i = 0; i < 7; ++i) o.rwf[i] = f.sch.rwf_count(i);
+        setsw("sched_bi_rwf", 0);
+        setsw("sched_lone_span", 0);
+        setsw("sched_bi_ride", 0);
+        setsw("sched_bi_srpt", 0);
+        setsw("sched_bi_chunk", 0);
+        rad::fn4::apply_pending(1, da);
+        return o;
+    };
+    auto ends = [](const Out& o) { std::vector<int32_t> v; for (size_t i = 0; i < o.s.size(); ++i) v.push_back(o.s[i] + o.n[i]); return v; };
+    auto subset = [](const std::vector<int32_t>& x, const std::vector<int32_t>& y) {
+        for (int32_t v : x) if (v >= 0 && std::find(y.begin(), y.end(), v) == y.end()) return false;
+        return true;
+    };
+    auto last_ck = [](const Out& o) { int32_t v = -1; for (int32_t c : o.ck) if (c >= 0) v = c; return v; };
+    const Out a00 = run(0, 0), a40 = run(4, 0), a0m = run(0, M), a4m = run(4, M);
+    for (const Out* o : { &a00, &a40, &a0m, &a4m }) {
+        CHECK(o->p1_done);
+        REQUIRE(!o->s.empty());
+        CHECK_EQ(ends(*o).back(), nlong);
+        CHECK_EQ(o->ramp_clean, 2);
+        CHECK(o->n1_pos == 0);                                /* N1 from position 0, its whole prompt in one piece */
+        CHECK_EQ(o->n1_rows, nnew);
+        CHECK(o->p3_done);
+        REQUIRE(!o->p3n.empty());
+        for (int32_t r : o->p3n) CHECK(r <= 512);             /* (5) beside decoders: the start's span */
+        CHECK_EQ(o->lone_all, o->lone1);                      /* (1) no lone-span step after phase 1 */
+    }
+    /* (1) engagement */
+    CHECK_EQ(a00.lone1, (int64_t)0);
+    CHECK_EQ(a0m.lone1, (int64_t)0);
+    CHECK(a40.lone1 >= 1);
+    CHECK(a4m.lone1 >= 1);
+    CHECK_EQ(a00.rwf[0], (int64_t)0);
+    CHECK_EQ(a40.rwf[0], (int64_t)0);
+    CHECK(a0m.rwf[0] >= 1);
+    CHECK(a4m.rwf[0] >= 1);
+    /* (2) phase 1 */
+    for (const Out* on : { &a40, &a4m }) {
+        const Out& off = on == &a40 ? a00 : a0m;
+        int big = 0;
+        for (size_t i = 0; i < on->n.size(); ++i)
+            if (on->n[i] == 1024) { ++big; CHECK_EQ((on->s[i] - 256) % 512, 0); CHECK_EQ((on->s[i] + 1024 - 256) % 512, 0); }
+        CHECK(big >= 1);
+        CHECK(on->s.size() < off.s.size());
+        CHECK(subset(ends(*on), ends(off)));
+        CHECK(subset(on->ck, off.ck));
+        CHECK_EQ(last_ck(*on), last_ck(off));
+    }
+    CHECK(a0m.p1 == a00.p1);                                  /* RWF never engages without decoders */
+    CHECK(a4m.p1 == a40.p1);
+    /* (3) phases 2-3: the lone span changes nothing beside decoders */
+    CHECK(a40.rest == a00.rest);
+    CHECK(a4m.rest == a0m.rest);
+    for (int i = 0; i < 7; ++i) { CHECK_EQ(a40.rwf[i], a00.rwf[i]); CHECK_EQ(a4m.rwf[i], a0m.rwf[i]); }
+    /* (4) N1 */
+    for (const Out* o : { &a0m, &a4m }) { CHECK_EQ(o->n1_ride, 0); CHECK_EQ(o->n1_beside, ndec); }
+    for (const Out* o : { &a00, &a40 }) { CHECK(o->n1_lone >= 0); CHECK_EQ(o->n1_ride, -1); }
+    std::printf("QC3-L84-RWF: P1 pieces S0 %zu / S4 %zu (lone-span steps %lld), N1 at M %d: ride at +%d beside %d, at M 0: lone at +%d; "
+                "P3 pieces %zu (max %d rows) beside %d decoders; RWF rides %lld / %lld; phases 2-3 %zu steps, S 4 = S 0: %s / %s\n",
+                a00.s.size(), a40.s.size(), (long long)a40.lone1, M, a0m.n1_ride, a0m.n1_beside, a00.n1_lone, a00.p3n.size(),
+                *std::max_element(a00.p3n.begin(), a00.p3n.end()), ndec, (long long)a0m.rwf[0], (long long)a4m.rwf[0], a00.rest.size(),
+                a40.rest == a00.rest ? "yes" : "NO", a4m.rest == a0m.rest ? "yes" : "NO");
+}
+
 /* Qwen loop round 75 (FINDINGS DEV note 07:54, the arms of DEV ASK 07:29): fn4 sched_interleave N under BI chunking 5 -- how many
  * decode-only steps separate two pieces of a prompt that spans pieces while another sequence decodes. BI5 already gives the decode
  * rows ONE turn after every lone piece (its turn holds prefill). Read by code (scheduler.cpp: the hold is armed after a non-last
