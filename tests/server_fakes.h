@@ -132,6 +132,12 @@ struct FakeChatTemplate : IChatTemplate {
             if (why) *why = "the template does not take " + refuse_kwarg;
             return RAD_E_UNSUPPORTED;
         }
+        /* qwen4-prelim: one that raises on thinking off beside any effort, as Qwen 4's does. */
+        if (refuse_off_with_effort && !opt.enable_thinking && opt.template_kwargs.count("reasoning_effort")) {
+            if (why) *why = "Jinja Exception: Conflicting thinking settings: enable_thinking=false with reasoning_effort=" +
+                            opt.template_kwargs.at("reasoning_effort");
+            return RAD_E_UNSUPPORTED;
+        }
         /* And one with a set of its own, as Qwen3.8's xhigh|medium|low. */
         if (!efforts.empty() && opt.template_kwargs.count("reasoning_effort")) {
             const std::string& v = opt.template_kwargs.at("reasoning_effort");
@@ -204,6 +210,7 @@ struct FakeChatTemplate : IChatTemplate {
     std::shared_ptr<IReplyParser> real_parser;
     std::string refusal;
     std::string refuse_kwarg;
+    bool        refuse_off_with_effort = false;   /* qwen4-prelim: Qwen 4's thinking-off conflict */
     std::vector<std::string> efforts;   /* JSON text, as the template context carries them */
     /* The effort a render naming none is written as, as Qwen3.8's template writes xhigh. */
     std::string default_effort;

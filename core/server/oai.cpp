@@ -1175,13 +1175,21 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
     if (auto m = lim.reasoning_effort_map.find(effort);
         !effort.empty() && m != lim.reasoning_effort_map.end())
         effort = m->second;
+    /* qwen4-prelim (04.12.2026): a template that raises on thinking off beside a level (Qwen 4:
+     * enable_thinking=false with any reasoning_effort but "off"; found at startup,
+     * OaiLimits::effort_default_drops_when_off) gets no deployment level on a request that turns
+     * thinking off and names no effort of its own. Such a request could only conflict through a
+     * default: --reasoning-effort below, or reasoning_effort in --chat-template-kwargs, erased
+     * here. Other templates keep the default and render as before. */
+    const bool drop_level = lim.effort_default_drops_when_off && !says.effort && !opt->enable_thinking;
+    if (drop_level) opt->template_kwargs.erase("reasoning_effort");
     /* The deployment's default, where the request is silent. "none" and "minimal" act as an
      * enable_thinking default, dropped by any word about thinking; a level is an effort default,
      * dropped by an effort. */
     if (effort.empty()) {
         const std::string& def = lim.default_reasoning_effort;
         const bool off = def == "none" || def == "minimal" || def == "off";
-        if (off ? !says.thinking : !says.effort) effort = def;
+        if (off ? !says.thinking : (!says.effort && !drop_level)) effort = def;
     }
     /* qwen4-prelim (03.12.2026): Qwen 4's template names its thinking-off level "off" (levels
      * xhigh / high / low / off) and raises on enable_thinking=true with reasoning_effort=off, which

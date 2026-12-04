@@ -212,6 +212,12 @@ struct OaiLimits {
      * template sees it, e.g. OpenAI's "high" to a template's "xhigh". */
     std::map<std::string, std::string> reasoning_effort_map;
 
+    /* qwen4-prelim (04.12.2026): the template refuses thinking off beside the deployment's level
+     * default (Qwen 4 raises on enable_thinking=false with reasoning_effort other than "off"),
+     * found at startup (Server::probe_effort_thinking_off). A request that turns thinking off and
+     * names no effort then gets no level default. False keeps every other template's render. */
+    bool effort_default_drops_when_off = false;
+
     /* A startup probe, not a request: the template's refusal is the expected answer and is not
      * logged (ChatRenderOptions::quiet). */
     bool        probe = false;

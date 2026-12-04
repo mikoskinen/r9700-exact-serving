@@ -545,8 +545,10 @@ TEST(a_refused_effort_comes_back_in_the_templates_own_words) {
 
 /* ================================================================== Qwen 4 (qwen4-prelim, 03.12.2026)
  *
- * qwen4/chat_template.jinja is llama.cpp 33626's models/templates/Qwen4-35B-A3B.jinja (the release's own
- * template is not public yet). Against Qwen 3.8 it differs where the reply parser looks: the reasoning
+ * qwen4/chat_template.jinja is the release's own (Qwen/Qwen4-35B-A3B tokenizer-compat/chat_template.jinja,
+ * 04.12.2026, byte for byte: CRLF line ends). Against llama.cpp 33626's copy, which these cases were first
+ * written on, only the assistant turn's generation block starts later (the prefilled <think> stays outside
+ * the loss mask): the rendered text is the same. Against Qwen 3.8 it differs where the reply parser looks: the reasoning
  * block is compact ("<think>" + reasoning + "</think>" + content, no newlines), the system turn always
  * states "Reasoning effort is set to <effort>." (xhigh / high / low / off, default high), thinking off
  * renders an empty "<think></think>", and a tool result is its own "<|im_start|>tool" turn. The calls
@@ -592,6 +594,14 @@ TEST(qwen4s_template_renders_its_effort_line_and_a_compact_reasoning_opener) {
     ChatPrompt bad;
     CHECK(render_q4(&bad, q4_user(), true, "off") < 0);
     CHECK(!bad.error.empty());
+    /* So is thinking off beside any level (04.12.2026): under a --reasoning-effort level default a
+     * request sending chat_template_kwargs enable_thinking=false would 400, which the server's
+     * startup probe finds (Server::probe_effort_thinking_off) and answers by dropping the default. */
+    for (const char* e : { "high", "low", "xhigh" }) {
+        ChatPrompt pair;
+        CHECK(render_q4(&pair, q4_user(), false, e) < 0);
+        CHECK(pair.error.find("Conflicting thinking settings") != std::string::npos);
+    }
 }
 
 TEST(qwen4s_template_renders_a_tool_result_as_its_own_turn) {

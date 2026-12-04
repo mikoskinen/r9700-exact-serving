@@ -1091,6 +1091,98 @@ TEST(a_request_that_says_anything_about_thinking_replaces_the_deployments_defaul
     CHECK_EQ(f.tmpl.last_opt.template_kwargs.at("reasoning_effort"), std::string("\"xhigh\""));
 }
 
+/* qwen4-prelim (04.12.2026): Qwen 4's template raises on enable_thinking=false beside any level.
+ * Where the startup probe found that, a thinking-off request naming no effort gets no level default;
+ * one naming its own level keeps the conflict (its own 400); without the finding the default stands,
+ * so templates that render a level with thinking off (GLM 5.3's header) render as before. */
+TEST(a_thinking_off_request_drops_a_level_default_the_template_refuses_beside_it) {
+    Fixture f;
+    f.tmpl.refuse_off_with_effort = true;
+    OaiLimits high = f.limits();
+    high.default_reasoning_effort = "high";
+    high.effort_default_drops_when_off = true;
+    chat_with(f, high, R"("chat_template_kwargs":{"enable_thinking":false})");
+    CHECK(!f.tmpl.last_opt.enable_thinking);
+    CHECK(!f.tmpl.last_opt.template_kwargs.count("reasoning_effort"));
+    chat_with(f, high, R"("enable_thinking":false)");
+    CHECK(!f.tmpl.last_opt.enable_thinking);
+    CHECK(!f.tmpl.last_opt.template_kwargs.count("reasoning_effort"));
+    /* Silent, or thinking on: the level stays. */
+    chat_with(f, high, "");
+    CHECK_EQ(f.tmpl.last_opt.template_kwargs.at("reasoning_effort"), std::string("\"high\""));
+    chat_with(f, high, R"("chat_template_kwargs":{"enable_thinking":true})");
+    CHECK_EQ(f.tmpl.last_opt.template_kwargs.at("reasoning_effort"), std::string("\"high\""));
+    /* "off" is thinking off and no effort word, as before. */
+    chat_with(f, high, R"("reasoning_effort":"off")");
+    CHECK(!f.tmpl.last_opt.enable_thinking);
+    CHECK(!f.tmpl.last_opt.template_kwargs.count("reasoning_effort"));
+    /* The --chat-template-kwargs spelling of the default goes the same way. */
+    OaiLimits kw = f.limits();
+    kw.default_template_kwargs = { { "reasoning_effort", "\"low\"" } };
+    kw.effort_default_drops_when_off = true;
+    chat_with(f, kw, R"("chat_template_kwargs":{"enable_thinking":false})");
+    CHECK(!f.tmpl.last_opt.template_kwargs.count("reasoning_effort"));
+    chat_with(f, kw, "");
+    CHECK_EQ(f.tmpl.last_opt.template_kwargs.at("reasoning_effort"), std::string("\"low\""));
+    /* A request naming its own level beside thinking off keeps the pair: the 400 is its own. */
+    {
+        OaiRequest r;
+        ApiError e;
+        CHECK(parse_chat_request(R"({"messages":[{"role":"user","content":"hi"}],"enable_thinking":false,)"
+                                 R"("reasoning_effort":"low"})", f.odeps(), high, &r, &e) < 0);
+    }
+    /* Without the finding the default stands beside thinking off, as before. */
+    f.tmpl.refuse_off_with_effort = false;
+    OaiLimits keep = f.limits();
+    keep.default_reasoning_effort = "high";
+    chat_with(f, keep, R"("chat_template_kwargs":{"enable_thinking":false})");
+    CHECK(!f.tmpl.last_opt.enable_thinking);
+    CHECK_EQ(f.tmpl.last_opt.template_kwargs.at("reasoning_effort"), std::string("\"high\""));
+}
+
+/* The startup probe sets the finding only for a level default the template refuses beside thinking
+ * off, and a chat request through the server is then served instead of answered 400. */
+TEST(the_startup_probe_finds_a_template_that_refuses_thinking_off_beside_a_level) {
+    auto probe = [](bool refuse, const std::string& effort, const std::map<std::string, std::string>& kw) {
+        FakeScheduler sched;
+        FakeTokenizer tok;
+        FakeChatTemplate tmpl;
+        tmpl.refuse_off_with_effort = refuse;
+        Deps d;
+        d.sched = &sched;
+        d.tok = &tok;
+        d.chat = &tmpl;
+        ServerOptions o;
+        o.default_reasoning_effort = effort;
+        o.default_template_kwargs = kw;
+        Server srv(d, o);
+        return srv.probe_effort_thinking_off();
+    };
+    CHECK(probe(true, "high", {}));
+    CHECK(probe(true, "", { { "reasoning_effort", "\"low\"" } }));
+    CHECK(!probe(false, "high", {}));   /* the pair renders: nothing to drop */
+    CHECK(!probe(true, "", {}));        /* no level default: nothing to probe */
+    CHECK(!probe(true, "none", {}));    /* "none" is thinking off, not a level */
+    FakeScheduler sched;
+    FakeTokenizer tok;
+    FakeChatTemplate tmpl;
+    tmpl.refuse_off_with_effort = true;
+    Deps d;
+    d.sched = &sched;
+    d.tok = &tok;
+    d.chat = &tmpl;
+    ServerOptions o;
+    o.default_reasoning_effort = "high";
+    Server srv(d, o);
+    const std::string off =
+        R"({"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":false}})";
+    CHECK_EQ(srv.router().call("POST", "/v1/chat/completions", off).status, 400);   /* the template's conflict */
+    CHECK(srv.probe_effort_thinking_off());
+    CHECK_EQ(srv.router().call("POST", "/v1/chat/completions", off).status, 200);
+    CHECK(!tmpl.last_opt.enable_thinking);
+    CHECK(!tmpl.last_opt.template_kwargs.count("reasoning_effort"));
+}
+
 /* A template default the template refuses is found at startup and attributed to the flag that
  * set it. A render that fails without any default blames nothing. */
 TEST(a_template_default_the_template_refuses_is_found_before_a_caller_sends_one) {

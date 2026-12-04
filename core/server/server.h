@@ -241,6 +241,11 @@ public:
     /* Renders each --reasoning-effort-map target as a request's effort. Empty when the template
      * takes all of them; otherwise the first refusal, naming the target. */
     std::string check_reasoning_effort_map() const;
+    /* qwen4-prelim (04.12.2026): with a level default (--reasoning-effort, or reasoning_effort in
+     * --chat-template-kwargs), renders thinking off alone, the level alone and the two together.
+     * True, and OaiLimits::effort_default_drops_when_off set, when only the pair is refused (Qwen
+     * 4's template). Called once, before run(). */
+    bool probe_effort_thinking_off();
     /* The identity the keyless "loopback only" guards accept: the socket is loopback, the
      * request carries no foreign Origin, and the Host names the loopback, one of
      * ServerOptions::local_hosts, or the address --host names. Two ways forge the socket alone:

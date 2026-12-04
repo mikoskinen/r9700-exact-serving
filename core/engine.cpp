@@ -5201,6 +5201,12 @@ int Engine::run_server() {
             RAD_WARN("--reasoning-effort %s: the chat template refuses it, so every chat request "
                      "that sends no reasoning effort of its own will be answered 400: %s",
                      cfg_.reasoning_effort.c_str(), eff_why.c_str());
+        /* qwen4-prelim (04.12.2026): Qwen 4's template raises on thinking off beside a level, so a
+         * thinking-off request (chat_template_kwargs enable_thinking false) would 400 under a level
+         * default. Found here; such a request then gets no level default. */
+        if (srv.probe_effort_thinking_off())
+            RAD_INFO("chat: the template refuses enable_thinking=false beside a reasoning_effort "
+                     "level, so a request turning thinking off drops the deployment's level default");
     }
     /* Log the efforts the template accepts (a client sending another gets this set in its 400,
      * and /server_info shows it). A map target the template refuses stops startup. */

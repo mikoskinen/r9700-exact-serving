@@ -374,6 +374,38 @@ std::string Server::check_reasoning_effort_map() const {
     return std::string();
 }
 
+bool Server::probe_effort_thinking_off() {
+    lim_.effort_default_drops_when_off = false;
+    if (!deps_.chat) return false;
+    /* The deployment's level default, in the spelling a request would carry it. */
+    std::string level;
+    const std::string& def = lim_.default_reasoning_effort;
+    if (!def.empty() && def != "none" && def != "minimal" && def != "off")
+        level = R"("reasoning_effort":)" + json(def).dump();
+    else if (auto it = lim_.default_template_kwargs.find("reasoning_effort");
+             it != lim_.default_template_kwargs.end())
+        level = R"("chat_template_kwargs":{"reasoning_effort":)" + it->second + "}";
+    if (level.empty()) return false;
+    OaiLimits l = lim_;
+    l.default_template_kwargs.clear();
+    l.default_reasoning_effort.clear();
+    l.reasoning_effort_map.clear();
+    l.effort_default_drops_when_off = false;
+    l.probe = true;
+    auto render = [&](const std::string& fields) {
+        const std::string body =
+            R"({"messages":[{"role":"user","content":"Hello"}],"max_tokens":1,)" + fields + "}";
+        OaiRequest r;
+        ApiError e;
+        return parse_chat_request(body, odeps_, l, &r, &e) >= 0;
+    };
+    /* Thinking off renders and the level renders, but not the two together: the pair is refused. */
+    if (!render(R"("enable_thinking":false)") || !render(level)) return false;
+    if (render(R"("enable_thinking":false,)" + level)) return false;
+    lim_.effort_default_drops_when_off = true;
+    return true;
+}
+
 std::string Server::check_thinking_budget() const {
     if (!deps_.chat || lim_.default_thinking_budget < 0) return std::string();
     const std::string body = R"({"messages":[{"role":"user","content":"Hello"}],"max_tokens":1,)"
