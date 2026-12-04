@@ -2274,12 +2274,14 @@ TEST(qamd_l84_a_lone_prompt_takes_the_lone_span_from_the_grid_everything_else_th
  *   phase 2 twenty decoders (16 rows, ignore_eos) ramp up, then ONE fresh newcomer N1 (200 rows): at M 17 it rides the decode rows'
  *           step (its alone piece [0, 200), all twenty decoders beside it), at M 0 it takes its lone step;
  *   phase 3 a long prompt P3 (2,900 rows) arrives beside the twenty decoders: every piece at the start's span (<= 512 rows), RWF
- *           never takes it (over the rows cap, not one piece), no lone-span step.
+ *           never takes it (over the rows cap, not one piece), no lone-span step;
+ *   phase 4 a cached conversation P4 (2,900 rows, the hit at the grid point 768) is admitted beside the decoders: it resumes at 768
+ *           and every piece keeps the start's span (an idle engine's lone span must not leak into a later admission).
  * CHECKS: (1) engagement -- lone-span steps only at S 4 and only in phase 1, RWF rides only at M 17; (2) phase 1, S 4 vs S 0: every
  * chunk end a start-span chunk end, the snapshot rows a subset with the same last row, >= one 1,024-row chunk (rule A's plan side);
  * M 17 vs M 0 at the same S: phase 1's plans identical; (3) phases 2-3 (from the decoders' arrival), S 4 vs S 0 at the same M: every
  * step's plan identical, the same RWF counts; (4) N1 at M 17 rides at once with its alone piece, at M 0 takes a lone step; (5) P3's
- * pieces <= 512 rows in every arm. */
+ * pieces <= 512 rows in every arm; (6) P4 resumes at 768 with pieces <= 512 rows in every arm. */
 TEST(qamd_qc3_lone_span_and_rwf_in_one_start) {
     std::string err;
     int da[rad::fn4::kSwitches];
@@ -2290,12 +2292,12 @@ TEST(qamd_qc3_lone_span_and_rwf_in_one_start) {
     const int nlong = 2900, ndec = 20, nnew = 200, M = 17;
     using Step = std::vector<std::array<int64_t, 5>>;   /* (seq, position, rows, prefill, snapshot row) */
     struct Out {
-        std::vector<Step> p1, rest;                      /* phase 1's steps; phases 2-3 from the decoders' arrival */
+        std::vector<Step> p1, rest;                      /* phase 1's steps; phases 2-4 from the decoders' arrival */
         std::vector<int32_t> s, n, ck;                   /* P1's pieces: position, rows, snapshot row (absolute, -1 none) */
-        std::vector<int32_t> p3n;                        /* P3's piece rows */
+        std::vector<int32_t> p3n, p4s, p4n;              /* P3's piece rows; P4's piece positions / rows */
         int64_t lone1 = 0, lone_all = 0, rwf[7] = {};
         int n1_ride = -1, n1_lone = -1, n1_rows = -1, n1_pos = -1, n1_beside = -1, ramp_clean = 0, p3_steps = 0;
-        bool p1_done = false, p3_done = false;
+        bool p1_done = false, p3_done = false, p4_done = false;
     };
     auto distinct = [&](Fixture& f, int n, int max_tokens, int base, bool eos_off) {
         auto r = f.request(n, max_tokens);
@@ -2340,11 +2342,19 @@ TEST(qamd_qc3_lone_span_and_rwf_in_one_start) {
         /* phase 2: twenty decoders ramp up (two decode-only steps of all twenty), then N1 */
         std::vector<uint64_t> ds;
         for (int i = 0; i < ndec; ++i) ds.push_back(f.add(distinct(f, 16, 600, 40000 + 100 * i, true)));
-        uint64_t n1 = 0, p3 = 0;
-        int k_n1 = -1, k_p3 = -1;
-        for (int k = 0; k < 400; ++k) {
+        uint64_t n1 = 0, p3 = 0, p4 = 0;
+        int k_n1 = -1, k_p3 = -1, k_p4 = -1;
+        for (int k = 0; k < 600; ++k) {
             if (n1 == 0 && o.ramp_clean >= 2) { n1 = f.add(distinct(f, nnew, 2, 50000, false)); k_n1 = k; }
             if (n1 != 0 && p3 == 0 && k >= k_n1 + 12) { p3 = f.add(distinct(f, nlong, 2, 60000, false)); k_p3 = k; }
+            if (o.p3_done && k_p4 < 0 && k >= k_p3 + 4) {  /* once: the cache now holds a conversation, the next admission hits at 768 */
+                f.pc.seed(nlong);
+                f.pc.lin = 768;
+                f.pc.src = 3;
+                p4 = f.add(distinct(f, nlong, 2, 5000, false));
+                k_p4 = k;
+                CHECK(p4 != 0);
+            }
             if (!f.sch.step()) break;
             const StepPlan& p = f.sch.plan();
             o.rest.push_back(snap(p));
@@ -2361,10 +2371,14 @@ TEST(qamd_qc3_lone_span_and_rwf_in_one_start) {
                     o.p3n.push_back(e.n_tokens);
                     if (e.ctx_len + e.n_tokens >= nlong) o.p3_done = true;
                 }
+                if (p4 != 0 && e.seq == p4 && e.is_prefill) {
+                    o.p4s.push_back(e.ctx_len); o.p4n.push_back(e.n_tokens);
+                    if (e.ctx_len + e.n_tokens >= nlong) o.p4_done = true;
+                }
             }
             if (p3 != 0 && !o.p3_done) ++o.p3_steps;
             f.commit_plain();
-            if (o.p3_done && k > k_p3 + 4) break;
+            if (o.p4_done && k > k_p4 + 4) break;
         }
         o.lone_all = f.sch.lone_span_count(0);
         for (int i = 0; i < 7; ++i) o.rwf[i] = f.sch.rwf_count(i);
@@ -2393,6 +2407,10 @@ TEST(qamd_qc3_lone_span_and_rwf_in_one_start) {
         CHECK(o->p3_done);
         REQUIRE(!o->p3n.empty());
         for (int32_t r : o->p3n) CHECK(r <= 512);             /* (5) beside decoders: the start's span */
+        CHECK(o->p4_done);                                    /* (6) the hit taken at the grid point, the start's span from there */
+        REQUIRE(!o->p4s.empty());
+        CHECK_EQ(o->p4s.front(), 768);
+        for (int32_t r : o->p4n) CHECK(r <= 512);
         CHECK_EQ(o->lone_all, o->lone1);                      /* (1) no lone-span step after phase 1 */
     }
     /* (1) engagement */
@@ -2418,7 +2436,7 @@ TEST(qamd_qc3_lone_span_and_rwf_in_one_start) {
     }
     CHECK(a0m.p1 == a00.p1);                                  /* RWF never engages without decoders */
     CHECK(a4m.p1 == a40.p1);
-    /* (3) phases 2-3: the lone span changes nothing beside decoders */
+    /* (3) phases 2-4: the lone span changes nothing beside decoders */
     CHECK(a40.rest == a00.rest);
     CHECK(a4m.rest == a0m.rest);
     for (int i = 0; i < 7; ++i) { CHECK_EQ(a40.rwf[i], a00.rwf[i]); CHECK_EQ(a4m.rwf[i], a0m.rwf[i]); }
@@ -2426,9 +2444,11 @@ TEST(qamd_qc3_lone_span_and_rwf_in_one_start) {
     for (const Out* o : { &a0m, &a4m }) { CHECK_EQ(o->n1_ride, 0); CHECK_EQ(o->n1_beside, ndec); }
     for (const Out* o : { &a00, &a40 }) { CHECK(o->n1_lone >= 0); CHECK_EQ(o->n1_ride, -1); }
     std::printf("QC3-L84-RWF: P1 pieces S0 %zu / S4 %zu (lone-span steps %lld), N1 at M %d: ride at +%d beside %d, at M 0: lone at +%d; "
-                "P3 pieces %zu (max %d rows) beside %d decoders; RWF rides %lld / %lld; phases 2-3 %zu steps, S 4 = S 0: %s / %s\n",
+                "P3 pieces %zu (max %d rows) beside %d decoders; P4 from %d in %zu pieces (max %d rows); RWF rides %lld / %lld; phases 2-4 %zu steps, "
+                "S 4 = S 0: %s / %s\n",
                 a00.s.size(), a40.s.size(), (long long)a40.lone1, M, a0m.n1_ride, a0m.n1_beside, a00.n1_lone, a00.p3n.size(),
-                *std::max_element(a00.p3n.begin(), a00.p3n.end()), ndec, (long long)a0m.rwf[0], (long long)a4m.rwf[0], a00.rest.size(),
+                *std::max_element(a00.p3n.begin(), a00.p3n.end()), ndec, a00.p4s.front(), a00.p4n.size(),
+                *std::max_element(a00.p4n.begin(), a00.p4n.end()), (long long)a0m.rwf[0], (long long)a4m.rwf[0], a00.rest.size(),
                 a40.rest == a00.rest ? "yes" : "NO", a4m.rest == a0m.rest ? "yes" : "NO");
 }
 
