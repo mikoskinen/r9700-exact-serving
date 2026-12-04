@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <iterator>
 #include <memory>
 
@@ -395,8 +396,16 @@ public:
     bool stopped() const override { return d_.stopped(); }
     std::string stop_hit() const override { return d_.stop_hit(); }
     void defer_stops_until(const std::string& m) override { d_.defer_stops_until(m); }
+    void mark_tokens(const std::vector<int32_t>& ids) override { d_.mark_ids(ids); }
+    void take_marks(std::vector<Span>* out) override {
+        got_.clear();
+        d_.take_marks(&got_);
+        if (out) for (const Detokenizer::Span& s : got_) out->push_back({ s.at, s.len });
+    }
+    size_t marks_dropped() const override { return d_.marks_dropped(); }
 private:
     Detokenizer d_;
+    std::vector<Detokenizer::Span> got_;
 };
 
 class TokenizerBridge final : public ITokenizer {
@@ -513,6 +522,8 @@ public:
         s_->feed(text, out ? &ev_ : nullptr);
         move_out(out);
     }
+
+    void mark(size_t at, size_t len) override { s_->mark(at, len); }
 
     void finish(std::vector<ReplyDelta>* out) override {
         s_->finish(out ? &ev_ : nullptr);
@@ -631,7 +642,42 @@ public:
         RAD_INFO("chat: reply format %s", chat_format_describe(f).c_str());
         if (t_.caps().tools && !tool_refusal_.empty())
             RAD_WARN("chat: tool calls are refused for this model: %s", tool_refusal_.c_str());
+        resolve_wrappers(v, f);
         return RAD_OK;
+    }
+
+    /* vLLM #71578: the tool-call wrappers (call_open's and call_close's cores) that this
+     * vocabulary has as one added token each are read by token identity: the server marks where
+     * their dedicated ids land in the reply and the parser takes a wrapper only there, so the
+     * same spelling in ordinary tokens (prose quoting the format, a call drafted in the
+     * reasoning, a file's text) stays text. A wrapper with no such token is read by spelling, as
+     * before. RADIANCE_TOOL_WRAPPERS: `id` (the default) | `text` (every wrapper by spelling). */
+    void resolve_wrappers(const Vocab& v, const ChatFormat& f) {
+        wrapper_spell_.clear();
+        wrapper_ids_.clear();
+        if (!f.has_tools() || f.object_args() || f.call_open.empty()) return;
+        const char* env = std::getenv("RADIANCE_TOOL_WRAPPERS");
+        const std::string mode = env ? env : "id";
+        if (mode != "id" && mode != "text")
+            RAD_WARN("chat: RADIANCE_TOOL_WRAPPERS='%s' is neither 'id' nor 'text'; using 'id'", mode.c_str());
+        auto core = [](const std::string& s) {
+            size_t a = 0, b = s.size();
+            while (a < b && (s[a] == ' ' || (s[a] >= '\t' && s[a] <= '\r'))) ++a;
+            while (b > a && (s[b - 1] == ' ' || (s[b - 1] >= '\t' && s[b - 1] <= '\r'))) --b;
+            return s.substr(a, b - a);
+        };
+        std::string said;
+        for (const std::string& w : { core(f.call_open), core(f.call_close) }) {
+            if (w.empty()) continue;
+            const int32_t id = v.find(w);
+            const bool added = id >= 0 && (v.type(id) == RAD_TT_CONTROL || v.type(id) == RAD_TT_USER_DEFINED);
+            said += (said.empty() ? "" : ", ") + w + (added ? " " + std::to_string(id) : " (no token: by spelling)");
+            if (!added || mode == "text") continue;
+            wrapper_spell_.push_back(w);
+            wrapper_ids_.push_back(id);
+        }
+        RAD_INFO("chat: tool-call wrappers read by %s: %s (vLLM #71578; RADIANCE_TOOL_WRAPPERS id | text)",
+                 mode == "text" ? "spelling" : "token id", said.c_str());
     }
 
     bool ready() const { return t_.ready() && fmt_ != nullptr; }
@@ -738,6 +784,13 @@ public:
         ro.parallel_tool_calls = opt.parallel_tool_calls;
         ro.response_format     = doc;
         ro.terminators         = terminators_;
+        /* vLLM #71578: only a request whose reply is read for calls needs the marks. */
+        if (calls && !doc) {
+            ro.id_wrappers   = wrapper_spell_;
+            out->wrapper_ids = wrapper_ids_;
+        } else {
+            out->wrapper_ids.clear();
+        }
         std::shared_ptr<const ReplyParser> rp;
         std::string perr;
         const int ps = ReplyParser::create(fmt_, ro, &rp, &perr);
@@ -763,6 +816,9 @@ private:
     std::shared_ptr<const ReplyFormat> fmt_;
     bool declared_ = false;
     std::string tool_refusal_;
+    /* vLLM #71578: the wrappers read by token identity, and their ids (resolve_wrappers). */
+    std::vector<std::string> wrapper_spell_;
+    std::vector<int32_t>     wrapper_ids_;
 };
 
 /* ================================================================== grammar

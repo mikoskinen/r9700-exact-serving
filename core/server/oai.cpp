@@ -2224,6 +2224,7 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     out->sp.grammar_prefix   = render.generation_prompt;
     out->reply_parser        = render.parser;
     out->preserved_tokens    = render.preserved_tokens;
+    out->wrapper_ids         = render.wrapper_ids;
     out->parse_tools         = out->tools_present && render.parser != nullptr;
     RAD_TRY(parse_thinking_budget(b, d, lim, render, &out->sp, err));
 

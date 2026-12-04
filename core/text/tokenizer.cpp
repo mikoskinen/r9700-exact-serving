@@ -2031,6 +2031,14 @@ std::string Detokenizer::push(int32_t token) {
     if (counts) first_ = false;
     if (strip_left_ > 0 && !p.empty()) strip_leading(p, strip_, &strip_left_);
 
+    if (!mark_ids_.empty() && !p.empty() &&
+        std::find(mark_ids_.begin(), mark_ids_.end(), token) != mark_ids_.end()) {
+        PendingMark m;
+        m.off = pending_.size();
+        m.len = p.size();
+        m.text = p;
+        pmarks_.push_back(std::move(m));
+    }
     all_ += p;
     pending_ += p;
 
@@ -2061,19 +2069,22 @@ std::string Detokenizer::push(int32_t token) {
             if (m != std::string::npos && m < best) { best = m; which = &s; }
         }
         if (which) {
-            std::string out = pending_.substr(0, best);
-            pending_.clear();
             stopped_ = true;
             stop_hit_ = *which;
+            if (!pmarks_.empty()) return release(best, /*keep=*/false);
+            std::string out = pending_.substr(0, best);
+            pending_.clear();
             return utf8_sanitize(out);
         }
     }
 
     const size_t cut = safe_prefix();
     if (cut == 0) return {};
+    if (!pmarks_.empty()) return release(cut);
     /* Sanitised straight out of pending_, which keeps its storage for the next token. */
     std::string out = utf8_sanitize(std::string_view(pending_).substr(0, cut));
     pending_.erase(0, cut);
+    emitted_ += out.size();
     return out;
 }
 
@@ -2081,11 +2092,65 @@ std::string Detokenizer::flush() {
     /* End of stream: release everything held back. An incomplete UTF-8 tail (a length limit can
      * stop mid-codepoint) leaves as U+FFFD, since raw invalid bytes cannot go into a JSON
      * string. */
+    /* The held space was a suffix on the last token, which HuggingFace's BPEDecoder drops. */
+    if (hold_space_ && !pending_.empty() && pending_.back() == ' ') pending_.pop_back();
+    if (!pmarks_.empty()) return release(pending_.size(), /*keep=*/false);
     std::string out;
     out.swap(pending_);
-    /* The held space was a suffix on the last token, which HuggingFace's BPEDecoder drops. */
-    if (hold_space_ && !out.empty() && out.back() == ' ') out.pop_back();
-    return utf8_sanitize(out);
+    out = utf8_sanitize(out);
+    emitted_ += out.size();
+    return out;
+}
+
+void Detokenizer::mark_ids(std::vector<int32_t> ids) {
+    mark_ids_ = std::move(ids);
+}
+
+void Detokenizer::take_marks(std::vector<Span>* out) {
+    if (out) out->insert(out->end(), marks_.begin(), marks_.end());
+    marks_.clear();
+}
+
+/* The marks' offsets: pending_[0, cut) leaves as utf8_sanitize of itself, and a mark's text starts
+ * at a character of it, so sanitising the bytes before the mark alone gives the same bytes as the
+ * front of the whole chunk (a maximal invalid subpart never extends past a character's first
+ * byte). The mark's own bytes are compared with what left: a token whose text is not valid UTF-8
+ * by itself fails the check and loses its mark. */
+std::string Detokenizer::release(size_t cut, bool keep) {
+    const std::string_view chunk = std::string_view(pending_).substr(0, cut);
+    std::string out = utf8_sanitize(chunk);
+    std::vector<PendingMark> left;
+    for (PendingMark& m : pmarks_) {
+        size_t in = 0, src = 0, dst = 0;      /* this chunk's bytes of the mark, and where */
+        if (!m.started) {
+            if (m.off >= cut) {
+                m.off -= cut;
+                if (keep) left.push_back(std::move(m));
+                continue;
+            }
+            m.started = true;
+            m.at = emitted_ + utf8_sanitize(chunk.substr(0, m.off)).size();
+            in = std::min(m.len, cut - m.off);
+            src = 0;
+            dst = m.at - emitted_;
+            m.rem = m.len - in;
+        } else {
+            in = std::min(m.rem, cut);
+            src = m.len - m.rem;
+            dst = 0;
+            m.rem -= in;
+        }
+        const bool same = dst + in <= out.size() && out.compare(dst, in, m.text, src, in) == 0;
+        if (!same) { ++marks_dropped_; continue; }
+        if (m.rem == 0) { marks_.push_back({ m.at, m.len }); continue; }
+        if (keep) left.push_back(std::move(m));
+        else ++marks_dropped_;               /* its rest never leaves */
+    }
+    pmarks_.swap(left);
+    if (keep) pending_.erase(0, cut);
+    else pending_.clear();
+    emitted_ += out.size();
+    return out;
 }
 
 }  /* namespace rad */

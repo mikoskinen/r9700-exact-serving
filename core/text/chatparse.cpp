@@ -1091,6 +1091,9 @@ struct ReplyParser::Impl {
     std::unordered_map<std::string, size_t> by_name;
     std::vector<std::string> terminators;
     Dfa          terms;
+    /* vLLM #71578 (ReplyOptions::id_wrappers): the call opener's / close's core is structure only
+     * where a mark says its dedicated token produced it. Tagged family with wrappers only. */
+    bool         id_open = false, id_close = false;
 };
 
 ReplyParser::ReplyParser() : impl_(std::make_unique<Impl>()) {}
@@ -1234,6 +1237,12 @@ int ReplyParser::create(std::shared_ptr<const ReplyFormat> fmt, const ReplyOptio
     for (const std::string& t : opt.terminators)
         if (!t.empty()) P.terminators.push_back(t);
     P.terms.build(P.terminators);
+    if (P.calls && !F.object && !F.f.call_open.empty()) {
+        for (const std::string& w : opt.id_wrappers) {
+            if (!F.co_core.empty() && w == F.co_core) P.id_open = true;
+            if (!F.cc_core.empty() && w == F.cc_core) P.id_close = true;
+        }
+    }
     *out = std::move(r);
     return RAD_OK;
 }
@@ -1404,6 +1413,22 @@ struct ReplyStream::Impl {
     std::string             refeed;
     size_t                  reread = 0;        /* every byte ever queued in refeed */
 
+    /* vLLM #71578 (P.id_open / P.id_close): the reply's byte ranges [at, at + len) that a
+     * dedicated token produced, in reply offsets, increasing. `quoted`: an ordinary opener went
+     * to content and only whitespace has followed it, so a name_prefix opener now is the same
+     * quote going on. */
+    std::vector<std::pair<size_t, size_t>> marks;
+    bool                    quoted = false;
+
+    /* Did one dedicated token produce the stream's bytes [pos, pos + len)? The generation
+     * prompt's tail is the template's: yes. */
+    bool dedicated(size_t pos, size_t len) const {
+        if (pos < P.tail.size()) return true;
+        const size_t at = pos - P.tail.size();
+        auto it = std::lower_bound(marks.begin(), marks.end(), std::make_pair(at, (size_t)0));
+        return it != marks.end() && it->first == at && it->second == len;
+    }
+
     void lenient() { strict = false; }
 
     /* ------------------------------------------------------------ output channels */
@@ -1455,6 +1480,9 @@ struct ReplyStream::Impl {
 
     void text_out(const char* p, size_t n) {
         if (n == 0) return;
+        if (quoted)
+            for (size_t i = 0; i < n; ++i)
+                if (!is_ws((unsigned char)p[i])) { quoted = false; break; }
         if (post_call && (!F.f.call_open.empty() || !P.opt.parallel_tool_calls)) lenient();
         touch(1);
         content.add(p, n, msg.content);
@@ -2228,6 +2256,12 @@ struct ReplyStream::Impl {
                     /* A call-looking tag cannot bypass the required outer section, including
                      * when it appears in an unclosed reasoning block. */
                     think_out(marker.data(), marker.size());
+                } else if (P.id_open && marker.find(F.co_core) != std::string::npos &&
+                           !dedicated(here(p) - marker.size() + marker.find(F.co_core),
+                                      F.co_core.size())) {
+                    /* vLLM #71578: the opener in ordinary tokens (a call drafted or quoted in
+                     * the reasoning) is reasoning; only its dedicated token ends the block. */
+                    think_out(marker.data(), marker.size());
                 } else {
                     att = marker;
                     att_at = here(p) - att.size();
@@ -2260,7 +2294,17 @@ struct ReplyStream::Impl {
                     /* The call-looking tag is ordinary content outside the required wrapper. */
                     const std::string& marker = F.text_markers[(size_t)hit];
                     text_out(marker.data(), marker.size());
+                } else if (P.id_open && hit == 0 &&
+                           !dedicated(here(p) - F.co_core.size(), F.co_core.size())) {
+                    /* vLLM #71578: the opener in ordinary tokens is content (prose that quotes
+                     * the format), and so is a name_prefix opener that follows it. */
+                    text_out(F.co_core.data(), F.co_core.size());
+                    quoted = true;
+                } else if (P.id_open && hit == 1 && quoted) {
+                    const std::string& np = F.openers[1];
+                    text_out(np.data(), np.size());
                 } else {
+                    quoted = false;
                     att_at = here(p) - F.openers[(size_t)hit].size();
                     begin_text_attempt(hit);
                 }
@@ -2443,7 +2487,21 @@ struct ReplyStream::Impl {
             ++lpos;
             if (a_ok && lpos == ap.size()) { start_arg(); return p + 1; }
             if (f_ok && lpos == fc.size()) { finish_call_strictness(); end_core_done(); return p + 1; }
-            if (c_ok && lpos == cc.size()) { end_call_at_close(); return p + 1; }
+            if (c_ok && lpos == cc.size()) {
+                if (P.id_close && !dedicated(here(p) + 1 - cc.size(), cc.size())) {
+                    /* vLLM #71578: the close in ordinary tokens does not end the call; it is the
+                     * body's text, read again as such. */
+                    lenient();
+                    st = St::Junk;
+                    ds = 0;
+                    hold.clear();
+                    read_again(lhold);
+                    lhold.clear();
+                    return p + 1;
+                }
+                end_call_at_close();
+                return p + 1;
+            }
             if (s_ok && lpos == sc.size()) { abandon_call_at_section_close(); return p + 1; }
             return p + 1;
         }
@@ -2528,7 +2586,9 @@ struct ReplyStream::Impl {
             else if (hit == 1) end_core_done();
             else if (hit >= 0 && (size_t)hit == F.body_section_close_hit)
                 abandon_call_at_section_close();
-            else if (hit == 2 && wrapped) end_call_at_close();
+            else if (hit == 2 && wrapped &&
+                     !(P.id_close && !dedicated(here(p) - F.cc_core.size(), F.cc_core.size())))
+                end_call_at_close();
             else if (hit == 2) text_out(F.cc_core.data(), F.cc_core.size());
             return p;
 
@@ -3085,6 +3145,12 @@ struct ReplyStream::Impl {
             lenient();
             section_active = false;
         }
+        /* vLLM #71578: with the wrappers matched by id, no dedicated token arrives in part, so
+         * what content or reasoning still holds as a possible delimiter at the end is its text. */
+        if ((P.id_open || P.id_close) && !hold.empty()) {
+            if (st == St::Text) text_out(hold.data(), hold.size());
+            else if (st == St::Think) think_out(hold.data(), hold.size());
+        }
         hold.clear();
         ds = 0;
         if (!think_text) think_pend.clear();
@@ -3117,6 +3183,15 @@ void ReplyStream::feed(std::string_view bytes, std::vector<ReplyEvent>* out) {
     if (!bytes.empty()) m.feed(bytes);
     if (m.cur >= 0) m.publish(m.cur, false);
     m.out = nullptr;
+}
+
+void ReplyStream::mark(size_t at, size_t len) {
+    Impl& m = *impl_;
+    if (!m.P.id_open && !m.P.id_close) return;
+    const std::pair<size_t, size_t> k(at, len);
+    if (m.marks.empty() || m.marks.back() < k) m.marks.push_back(k);
+    else if (!std::binary_search(m.marks.begin(), m.marks.end(), k))
+        m.marks.insert(std::lower_bound(m.marks.begin(), m.marks.end(), k), k);
 }
 
 void ReplyStream::finish(std::vector<ReplyEvent>* out) {

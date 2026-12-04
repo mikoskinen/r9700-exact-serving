@@ -290,7 +290,33 @@ public:
      * a length limit. */
     const std::string& text() const { return all_; }
 
+    /* vLLM #71578: where these tokens' text lands in the output, so a reply parser can tell a
+     * dedicated token (the tool-call wrapper `<tool_call>`) from the same spelling in ordinary
+     * tokens. A marked token's text is located in what push() and flush() return (offsets into
+     * their concatenation) once all of it has left; take_marks() hands over the marks completed
+     * since the last call. A token cut off by a stop string, or left out of the text, has no
+     * mark. The text before a token's start is sanitised by itself (a token's text starts at a
+     * character), so the offset is exact; each mark is checked against the bytes that left, and
+     * one that does not match is dropped and counted (marks_dropped). No ids: no cost. */
+    struct Span { size_t at, len; };
+    void mark_ids(std::vector<int32_t> ids);
+    void take_marks(std::vector<Span>* out);
+    size_t marks_dropped() const { return marks_dropped_; }
+
 private:
+    /* A marked token's text still (partly) in pending_: `off` its first byte there until it
+     * starts leaving; then `at` its output offset and `rem` the bytes still at pending_'s start. */
+    struct PendingMark { size_t off, len, at = 0, rem = 0; bool started = false; std::string text; };
+    /* pending_[0, cut) leaves (sanitised): the marks it completes move to marks_; pending_ and the
+     * pending marks shift. `keep` false: what stays in pending_ never leaves (a stop string). */
+    std::string release(size_t cut, bool keep = true);
+
+    std::vector<int32_t>     mark_ids_;
+    std::vector<PendingMark> pmarks_;
+    std::vector<Span>        marks_;
+    size_t                   emitted_ = 0;        /* bytes push() / flush() returned so far */
+    size_t                   marks_dropped_ = 0;
+
     std::shared_ptr<const Vocab> v_;
     std::vector<std::string>     stops_;
     bool        render_special_ = false;

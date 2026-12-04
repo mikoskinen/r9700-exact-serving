@@ -119,6 +119,22 @@ struct ReplyOptions {
     /* The model's turn terminators. The decoder renders one only when the format needs it; one
      * left at the end of content is not part of the answer. */
     std::vector<std::string> terminators;
+    /* vLLM #71578: the call wrappers this vocabulary writes as one dedicated token each --
+     * ChatFormat::call_open's and call_close's cores ("<tool_call>", "</tool_call>"); any other
+     * string here is ignored. A wrapper listed here is structure only where the stream was told
+     * (ReplyStream::mark) that its token produced those bytes; the same spelling written in
+     * ordinary tokens (a model quoting the format in prose, drafting a call in its reasoning,
+     * writing a file that holds one) is the text of the region it is in:
+     *   * an ordinary call opener in content or reasoning is that region's text, and so is a
+     *     name_prefix opener after it with only whitespace between (a quoted call stays text;
+     *     a call written with no wrapper spelling at all keeps its loose reading);
+     *   * an ordinary close inside a call's body never ends the call; after the call's own end
+     *     (call_end) it only ends the wrapper, so either spelling is consumed there;
+     *   * at the end of the reply, held bytes of content or reasoning are text: no dedicated
+     *     token can arrive in part.
+     * Bytes of the generation prompt's tail are the template's and count as dedicated. Empty
+     * (the default): every wrapper is matched by its spelling, as before. */
+    std::vector<std::string> id_wrappers;
 };
 
 class ReplyStream;
@@ -180,6 +196,11 @@ public:
 
     /* Append bytes. The increments they complete are appended to *out (which may be null). */
     void feed(std::string_view bytes, std::vector<ReplyEvent>* out);
+    /* vLLM #71578 (ReplyOptions::id_wrappers): the reply's bytes [at, at + len), counted from its
+     * first byte, were produced by one dedicated token. Marks come in increasing order, before or
+     * with the bytes they cover (a mark past what was fed waits for its bytes). Ignored when the
+     * parser has no id_wrappers. */
+    void mark(size_t at, size_t len);
     /* The reply is complete. Whatever was held is resolved and emitted. Idempotent. */
     void finish(std::vector<ReplyEvent>* out);
 

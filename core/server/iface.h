@@ -329,6 +329,15 @@ public:
     /* Match the stop strings only after `marker` has been generated (core/text Detokenizer::
      * defer_stops_until): the reply starts inside its reasoning block. */
     virtual void defer_stops_until(const std::string& /*marker*/) {}
+    /* vLLM #71578: report where these tokens' text lands in the output (ChatRender::wrapper_ids,
+     * the tool-call wrappers' dedicated ids). take_marks() appends the marks completed since its
+     * last call: [at, at + len) offsets into the concatenation of what push() and flush()
+     * returned. The defaults mark nothing (a decoder that cannot tell gives the parser no marks,
+     * and the render then asks for none). marks_dropped() counts marks a decoder could not place. */
+    struct Span { size_t at, len; };
+    virtual void mark_tokens(const std::vector<int32_t>& /*ids*/) {}
+    virtual void take_marks(std::vector<Span>* /*out*/) {}
+    virtual size_t marks_dropped() const { return 0; }
 };
 
 class ITokenizer {
@@ -451,6 +460,12 @@ struct ChatRender {
     /* Control tokens the parser must see as text. See ITokenizer::detokenizer. */
     std::vector<std::string> preserved_tokens;
 
+    /* vLLM #71578: the tool-call wrappers' dedicated token ids (`<tool_call>`, `</tool_call>`)
+     * when the parser reads those wrappers by token identity: the server marks where each of
+     * them lands in the reply (IDetokenizer::mark_tokens) and hands the marks to the reader
+     * (IReplyReader::mark) ahead of the text. Empty: the wrappers are read by their spelling. */
+    std::vector<int32_t> wrapper_ids;
+
     /* The reasoning block the reply faces, as the parser reads it: markers with optional
      * whitespace trimmed, and whether the reply starts inside the block. Empty `think_close`
      * means no reasoning block. The server maps these to token ids (ReasoningSpan) to count the
@@ -521,6 +536,9 @@ class IReplyReader {
 public:
     virtual ~IReplyReader() = default;
     virtual void feed(std::string_view text, std::vector<ReplyDelta>* out) = 0;
+    /* vLLM #71578 (ChatRender::wrapper_ids): the reply's bytes [at, at + len) are one dedicated
+     * wrapper token. Given in increasing order, before the text that holds them. */
+    virtual void mark(size_t /*at*/, size_t /*len*/) {}
     virtual void finish(std::vector<ReplyDelta>* out) = 0;
     /* The whole reply, once finish() has run. */
     virtual ParsedMessage message() const = 0;

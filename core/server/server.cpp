@@ -14,6 +14,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <chrono>
@@ -583,6 +584,8 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             if (r.want_logprobs) g.sink->enable_logprobs(r.n_logprobs);
             g.think.start(r.sp.reasoning);
             g.detok = deps_.tok->detokenizer(r.stop, r.preserved_tokens);
+            /* vLLM #71578: where the dedicated tool-call wrappers land, for the reply reader. */
+            if (g.detok && !r.wrapper_ids.empty()) g.detok->mark_tokens(r.wrapper_ids);
             if (!g.detok) {
                 *err = err_not_implemented("the tokenizer did not supply an incremental decoder");
                 return RAD_E_UNSUPPORTED;
@@ -785,6 +788,7 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
                     g.tokens.push_back(buf[i].token);
                 std::string piece = g.detok->push(buf[i].token);
                 if (!piece.empty()) g.text += piece;
+                if (!r.wrapper_ids.empty()) g.detok->take_marks(&g.marks);
                 if (!r.want_logprobs) continue;
                 LogprobEntry e;
                 e.token = buf[i].token;
@@ -862,6 +866,16 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
         if (finished) {
             std::string tail = g.detok->flush();
             if (!tail.empty()) { g.text += tail; progress = true; }
+            if (!r.wrapper_ids.empty()) {
+                g.detok->take_marks(&g.marks);
+                /* A wrapper the decoder could not place is read by its spelling's region rules:
+                 * say so once a process (never expected: the wrappers are whole ASCII tokens). */
+                static std::atomic<bool> said{ false };
+                if (g.detok->marks_dropped() && !said.exchange(true))
+                    RAD_WARN("server: %zu tool-call wrapper mark(s) of a reply could not be placed "
+                             "(vLLM #71578); that wrapper was read as ordinary text",
+                             g.detok->marks_dropped());
+            }
             g.finish = g.sink->finish_reason();
             if (g.sink->overflowed()) metrics_.observe_overflow();
             g.closed = true;
@@ -1047,6 +1061,7 @@ HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r) 
              * calls. */
             if (r.reply_parser) {
                 std::unique_ptr<IReplyReader> rd = r.reply_parser->open();
+                for (const IDetokenizer::Span& m : g.marks) rd->mark(m.at, m.len);
                 rd->feed(g.text, nullptr);
                 rd->finish(nullptr);
                 c.msg = rd->message();
@@ -1366,6 +1381,8 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
             if (st->r.endpoint == Endpoint::Chat) {
                 /* Only the new text: the reader keeps its place, so a reply costs linear time. */
                 if (lp_n) g.delta->add_logprobs(logprobs_content(lp_at, lp_n));
+                for (; g.marks_sent < g.marks.size(); ++g.marks_sent)
+                    g.delta->mark(g.marks[g.marks_sent].at, g.marks[g.marks_sent].len);
                 out += g.delta->push(std::string_view(g.text).substr(g.emitted, safe - g.emitted),
                                      g.closed);
             } else if (st->r.shape == ApiShape::LlamaNative) {
