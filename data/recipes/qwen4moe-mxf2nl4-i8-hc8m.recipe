@@ -14,7 +14,8 @@
 # only on the MXF path; amd-mxfp4/xeon/run-convert-ap.sh's form):
 #
 #   RADIANCE_FN4_MXF=1 CALIB=calib/<grams> rad-convert <Qwen4 checkpoint> \
-#       --recipe data/recipes/qwen4moe-mxf2nl4-i8-hc8m.recipe -o qwen4-35b-a3b-mxf2nl4.rad
+#       --recipe data/recipes/qwen4moe-mxf2nl4-i8-hc8m.recipe --set vision_config.patch_size=0 \
+#       -o qwen4-35b-a3b-mxf2nl4.rad
 #
 # A first container before any Grams exist: qwen4moe-mxf2nl4rtn-i8-hc8m.recipe (the same grid, round to nearest).
 #
@@ -22,10 +23,15 @@
 #   - no protected bf16 experts yet. Flash-Next's ten came from a 1M-token recording of its bf16 model (an expert
 #     whose share of its layer's down-input energy is >= 3 % and >= 3x its routing share, an even count on each
 #     rank's half); Qwen 4's list needs the same recording. Until then every expert is quantised.
-#   - no n-gram (PLE) line: Qwen 4 MoE's PLE is optional (transformers: ple_layer_ids may be []; llama.cpp 33626
-#     emits no PLE keys then). A release that does carry a table takes Flash-Next's line, kept below commented out.
-#   - the hc mixing matrices are [hc * n, lowrank] / [lowrank, hc * n] at hc * n = 4 x hidden; group 128 (down)
-#     and 80 (up, four scales a 320-wide row) still divide them at lowrank 320.
+#   - the n-gram (PLE) table: Qwen4-35B-A3B's release (04.12.2026: ple_layer_ids [2], ple_embed_dim 2048 over 16
+#     heads = 128-wide rows, 160,003,584 rows in 128 shards = 20.5B parameters) at E4M3 with ONE fixed scale, as
+#     Flash-Next's: 0.005126953125 = bf16 0x3ba8, the value Qwen4-35B-A3B-FP8 ships in its own
+#     `ngram_embedding.weight_scale` (read from that release's model-00001 header by HTTP range, 04.12.) -- 26x
+#     Flash-Next's 1.99e-4: this table's values are larger. Host RAM at serve time (--ngram-placement ram).
+#   - the hc mixing matrices are [lowrank, hc * n] / [hc * n, lowrank] at hc * n = 4 x 2048 and lowrank 256 (the
+#     release's hc_lowrank; Flash-Next 320): down group 128, up group 64 = a quarter of the 256-wide row (the E4M3
+#     hc_read's scale group; Flash-Next's 80 = 320 / 4).
+#   - the vision tower is not converted: rad-convert ... --set vision_config.patch_size=0 (text only).
 #
 # Everything not named here is served as the checkpoint holds it; the first rule that matches a weight decides it.
 
@@ -34,7 +40,7 @@ blk.*.ffn_*_exps.*.weight            gptq table=w4nl group=32 scale=e8m0 rule=po
 # Every connection's two mixing matrices -- two a trunk layer, the final mixer and the MTP head's -- as E4M3
 # rows with an f32 scale a group of each row (a 128x128 block cannot cover lowrank 320).
 *_hc_down.weight                     rtn  codes=fp8_e4m3 group=128 scale=f32
-*_hc_up.weight                       rtn  codes=fp8_e4m3 group=80 scale=f32
+*_hc_up.weight                       rtn  codes=fp8_e4m3 group=64 scale=f32
 
 # The MTP head's fc_hidden and fc_embedding, the same rows. They only ever change the drafts.
 mtp.fc_hidden.weight                 rtn  codes=fp8_e4m3 group=128 scale=f32
@@ -58,6 +64,6 @@ output.weight                        rtn  codes=i8 group=128 scale=bf16 clamp=sy
 # The MTP head's 2-bit draft head.
 mtp.draft_head.weight                rtn  codes=u2 zero=u8 group=128 scale=f16
 
-# Only for a Qwen 4 release that carries an n-gram table (ple_layer_ids not empty): Flash-Next's line. Its fixed
-# scale is Flash-Next's table's; a new table needs its own value (qwen4exp-w4.recipe says how it was chosen).
-# blk.*.ple_ngram.weight             rtn  codes=fp8_e4m3 block=*x* scale=bf16 rule=fixed scale_value=1.99317932128906e-4
+# The n-gram table at E4M3 with one fixed scale: the value the release's FP8 form ships (see the header above;
+# Flash-Next's line used 1.99317932128906e-4, its own release's).
+blk.*.ple_ngram.weight               rtn  codes=fp8_e4m3 block=*x* scale=bf16 rule=fixed scale_value=0.005126953125
