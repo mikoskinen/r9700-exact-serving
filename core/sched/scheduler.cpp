@@ -2392,7 +2392,8 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
                 if (n_computed % I == 0) ++tg_n_[5];
             }
         } else if (geo_.span > 1 && span_now_ && n_computed >= I && n_computed % I == 0) {
-            far = n_computed + geo_.span * I;
+            /* qamd lever L84: the lone prompt's span from a grid point (its chunk ends on the grid: S a multiple of the span) */
+            far = n_computed + (span_lone_ > 0 && geo_.on_grid(n_computed) ? span_lone_ : geo_.span) * I;
         }
         if (n_computed + want > far)
             want = far - n_computed;
@@ -2475,7 +2476,7 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
          * budget cuts short of the span's end steps back to the last boundary it crosses. */
         int64_t far = next;
         if (geo_.span > 1 && span_now_ && n_computed >= I && n_computed % I == 0)
-            far = n_computed + geo_.span * I;
+            far = n_computed + (span_lone_ > 0 ? span_lone_ : geo_.span) * I;   /* qamd lever L84 */
         if (n_computed + want > far)
             want = far - n_computed;
         else if (n_computed + want > next && n_computed + want < n_target)
@@ -3024,6 +3025,195 @@ void Scheduler::step_cost_locked(bool chunk, double seconds) {
 void Scheduler::note_step_cost(bool chunk, double seconds) {
     std::lock_guard<std::mutex> lk(mu_);
     if (seconds > 0) step_cost_locked(chunk, seconds);
+}
+
+/* qamd lever RWC (fn4 sched_bi_rwc): the run's own ride model. L(rows): an exponentially weighted least-squares line over
+ * the BI5 lone steps of a last piece (their wall times; the slope kept >= 0, and a level only while the rows spread less than
+ * 64); x / d: by the turn's decoders in buckets of 8, the EMAs of a ride step's wall time less L(its rider's rows) and of a
+ * decode-only step's. The margin: the first decode step after a BI5 lone step costs ~3.3 ms over the others (GO-BISC dA1
+ * 48.53 vs 45.18 ms), the turn a ride saves pays it; RADIANCE_SCHED_RWC_MARGIN_US at start (default 3300). */
+static constexpr double kRwcDecay = 0.97, kRwcEma = 0.2;
+static constexpr int64_t kRwcProbe = 16;
+
+static double rwc_margin_ms() {
+    static const double m = [] {
+        const char* v = std::getenv("RADIANCE_SCHED_RWC_MARGIN_US");
+        const long u = v && *v ? std::strtol(v, nullptr, 10) : 3300;
+        return (u >= 0 && u <= 1000000 ? (double)u : 3300.0) / 1000.0;
+    }();
+    return m;
+}
+
+double Scheduler::rwc_lone(double rows) const {
+    const RwcModel& m = rwc_;
+    if (m.nl < 2 || m.w <= 0) return -1.0;
+    const double mx = m.sx / m.w, my = m.sy / m.w;
+    const double var = m.sxx / m.w - mx * mx;
+    double b = var > 64.0 * 64.0 ? (m.sxy / m.w - mx * my) / var : 0.0;
+    if (b < 0) b = 0;
+    return my + b * (rows - mx);
+}
+
+void Scheduler::rwc_note_locked(int kind, int64_t rows, int64_t n_dec, double ms) {
+    RwcModel& m = rwc_;
+    if (!(ms > 0)) return;
+    if (kind == 0) {
+        const double r = (double)rows;
+        m.w = m.w * kRwcDecay + 1.0;
+        m.sx = m.sx * kRwcDecay + r;
+        m.sy = m.sy * kRwcDecay + ms;
+        m.sxx = m.sxx * kRwcDecay + r * r;
+        m.sxy = m.sxy * kRwcDecay + r * ms;
+        ++m.nl;
+        ++rwc_n_[6];
+        return;
+    }
+    if (n_dec <= 0) return;
+    const int b = rwc_bucket(n_dec);
+    if (kind == 1) {
+        const double L = rwc_lone((double)rows);
+        if (L < 0) return;
+        const double x = ms - L;
+        m.x[b] = m.nx[b] > 0 ? m.x[b] + kRwcEma * (x - m.x[b]) : x;
+        ++m.nx[b];
+        ++rwc_n_[7];
+    } else if (kind == 2) {
+        m.d[b] = m.nd[b] > 0 ? m.d[b] + kRwcEma * (ms - m.d[b]) : ms;
+        ++m.nd[b];
+        ++rwc_n_[8];
+    }
+}
+
+void Scheduler::rwc_note(int kind, int64_t rows, int64_t n_dec, double ms) {
+    std::lock_guard<std::mutex> lk(mu_);
+    rwc_note_locked(kind, rows, n_dec, ms);
+}
+
+/* The step plan_ holds, classified: one prefill entry of a last piece alone (a lone step), the same beside decode rows (a ride
+ * step: under BI chunking 5 only TLR / RWC put a prefill beside decode rows), decode rows only. */
+void Scheduler::rwc_sample_locked(double ms) {
+    int64_t n_pf = 0, n_dec = 0, rows = 0;
+    bool last = false;
+    for (const StepEntry& e : plan_.e) {
+        if (e.is_prefill) { ++n_pf; rows += e.n_tokens; last = e.produces_token; }
+        else ++n_dec;
+    }
+    if (n_pf == 1 && n_dec == 0 && last) rwc_note_locked(0, rows, 0, ms);
+    else if (n_pf == 1 && n_dec > 0 && last) rwc_note_locked(1, rows, n_dec, ms);
+    else if (n_pf == 0 && n_dec > 0) rwc_note_locked(2, 0, n_dec, ms);
+}
+
+void Scheduler::rwc_sample_now(double ms) {
+    std::lock_guard<std::mutex> lk(mu_);
+    rwc_sample_locked(ms);
+}
+
+/* qamd lever RWC: the queue's first request may ride a turn of n_dec decoders -- fresh (no output, not preempted / kept, no
+ * media / embed), its whole prompt at most N rows, within the shared budget beside the decoders' rows (1 + the deepest window
+ * each, the depth the step will take bounded by --num-speculative-tokens), and under lever CST the turn's MTP history pass able
+ * to stage every running decoder with it (TLR's test). Its own history (a prefix hit) is known only at the admission. */
+bool Scheduler::rwc_head_ok(int64_t n, int64_t n_dec) {
+    return ride_fits(*reqs_[(size_t)waiting_[0]], n, n_dec);
+}
+
+/* rwc_head_ok's test for one waiting request (qamd lever RWF asks it for SRB's pick too) */
+bool Scheduler::ride_fits(const SchedReq& w, int64_t n, int64_t n_dec) {
+    const Request* wr = w.req.get();
+    if (!wr) return false;
+    const int64_t rows = (int64_t)wr->prompt.size();
+    const int64_t dec_tok = 1 + std::max<int64_t>((int64_t)std::max(cfg_.n_spec, 0), (int64_t)draft_.step_window());
+    if (w.rwc_no || wr->embed || wr->media || wr->state == ReqState::Preempted || w.keep_whole >= 0 || !wr->output.empty() ||
+        wr->n_computed != 0 || w.seq_len() != rows || rows <= 0 || rows > n || rows + n_dec * dec_tok > mixed_now_)
+        return false;
+    if (!kvcst_on()) return true;
+    const int32_t cg = kvcst().group;
+    const int64_t cbs = kvcst().bs > 0 ? kvcst().bs : 1;
+    const int64_t cslack = (2 * (1 + (int64_t)std::max(cfg_.n_spec, 0)) + 2 + cbs - 1) / cbs + 1;
+    int64_t cst_blocks = (rows + cbs - 1) / cbs + cslack;
+    for (int32_t sl : running_) {
+        const SchedReq& q = *reqs_[(size_t)sl];
+        if (!q.req || !q.running) continue;
+        cst_blocks += (int64_t)kv_->block_table(q.req->id, cg).size() + cslack;
+    }
+    return kvcst_fits(cst_blocks);
+}
+
+/* 1 ride (the model: x < d + margin), 2 a ride while the bucket's x is unknown (fewer than 2 rides measured), 3 a probe ride
+ * (every kRwcProbe-th eligible turn takes the branch the model did not); 0 declined, 4 a lone step while L (4 lone steps) or the
+ * bucket's d (2) is unknown, 5 a probe lone step. */
+int Scheduler::rwc_decide(int64_t n_dec) {
+    const int b = rwc_bucket(n_dec);
+    const int64_t e = ++rwc_.elig[b];
+    if (rwc_.nx[b] < 2) return 2;
+    if (rwc_.nl < 4 || rwc_.nd[b] < 2) return 4;
+    const bool cheap = rwc_.x[b] < rwc_.d[b] + rwc_margin_ms();
+    if (e % kRwcProbe == 0) return cheap ? 5 : 3;
+    return cheap ? 1 : 0;
+}
+
+/* n < 0: the first ride; else every 2,000 eligible turns */
+void Scheduler::rwc_log(int64_t n) {
+    if (n >= 0 && n - rwc_logged_ < 2000) return;
+    if (n >= 0) rwc_logged_ = n;
+    const RwcModel& m = rwc_;
+    char xd[256];
+    int k = 0;
+    for (int b = 0; b < 4 && k < (int)sizeof(xd); ++b)
+        k += std::snprintf(xd + k, sizeof(xd) - (size_t)k, "%s%d-%d %.1f / %.1f (%lld / %lld)", b ? ", " : "", 8 * b + 1, 8 * b + 8,
+                           m.nx[b] ? m.x[b] : -1.0, m.nd[b] ? m.d[b] : -1.0, (long long)m.nx[b], (long long)m.nd[b]);
+    const double l1 = rwc_lone(1024.0), l2 = rwc_lone(2048.0);
+    RAD_INFO("fn4 sched_bi_rwc %d (qamd lever RWC): %lld fresh prompts rode BI5's decode turn (%lld exploring, %lld probes either way), "
+             "%lld turns the model declined, %lld exploring lone steps, %lld turns whose first waiting request was not eligible or not admitted; "
+             "model: L(1024) %.1f ms, L(2048) %.1f ms (%lld lone steps), X / D ms by the turn's decoders %s, margin %.1f ms",
+             fn4::sched_bi_rwc(), (long long)rwc_n_[0], (long long)rwc_n_[3], (long long)rwc_n_[2], (long long)rwc_n_[1],
+             (long long)rwc_n_[4], (long long)rwc_n_[5], l1, l2, (long long)m.nl, xd, rwc_margin_ms());
+}
+
+/* qamd lever RWF (fn4 sched_bi_rwf = M, 04.12.2026). WHY (RWC2-g2, gpu02, mb c32, the step log): RWC rode 23 of 127 newcomers
+ * in its two B blocks, every ride on BI5's decode turn right after another newcomer's lone step; 98 of the 104 lone steps came
+ * on a step that was NOT a turn, where lever SRB (sched_bi_srpt 20000 in the served form) had already picked the waiting
+ * newcomer (srb_wslot_) and RWC's gate term 'srb_wslot_ < 0' skipped the gate -- no counter, no log line. RWF rides that
+ * request instead: on the step that would run a waiting request's lone step (SRB's pick, else the queue's head) and on BI5's
+ * decode turn, with no running prompt holding a piece (before SRB's choice) and at least M decoders, it rides the decode rows'
+ * step when ride_fits (RWC's head test: fresh, never refused a ride, whole prompt <= the rows cap, budget beside the decoders,
+ * CST) and the prefix cache's probe finds no cached rows (own history 0 known BEFORE the step is chosen, so a follow-up turn
+ * keeps its lone step in place; the admission checks it again). No model: the mb step logs price a ride below the decode step
+ * it saves at every load (ride - lone fit vs a decode step: -5.8 / -6.0 / -11.1 / -13.7 ms at 1-8 / 9-16 / 17-24 / 25-32
+ * decoders in GO-BISC, -3.8 / -7.3 / -10.5 / -11.8 in RWC2-g2); M is the switch. */
+static int64_t rwf_rows_env() {
+    static const int64_t r = [] {
+        const char* v = std::getenv("RADIANCE_SCHED_RWF_ROWS");
+        const long n = v && *v ? std::strtol(v, nullptr, 10) : 2048;
+        return (int64_t)(n >= 1 && n <= 65536 ? n : 2048);
+    }();
+    return r;
+}
+
+int64_t Scheduler::rwf_rows() const { return rwf_rows_ > 0 ? rwf_rows_ : rwf_rows_env(); }
+
+/* 0 = slot's request may ride a step of n_dec decoders; 1 not eligible (ride_fits); 2 the probe finds cached rows */
+int Scheduler::rwf_check(int32_t slot, int64_t n_dec) {
+    SchedReq& w = *reqs_[(size_t)slot];
+    if (!w.req || !ride_fits(w, rwf_rows(), n_dec)) return 1;
+    if (pc_) {
+        if (w.srb_est < 0) {   /* SRB's estimate (rows past the cache's hit), once a request: SRB reads the same */
+            const int64_t hit = pc_->probe(*w.req);
+            w.srb_est = hit >= 0 ? std::max<int64_t>(1, w.seq_len() - hit) : w.seq_len();
+        }
+        if (w.srb_est < w.seq_len()) return 2;
+    }
+    return 0;
+}
+
+/* n < 0: the first ride; else every 64 decisions (a screen reads the causes block by block) */
+void Scheduler::rwf_log(int64_t n) {
+    if (n >= 0 && n - rwf_logged_ < 64) return;
+    if (n >= 0) rwf_logged_ = n;
+    RAD_INFO("fn4 sched_bi_rwf %d (qamd lever RWF): %lld fresh prompts rode the decode rows' step of %lld decisions; declined: "
+             "%lld fewer decoders, %lld a cached prefix (probe), %lld not eligible; %lld decided but not asked, %lld refused at "
+             "the admission; rows cap %lld",
+             fn4::sched_bi_rwf(), (long long)rwf_n_[0], (long long)rwf_n_[4], (long long)rwf_n_[3], (long long)rwf_n_[2],
+             (long long)rwf_n_[1], (long long)rwf_n_[5], (long long)rwf_n_[6], (long long)rwf_rows());
 }
 
 int64_t Scheduler::interleave_steps() const {
@@ -3641,6 +3831,22 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve, int64_t w
          * it. An embedding input is never resumed, so it takes no checkpoint. */
         const int64_t rest = target - (int64_t)r.n_computed;
         want = rest <= budget ? rest : 0;
+    } else if (whole_max > 0 && rwc_admit_) {
+        /* qamd lever RWC (fn4 sched_bi_rwc): the rest runs as ONE piece from position 0 (own history 0: no prefix hit, no
+         * snapshot to restore, no replay), and only where that is the piece an idle engine plans from 0 (alone's span rule,
+         * the interval, the tail snapshot row: the DST bypass's whole-piece test), within N and the room; lever TMG
+         * (sched_tail_inner >= 5): a piece with its tail inside stays a lone step (TLR's rule). Else it waits for its lone
+         * step, unmarked. */
+        const int64_t rest = target - (int64_t)r.n_computed;
+        want = 0;
+        if (r.n_computed == 0 && s.ckpt_src < 0 && r.cr_end <= 0 && rest <= whole_max && rest <= budget) {
+            const bool keep = span_now_;
+            span_now_ = alone_spans(r, target);
+            int64_t ck = -1;
+            const int64_t alone = plan_chunk(0, chunk_end(r, target), cfg_.max_tok, &ck, r.checkpoint_at, &r);
+            span_now_ = keep;
+            if (alone == rest && !(tail_inner_sw_ >= 5 && ck > 0 && ck < rest)) { want = rest; ckpt = ck; }
+        }
     } else if (whole_max > 0) {
         /* lever DST, sched_short_bypass on a held step: the uncached rest runs as ONE piece, and only where that is the piece
          * an idle engine plans from here (alone's span rule as bi_chunk_plan applies it, the interval, the tail
@@ -3686,7 +3892,10 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve, int64_t w
          * to what really has to run. */
         const int64_t cap = busy_cap(r.n_computed, target, budget, reserve, !plan_.e.empty());
         const int64_t end = chunk_end(r, target);
+        span_lone_ = l84_admit_span_;   /* qamd lever L84: an idle engine's one prompt (a resume at a grid point spans from there) */
         want = plan_chunk(r.n_computed, end, cap, &ckpt, r.checkpoint_at, &r);
+        span_lone_ = 0;
+        if (l84_admit_span_ > 0 && want > geo_.span * geo_.checkpoint_interval) { ++l84_n_[0]; l84_n_[1] += want; }
         /* A run read both ways (bidi_fit) the share cannot hold takes the step instead. */
         if (want <= 0 && cap < budget && prog_->encoder.bidirectional)
             want = plan_chunk(r.n_computed, end, budget, &ckpt, r.checkpoint_at, &r);
@@ -4468,20 +4677,50 @@ const RadBatch* Scheduler::step() {
      * step a chunk (the stall a per-sequence K pin would save). */
     int32_t bi_lone_slot = -1;
     bool bi_lone_admit = false;
+    int32_t l84_slot = -1;   /* qamd lever L84: the prompt running alone this step (its chunk at l84_span intervals) */
+    int64_t l84_span = 0;
     bool bi5_turn = false;   /* lever TLR: this step is BI5's decode rows' turn */
     srb_wslot_ = -1;   /* lever SRB: this step's choice only (a step under another chunking, or after a POST, carries none) */
+    int rwc_kind = -1;       /* qamd lever RWC: this step's decision (rwc_decide), -1 none */
+    bool rwc_ride = false;   /* qamd lever RWC: this step is the decode rows' turn with the queue's first request riding it */
+    bool rwf_ride = false;   /* qamd lever RWF: this step is the decode rows' step with rwf_slot's request riding it */
+    int32_t rwf_slot = -1;
     if (bi_chunk_ == 5) {
         bool any_dec = false;
+        int64_t n_dec = 0;   /* qamd lever RWC: the decoders a turn would carry */
         for (int32_t sl : running_) {
             const SchedReq& q = *reqs_[(size_t)sl];
             if (!q.req || !q.running) continue;
             const Request& rr = *q.req;
             const bool pf = rr.n_computed < (int64_t)rr.prompt.size() || rr.n_computed + 1 < q.seq_len();
-            if (!pf) any_dec = true;
+            if (!pf) { any_dec = true; ++n_dec; }
             else if (bi_lone_slot < 0) bi_lone_slot = sl;
         }
+        const bool pf_running = bi_lone_slot >= 0;   /* qamd lever RWF: a running prompt holds a piece (before SRB's choice) */
         const bool admit_possible = !waiting_.empty() && !free_cards_.empty() &&
                                     (int64_t)running_.size() < cfg_.max_seqs;
+        /* qamd lever L84 (fn4 sched_lone_span): the one prompt running ALONE -- the only running request, prefilling, no decode row,
+         * nobody waiting, no lanes -- plans its chunk at the lone span (the running loop below, l84_slot) */
+        /* (an idle engine's ONE waiting prompt too: its admission's first chunk, admit_one's plan -- a resume at a grid point) */
+        l84_admit_span_ = 0;
+        const bool l84_run = bi_lone_slot >= 0 && running_.size() == 1 && waiting_.empty();
+        const bool l84_adm = bi_lone_slot < 0 && running_.empty() && waiting_.size() == 1 && admit_possible;
+        if (const int ls = !lanes_ ? fn4::sched_lone_span() : 0; ls > 0 && !any_dec && (l84_run || l84_adm)) {
+            const int64_t I = geo_.checkpoint_interval;
+            if (geo_.span > 1 && cfg_.prefill_span > 1 && ls > geo_.span && ls % geo_.span == 0 && I > 0 && (int64_t)ls * I <= cfg_.max_tok) {
+                if (l84_run) l84_slot = bi_lone_slot;
+                else l84_admit_span_ = ls;
+                l84_span = ls;
+            } else {
+                ++l84_n_[2];
+                if (l84_warned_ != ls) {
+                    l84_warned_ = ls;
+                    RAD_WARN("fn4 sched_lone_span %d (qamd lever L84): inert -- needs a multiple of the start's span %lld above it and "
+                             "--max-num-batched-tokens %lld >= %d x the interval %lld", ls, (long long)geo_.span, (long long)cfg_.max_tok,
+                             ls, (long long)I);
+                }
+            }
+        }
         /* qfn-on-ds lever SRB (fn4 sched_bi_srpt, Qwen loop round 58): the lone step's prompt by the fewest rows left, a
          * waiting one admitted ahead where its rows past the cache's hit are fewer (srb_choose); 0 = the FIFO choice above */
         /* IDEAS lever KPC (fn4 sched_bi_kpiece = k, ~/gpu/ds41/tp8/ideas/STATE.md item 6; HYPERFLARE-IDEAS row 5): up to k
@@ -4496,13 +4735,50 @@ const RadBatch* Scheduler::step() {
         if (const int srb = fn4::sched_bi_srpt(); srb > 0 && !lanes_ && !turn &&
                                                   (bi_lone_slot >= 0 || admit_possible))
             srb_choose(admit_possible, srb, bi_lone_slot);
-        if (turn) {
-            hold_prefill = true;            /* the decode rows' turn: no prefill, no admission */
+        /* qamd lever RWC (fn4 sched_bi_rwc, 03.12.2026; GO-BISC: a fresh newcomer's piece beside the c32 decode rows cost 31.6
+         * ms over its lone step, the turn it saved ~45 ms + 3.3 ms): where the queue's first request would take the next step
+         * -- its lone step now, or the one after this turn -- and no running prompt has a piece left, a FRESH request (no
+         * output, not preempted / kept, no media / embed) whose whole prompt is at most N rows, fits the shared budget beside
+         * the decoders and, under lever CST, the turn's MTP history pass with them, rides the decode rows' turn instead when
+         * the run's ride model says it is cheaper (rwc_decide: X < D + margin, with exploration and probes). The admission
+         * below takes it only from position 0 (own history 0) and only as the one piece its alone plan gives it
+         * (admit_one, rwc_admit_); otherwise the turn runs its decode rows alone and the request its lone step next. */
+        const int64_t rwc_n = !lanes_ ? (int64_t)fn4::sched_bi_rwc() : 0;
+        /* qamd lever RWF (fn4 sched_bi_rwf = M, 04.12.2026; rwf_check above): the request this step would run alone -- SRB's pick,
+         * else the queue's head -- or, on BI5's turn, the queue's head rides the decode rows' step instead, model-free, when the
+         * step carries at least M decoders, no running prompt holds a piece, and it is fresh, one alone piece within the rows
+         * cap and the budget, CST-stageable and uncached by the probe; the admission below takes it from position 0 only
+         * (admit_one, rwc_admit_). Ahead of RWC: RWC decides as before where RWF does not ride. */
+        const int64_t rwf_m = !lanes_ ? (int64_t)fn4::sched_bi_rwf() : 0;
+        if (rwf_m > 0 && any_dec && !pf_running && bi_lone_slot < 0 && admit_possible && (turn || kpc <= 1)) {
+            const int32_t cand = srb_wslot_ >= 0 ? srb_wslot_ : waiting_[0];
+            const int why = n_dec < rwf_m ? 3 : rwf_check(cand, n_dec);
+            ++rwf_n_[4];
+            if (why == 0) {
+                rwf_ride = true;
+                rwf_slot = cand;
+            } else {
+                ++rwf_n_[why];
+            }
+            rwf_log(rwf_n_[4]);
+        }
+        if (!rwf_ride && rwc_n > 0 && any_dec && bi_lone_slot < 0 && admit_possible && srb_wslot_ < 0 && (turn || kpc <= 1)) {
+            if (rwc_head_ok(rwc_n, n_dec)) {
+                rwc_kind = rwc_decide(n_dec);
+                rwc_ride = rwc_kind == 1 || rwc_kind == 2 || rwc_kind == 3;
+                if (!rwc_ride) ++rwc_n_[rwc_kind == 0 ? 1 : rwc_kind == 4 ? 4 : 2];
+            } else {
+                ++rwc_n_[5];
+            }
+            rwc_log(rwc_n_[0] + rwc_n_[1] + rwc_n_[4] + rwc_n_[5] + rwc_n_[2]);
+        }
+        if (turn || rwc_ride || rwf_ride) {
+            hold_prefill = true;            /* the decode rows' turn: no prefill, no admission (RWC / RWF: its rider only) */
             bi_lone_slot = -1;
             bi_lone_last_ = false;
             bi5_turn = true;
             bi_lone_run_ = 0;
-            if (kpc > 1) ++kpc_n_[1];
+            if (kpc > 1 && turn) ++kpc_n_[1];
         } else if (bi_lone_slot >= 0 || admit_possible) {
             bi_lone_admit = bi_lone_slot < 0;
             bi_lone_run_ = any_dec && bi_lone_last_ ? bi_lone_run_ + 1 : 1;
@@ -4606,6 +4882,11 @@ const RadBatch* Scheduler::step() {
      * whose alone piece is its LAST piece of at most N rows rides the turn (below, at the held-prefill branch) */
     const int64_t tlr_rows = bi5_turn && !lanes_ ? (int64_t)fn4::sched_bi_ride() : 0;
     bool tlr_used = false;
+    /* qamd lever RWC (fn4 sched_bi_rwc): in BI5's decode rows' turn where no running prompt rode (TLR), the queue's first request
+     * may ride as its one alone piece (the admission below, rwc_try) */
+    const int64_t rwc_rows = bi5_turn && !lanes_ ? (int64_t)fn4::sched_bi_rwc() : 0;
+    /* qamd lever RWF (fn4 sched_bi_rwf): the decided request rides as its one alone piece (the admission below, rwf_try) */
+    const int64_t rwf_rows_now = bi5_turn && rwf_ride && !lanes_ ? rwf_rows() : 0;
 
     /* ---------------------------------------------------------- running requests first */
     /* Continuous batching: requests already holding blocks are served before new ones are
@@ -4735,7 +5016,23 @@ const RadBatch* Scheduler::step() {
         /* fn4 BI chunking 5 / 6 (the Qwen line): a lone step holds its one prefill, nothing else */
         else if ((bi_chunk_ == 5 || bi6_lone) && (bi_lone_admit || (bi_lone_slot >= 0 && slot != bi_lone_slot))) { ++i; continue; }
         else if (prefill && bi_chunk_ == 5) {
+            span_lone_ = slot == l84_slot ? l84_span : 0;   /* qamd lever L84: only this plan, only the prompt running alone */
             want = plan_chunk(r.n_computed, chunk_end(r, target), budget, &ckpt, r.checkpoint_at, &r);
+            span_lone_ = 0;
+            if (slot == l84_slot && want > 0) {
+                const int64_t I = geo_.checkpoint_interval;
+                if (want > geo_.span * I) {
+                    ++l84_n_[0];
+                    l84_n_[1] += want;
+                    if (l84_n_[0] == 1 || l84_n_[0] - l84_logged_ >= 500) {
+                        l84_logged_ = l84_n_[0];
+                        RAD_INFO("fn4 sched_lone_span %lld (qamd lever L84): %lld steps of a prompt running alone took the lone span (%lld rows; "
+                                 "this one sequence %llu rows %lld..%lld, snapshot %lld); every other step at the start's span %lld",
+                                 (long long)l84_span, (long long)l84_n_[0], (long long)l84_n_[1], (unsigned long long)r.id,
+                                 (long long)r.n_computed, (long long)(r.n_computed + want), (long long)ckpt, (long long)geo_.span);
+                    }
+                }
+            }
             if (want <= 0) { ++i; continue; }
             /* qamd L1 levers LGF / TIF-lone (sched_tail_inner 6 / 7): the lone step's tail counted by form, logged at the first
              * of each and every 500 */
@@ -5079,6 +5376,25 @@ const RadBatch* Scheduler::step() {
     /* lever DST (sched_short_bypass): a held step admits too, but only a waiting request whose uncached rest is one whole
      * piece of its alone plan of at most bypass_now_ rows (admit_one's whole_max); the rest of the queue keeps its place. */
     const bool bypass = hold_prefill && bypass_now_ > 0;
+    /* qamd lever RWC (fn4 sched_bi_rwc, 03.12.2026; GO-BISC: a fresh newcomer's piece beside the c32 decode rows cost 31.6 ms
+     * over its lone step, the turn it saved ~45 ms + 3.3 ms): BI5's decode turn, every decoder planned and no running prompt's
+     * last piece riding it (TLR), admits the queue's FIRST request as a rider when it is fresh (no output, not preempted /
+     * kept, no media / embed), its whole prompt is at most N rows and fits beside the decoders, the turn's MTP history pass
+     * can stage every sequence with it (lever CST, TLR's test) and the run's ride model says the ride is cheaper than the turn
+     * it saves (rwc_decide); admit_one then takes it only from position 0 (own history 0) and only as the one piece its alone
+     * plan gives it (rwc_admit_), so its rows are its alone piece and the decode rows their decode rows (TLR / BI6's MIXED step) */
+    const bool rwc_try = rwc_ride && rwc_rows > 0 && hold_prefill && !bypass && !tlr_used && !preempted_here && !plan_.e.empty() &&
+                         !waiting_.empty() && !free_cards_.empty() && (int64_t)running_.size() < cfg_.max_seqs &&
+                         (int64_t)plan_.e.size() < cfg_.max_seqs;
+    if (rwc_ride && !rwc_try) ++rwc_n_[5];   /* decided, but the turn took a TLR rider / the step changed under it */
+    /* qamd lever RWF (fn4 sched_bi_rwf): the decode rows' step admits the decided request (rwf_slot: SRB's pick or the queue's
+     * head) as its rider, under RWC's conditions for the step -- every decoder planned, no TLR rider, nothing preempted -- and
+     * the same admission (admit_one with rwc_admit_: from position 0, its one alone piece within the rows cap); one attempt */
+    const bool rwf_try = rwf_ride && rwf_rows_now > 0 && hold_prefill && !bypass && !tlr_used && !preempted_here &&
+                         !plan_.e.empty() && !waiting_.empty() && !free_cards_.empty() &&
+                         (int64_t)running_.size() < cfg_.max_seqs && (int64_t)plan_.e.size() < cfg_.max_seqs;
+    bool rwf_asked = false;
+    if (rwf_ride && !rwf_try) ++rwf_n_[5];   /* decided, but the step changed under it (a TLR rider, a preemption, no room) */
     /* lever CBH (fn4 sched_cb_hold_ms): on a step that would ask the queue, a co-batch hold may keep it from asking (cbh_decide);
      * once it ends the walk below runs as without the switch. Off with no hold standing: not entered. */
     bool cb_held = false;
@@ -5088,7 +5404,8 @@ const RadBatch* Scheduler::step() {
         if (d == kCbhHold) { cbh_hold(now); cb_held = true; }
         else cbh_release(d, now);
     }
-    if (!preempted_here && !cb_held && (!hold_prefill || bypass) && !((bi_chunk_ == 5 || bi6_lone) && !bi_lone_admit)) {
+    if (!preempted_here && !cb_held && (!hold_prefill || bypass || rwc_try || rwf_try) &&
+        !((bi_chunk_ == 5 || bi6_lone) && !bi_lone_admit && !rwc_try && !rwf_try)) {
         /* `at` walks the queue and `took_` is what it admitted: a request whose media is not
          * encoded yet stays where it is and the one behind it is asked, so the queue is compacted
          * after the walk rather than cut at its front. */
@@ -5102,9 +5419,12 @@ const RadBatch* Scheduler::step() {
                (int64_t)plan_.e.size() < cfg_.max_seqs && (budget > 0 || noa_room() > 0)) {
             /* A step planned for one prefill holds that one (span_now_ above). */
             if (cfg_.prefill_span > 1 && span_now_ && !plan_.e.empty()) break;
-            if ((bi_chunk_ == 5 || bi6_lone) && !plan_.e.empty()) break;   /* fn4 BI 5 / 6: one admission, alone in its step */
+            if (rwc_try && at > 0) break;   /* qamd lever RWC: the queue's first request, one attempt */
+            if (rwf_try && rwf_asked) break;   /* qamd lever RWF: one attempt */
+            if ((bi_chunk_ == 5 || bi6_lone) && !plan_.e.empty() && !rwc_try && !rwf_try) break;   /* fn4 BI 5 / 6: one admission, alone in its step */
             int32_t slot = waiting_[at];
             SchedReq& s = *reqs_[(size_t)slot];
+            if (rwf_try && slot != rwf_slot) { ++at; continue; }   /* qamd lever RWF: only the request it decided for */
             /* lever DST: on a held step only a fresh request not turned away before is asked */
             if (bypass && (s.bypass_no || !s.req || s.req->embed || s.req->media ||
                            s.req->state == ReqState::Preempted)) { ++at; continue; }
@@ -5192,13 +5512,48 @@ const RadBatch* Scheduler::step() {
             if (bi_pf_full()) break;
             admit_full_ = 0;
             admit_next_step_ = false;
-            const int as = admit_one(s, budget, bypass ? 0 : areserve, bypass ? bypass_now_ : 0);
+            rwc_admit_ = rwc_try || rwf_try;
+            const int as = rwc_try ? admit_one(s, budget, 0, rwc_rows)
+                         : rwf_try ? admit_one(s, budget, 0, rwf_rows_now)
+                                   : admit_one(s, budget, bypass ? 0 : areserve, bypass ? bypass_now_ : 0);
+            rwc_admit_ = false;
+            if (rwf_try) {   /* qamd lever RWF: a ride, or the request takes its lone step next (history found here, not one piece, blocks) */
+                rwf_asked = true;
+                if (as == RAD_OK) {
+                    ++rwf_n_[0];
+                    if (rwf_n_[0] == 1) rwf_log(-1);
+                    static const bool log_steps = std::getenv("RADIANCE_LOG_STEPS") != nullptr;
+                    if (log_steps)
+                        RAD_INFO("fn4 sched_bi_rwf %d (qamd lever RWF): ride %lld -- request %llu, %lld rows from 0, beside %lld decode "
+                                 "rows of %zu sequences", fn4::sched_bi_rwf(), (long long)rwf_n_[0], (unsigned long long)s.req->id,
+                                 (long long)s.sched_tokens, (long long)plan_.n_tok, plan_.e.size());
+                } else {
+                    ++rwf_n_[6];
+                    s.rwc_no = true;   /* its lone step next, never another try */
+                    static const bool log_refused = std::getenv("RADIANCE_LOG_STEPS") != nullptr;
+                    if (log_refused)
+                        RAD_INFO("fn4 sched_bi_rwf %d (qamd lever RWF): refused %lld -- request %llu at the admission (%d: history found "
+                                 "there, not one piece, no room or blocks); its lone step next", fn4::sched_bi_rwf(),
+                                 (long long)rwf_n_[6], (unsigned long long)s.req->id, as);
+                }
+            }
+            if (rwc_try) {   /* qamd lever RWC: a ride, or the request waits for its lone step (history > 0, not one piece, blocks) */
+                if (as == RAD_OK) {
+                    ++rwc_n_[0];
+                    if (rwc_kind == 2) ++rwc_n_[3];
+                    else if (rwc_kind == 3) ++rwc_n_[2];
+                    if (rwc_n_[0] == 1) rwc_log(-1);
+                } else {
+                    ++rwc_n_[5];
+                    s.rwc_no = true;   /* its lone step next, never another try (no turn after turn waiting for it) */
+                }
+            }
             if (hn_on_) ++hn_.asked;
             /* tp8 loop P44: the KV valve for a chosen waiting prompt the pool cannot take now (it chooses nobody until admitted) */
             if (as == RAD_OK) s.srf_kv = false;
             else if (as == kAdmitWait && srf_on_ && slot == srf_wslot_) s.srf_kv = true;
             /* qfn-on-ds lever SRB: the pool refused the chosen prompt -- the next choices pass it over for a while */
-            if (as != RAD_OK && srb_wslot_ >= 0 && slot == srb_wslot_) {
+            if (as != RAD_OK && srb_wslot_ >= 0 && slot == srb_wslot_ && !rwf_try) {   /* RWF: rwc_no, its lone step next */
                 s.srb_refused_us = srb_clock_ ? srb_clock_() : mono_us();
                 ++srb_n_[kSrbRefused];
             }
@@ -5282,6 +5637,7 @@ const RadBatch* Scheduler::step() {
             took_.push_back(at);
             ++at;
         }
+        if (rwf_try && !rwf_asked) ++rwf_n_[5];   /* qamd lever RWF: the walk never asked it (a hold, a closed request) */
         /* lever CBH's mix counts (any setting): steps that admitted two or more waiting requests, and steps that admitted one */
         if (took_.size() >= 2) { ++cbh_n_[7]; cbh_n_[8] += (int64_t)took_.size(); }
         else if (took_.size() == 1) ++cbh_n_[9];
@@ -5465,8 +5821,10 @@ const RadBatch* Scheduler::step() {
         if (planned) { psk_step_ = step_; ++m_.psk_planned_steps; }
     }
     step_start_ = std::chrono::steady_clock::now();
+    sc_open_plan(sc_cur_, plan_, step_start_);   /* AGX-CLEAN-1203 (fn4 step_cls; nothing at 0) */
     const RadBatch* b = lost_restore ? nullptr : builder_.build(plan_, *kv_, step_);
     if (!b) {
+        sc_cancel(*sc_trk_, sc_cur_);   /* AGX-CLEAN-1203: nothing ran */
         /* Staging failed. Nothing was computed, so nothing is committed and n_computed did not
          * advance: the next step re-schedules the same chunks on the KV already allocated. The
          * step is not left open, or the engine would deadlock waiting for its commit.
@@ -5875,8 +6233,11 @@ const RadBatch* Scheduler::nca_ahead_locked() {
     if (lost)
         RAD_ERR("sequence %llu was to resume from checkpoint slot %d, which the store no longer holds; its hit is given back "
                 "and its prompt prefilled again (lever NCA)", (unsigned long long)pe.seq, (int)pe.ckpt_restore);
+    /* AGX-CLEAN-1203: the piece's class record opens at its issue, inside the step in flight (its time runs from here) */
+    sc_open_plan(sc_next_, plan_next_, std::chrono::steady_clock::now());
     const RadBatch* b = lost ? nullptr : builder_.build(plan_next_, *kv_, step_);
     if (!b) {
+        sc_cancel(*sc_trk_, sc_next_);   /* AGX-CLEAN-1203: given back, nothing ran */
         /* as step()'s failed staging: nothing ran; a restore's hit is given back and the request queued again, any other
          * stays running and the next step() plans the same chunk on the KV it holds */
         s.entry_next = -1;
@@ -6075,6 +6436,10 @@ void Scheduler::promote_next() {
             s.sched_tokens = plan_.e[i].n_tokens;
         }
         step_start_ = std::chrono::steady_clock::now();
+        /* AGX-CLEAN-1203: the piece's record (opened at its issue) is the step in flight's now */
+        sc_cancel(*sc_trk_, sc_cur_);
+        sc_cur_ = sc_next_;
+        sc_next_.on = false;
         if (!next_numbered_) ++step_;
         next_numbered_ = false;
         step_open_ = true;
@@ -6107,10 +6472,34 @@ void Scheduler::promote_next() {
     for (const StepEntry& e : plan_.e)
         if (e.n_spec == 0) ++m_.decode_rows_unspeculated;
     step_start_ = std::chrono::steady_clock::now();
+    sc_open_plan(sc_cur_, plan_, step_start_);   /* AGX-CLEAN-1203 (fn4 step_cls; nothing at 0) */
     if (!next_numbered_) ++step_;
     next_numbered_ = false;
     step_open_ = true;
     next_open_ = false;
+}
+
+/* ------------------------------------------------------------------ AGX-CLEAN-1203: step classes (stepcls.h) */
+/* Opens `s` for the step `p` describes, at `at` (the clock step_start_ uses), when fn4 step_cls is on; a record still open (a step
+ * that was never finished: the scheduler tests drive commit() alone) leaves the in-flight counts first. Under mu_. */
+void Scheduler::sc_open_plan(ScStep& s, const StepPlan& p, std::chrono::steady_clock::time_point at) {
+    sc_cancel(*sc_trk_, s);
+    if (fn4::step_cls() <= 0) return;
+    int64_t rows_dec = 0, rows_pf = 0, seqs_dec = 0;
+    for (const StepEntry& e : p.e) {
+        if (e.is_prefill) rows_pf += e.n_tokens;
+        else { rows_dec += e.n_tokens; ++seqs_dec; }
+    }
+    const int kind = rows_pf > 0 && seqs_dec > 0 ? 1 : rows_pf > 0 ? 2 : 0;
+    sc_open(*sc_trk_, s, kind, rows_dec, rows_pf, seqs_dec,
+            (int64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(at.time_since_epoch()).count());
+}
+
+void Scheduler::note_step_cross(int64_t xwait_ns, int64_t held_ns) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!sc_cur_.on) return;
+    sc_cur_.xwait_ns += std::max<int64_t>(0, xwait_ns);
+    sc_cur_.held_ns += std::max<int64_t>(0, held_ns);
 }
 
 /* ------------------------------------------------------------------ commit */
@@ -6411,6 +6800,27 @@ void Scheduler::step_finished() {
     const auto step_end = std::chrono::steady_clock::now();
     const int64_t ns =
         std::chrono::duration_cast<std::chrono::nanoseconds>(step_end - step_start_).count();
+    if (sc_cur_.on) {   /* AGX-CLEAN-1203: the step's class, its host time from its open (a piece issued ahead: its issue) */
+        /* the engine waited for the card iff the step sampled a row (collect_step: no rows, no sync) */
+        bool waited = false;
+        for (const StepEntry& e : plan_.e)
+            if (e.produces_token) { waited = true; break; }
+        const int c = sc_close(*sc_trk_, sc_cur_, waited);
+        const int64_t end_ns = (int64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(step_end.time_since_epoch()).count();
+        if (!waited && sc_cur_.kind == 2) {
+            ++m_.sc_pf_unwaited;
+            m_.sc_pf_unwaited_ns += std::max<int64_t>(0, end_ns - sc_cur_.t0_ns);
+            m_.sc_pf_unwaited_rows += sc_cur_.rows_pf;
+        }
+        ++m_.sc_steps[c];
+        m_.sc_ns[c] += std::max<int64_t>(0, end_ns - sc_cur_.t0_ns);
+        m_.sc_rows_dec[c] += sc_cur_.rows_dec;
+        m_.sc_rows_pf[c] += sc_cur_.rows_pf;
+        m_.sc_seqs_dec[c] += sc_cur_.seqs_dec;
+        m_.sc_tok[c] += step_decode_tok_;
+        m_.sc_xwait_ns[c] += sc_cur_.xwait_ns;
+        m_.sc_held_ns[c] += sc_cur_.held_ns;
+    }
     m_.step_ns += ns;
     if (plan_.phase == RAD_PHASE_DECODE) {
         m_.step_ns_decode += ns;
@@ -6432,6 +6842,8 @@ void Scheduler::step_finished() {
     /* --prefill-interleave auto's two step costs (interleave_steps). */
     if (wall > 0 && il_now_ < 0)
         step_cost_locked(plan_.phase != RAD_PHASE_DECODE, wall);
+    /* qamd lever RWC: the ride model's samples (BI5 lone steps of a last piece, ride steps, decode-only steps) */
+    if (wall > 0 && bi_chunk_ == 5 && !lanes_ && fn4::sched_bi_rwc() > 0) rwc_sample_locked(wall * 1e3);
     if (wall > 0) {
         constexpr double kWindowS = 1.0;
         const double f = std::exp(-aged / kWindowS);
@@ -7247,6 +7659,7 @@ int Scheduler::observed_requests(ReqStat* out, int max) const {
 SchedMetrics Scheduler::metrics_locked() const {
     SchedMetrics m = m_;
     m.step = step_;
+    m.sc_on = fn4::step_cls();   /* AGX-CLEAN-1203 */
     m.psk_mode = psk_mode_;   /* lever PSK design 2 */
     m.psk_k = psk_k_;
     m.psk_cr = psk_mode_ < 0 ? -1 : psk_cr_;   /* lever PSK-CR */

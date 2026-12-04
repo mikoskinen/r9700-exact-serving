@@ -153,6 +153,9 @@ struct OaiRequest {
     /* Control tokens this reply must be decoded as text, so `tool_parser` can see its structure.
      * See ITokenizer::detokenizer. */
     std::vector<std::string> preserved_tokens;
+    /* vLLM #71578: the dedicated tool-call wrapper ids whose places in the reply the server marks
+     * for the reader (ChatRender::wrapper_ids). Empty: the wrappers are read by spelling. */
+    std::vector<int32_t> wrapper_ids;
 
     /* /v1/embeddings */
     bool base64_embeddings = false;
@@ -500,6 +503,9 @@ public:
     /* Feed the text generated since the last push; returns the bytes for what it completed.
      * `is_final` says the generation is over, which resolves whatever the reader was holding. */
     std::string push(std::string_view appended, bool is_final);
+    /* vLLM #71578: the reply's bytes [at, at + len) are one dedicated wrapper token
+     * (IReplyReader::mark); given before the push that carries them. */
+    void mark(size_t at, size_t len) { if (reader_ && !finished_) reader_->mark(at, len); }
 
     /* What closes the choice: the finish reason, and this choice's `timings` when valid
      * (llama.cpp sends them on the final chunk). `u` is the request's usage, for the shapes that

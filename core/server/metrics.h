@@ -147,6 +147,12 @@ private:
     /* Seconds inside a step, all shapes and decode-only. Wall clock over a step count is not a
      * step time (see SchedMetrics::step_ns). */
     Counter c_step_secs_, c_step_secs_decode_;
+    /* AGX-CLEAN-1203 (core/sched/stepcls.h, fn4 step_cls): the step classes [decode_clean, decode_pf, mixed, prefill_lone,
+     * prefill_in] x [steps, seconds, decode rows, prefill rows, decode sequences, tokens, cross-node wait s, held s], and the
+     * switch as a gauge (render() names them). */
+    Counter c_sc_[5][8];
+    Counter c_sc_unw_[3];   /* prefill passes that sampled no row: count, host seconds, rows */
+    Gauge   g_sc_on_;
     /* Exact totals behind the rate gauges; see render(). */
     Counter c_prefill_tokens_, c_decode_tokens_, c_draft_tokens_, c_draft_accepted_;
     Counter c_draft_refills_, c_draft_refill_tokens_;

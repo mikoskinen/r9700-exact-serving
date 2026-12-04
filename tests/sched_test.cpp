@@ -1,6 +1,7 @@
 /* sched_test.cpp -- the scheduler, chunker, step batch, derivations and draft controller, against
  * fakes for core/mem and the device layer (sched_fakes.h).
  */
+#include "sched/geometry.h"
 #include "rad_test.h"
 
 #include "mm/processor.h"
@@ -19,6 +20,7 @@
 #include "server/sink.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <map>
@@ -1624,6 +1626,830 @@ TEST(qwen_round60_tlr_a_prompts_last_piece_rides_bi5s_decode_turn) {
     CHECK(rad::fn4::request("sched_tail_grid", 0, &err));
     CHECK(rad::fn4::request("sched_tail_inner", 0, &err));
     rad::fn4::apply_pending(1, da);
+}
+
+/* qamd lever RWC (fn4 sched_bi_rwc, 03.12.2026; GO-BISC's read: under chunking 6 a fresh newcomer's piece beside the c32 decode
+ * rows cost 31.6 ms over its lone step, the turn it saved ~45 ms + 3.3 ms): under BI chunking 5, BI5's decode turn admits the
+ * queue's first request as a rider when it is fresh, its own history is 0 and its whole prompt is ONE alone piece of at most N rows
+ * that fits beside the turn's decoders -- and the run's ride model says the ride is cheaper (X < D + 3.3 ms). PLAN COMPARE: the
+ * rider's piece (position, rows, snapshot row) is exactly its alone piece (the one its lone step plans with the switch off) and the
+ * decoder's rows are its own (the same positions, one row each, in the same order). The model decides: cheap -> it rides, costly ->
+ * its lone step, at the margin's edge either side, nothing measured -> it explores (rides). NEGATIVE CONTROLS: one row over N; the
+ * same prompt after one that published its snapshots (a prefix hit: history > 0, the lone step resumes it); chunking 6 (its own
+ * plan, the switch never acts). */
+TEST(qamd_rwc_a_fresh_prompt_rides_bi5s_decode_turn_when_the_model_says_cheaper) {
+    std::string err;
+    int da[rad::fn4::kSwitches];
+    const int len = 200;   /* one alone piece at interval 256, fitting the shared budget (256) beside d's row */
+    auto fixture = [&](Fixture& f, bool exact = true) {
+        f.build();                        /* interval 256, budget 512 */
+        f.cfg.prefill_span = 2;
+        f.cfg.prefix_exact = exact;       /* nearest (false): a hit at any block, so the same prompt run before is a hit */
+        CHECK_OK(f.start());
+        f.sch.set_tail_inner_capable(true);
+        f.sch.set_tail_inner_pieces(true);
+    };
+    auto pieces_alone = [&]() {
+        Fixture f;
+        fixture(f);
+        const uint64_t a = f.submit(len, 2);
+        std::vector<int32_t> pc;
+        for (int k = 0; k < 20 && f.sch.step(); ++k) {
+            for (const StepEntry& e : f.sch.plan().e)
+                if (e.seq == a && e.is_prefill) { pc.push_back(e.ctx_len); pc.push_back(e.n_tokens); pc.push_back(e.ckpt_tok); }
+            f.commit_plain();
+        }
+        return pc;
+    };
+    /* model: 0 nothing measured, 1 cheap (X 10 vs D 20 + 3.3), 2 costly (X 40), 3 the margin's edge below (X 23.2), 4 above (23.4) */
+    struct Out { std::vector<int32_t> got, dpos; int mixed = 0, lone = 0; int64_t n[9] = {}; int64_t xs = 0; };
+    auto run = [&](int bic, int rwc, int model, bool prior) {
+        CHECK(rad::fn4::request("sched_bi_chunk", bic, &err));
+        CHECK(rad::fn4::request("sched_bi_rwc", rwc, &err));
+        rad::fn4::apply_pending(0, da);
+        CHECK_EQ(rad::fn4::sched_bi_rwc(), rwc);
+        Out o;
+        Fixture f;
+        fixture(f, !prior);
+        if (model > 0) {
+            const double xm[] = {0, 10.0, 40.0, 23.2, 23.4};
+            for (int k = 0; k < 4; ++k) f.sch.rwc_note(0, 100 + 200 * k, 0, 30.0 + 0.1 * (100 + 200 * k));   /* L = 30 + 0.1 x rows */
+            for (int k = 0; k < 2; ++k) f.sch.rwc_note(2, 0, 1, 20.0);                                    /* D(1-8) = 20 ms */
+            for (int k = 0; k < 2; ++k) f.sch.rwc_note(1, len, 1, 30.0 + 0.1 * len + xm[model]);          /* X(1-8) */
+        }
+        if (prior) {   /* a cached conversation: `a` resumes at a hit (attention to 192, its snapshot at 128) */
+            f.pc.seed(len);
+            f.pc.lin = 128;
+            f.pc.src = 3;
+        }
+        auto rd = f.request(100, 300);
+        for (int i = 0; i < 100; ++i) rd->prompt[(size_t)i] = 30000 + i;   /* no prefix shared with `a` */
+        rd->ignore_eos = true;
+        const uint64_t d = f.add(std::move(rd));
+        if (prior) f.pc.attn_by[d] = 0;                                    /* d: no hit */
+        for (int k = 0; k < 3 && f.sch.step(); ++k) f.commit_plain();      /* d decodes */
+        const uint64_t a = f.submit(len, 2);
+        for (int k = 0; k < 12 && f.sch.step(); ++k) {
+            const StepPlan& p = f.sch.plan();
+            bool has_d = false;
+            const StepEntry* pa = nullptr;
+            for (const StepEntry& e : p.e) {
+                if (e.seq == d && !e.is_prefill) { has_d = true; o.dpos.push_back(e.ctx_len); o.dpos.push_back(e.n_tokens); }
+                if (e.seq == a && e.is_prefill) pa = &e;
+            }
+            if (pa) {
+                o.got.push_back(pa->ctx_len); o.got.push_back(pa->n_tokens); o.got.push_back(pa->ckpt_tok);
+                if (has_d) {
+                    ++o.mixed;
+                    const int64_t x0 = f.sch.rwc_count(7);
+                    f.sch.rwc_sample_now(99.0);                 /* a ride step, classified as step_finished does */
+                    o.xs += f.sch.rwc_count(7) - x0;
+                } else if (p.e.size() == 1) {
+                    ++o.lone;
+                }
+            }
+            f.commit_plain();
+        }
+        for (int k = 0; k < 9; ++k) o.n[k] = f.sch.rwc_count(k);
+        CHECK(rad::fn4::request("sched_bi_rwc", 0, &err));
+        CHECK(rad::fn4::request("sched_bi_chunk", 0, &err));
+        rad::fn4::apply_pending(1, da);
+        return o;
+    };
+    auto prefix_eq = [](const std::vector<int32_t>& x, const std::vector<int32_t>& y) {
+        const size_t n = std::min(x.size(), y.size());
+        return n >= 8 && std::equal(x.begin(), x.begin() + (long)n, y.begin());
+    };
+    const std::vector<int32_t> ref = pieces_alone();
+    REQUIRE(ref.size() == 3);                                /* one alone piece ... */
+    CHECK_EQ(ref[0], 0);
+    CHECK_EQ(ref[1], len);                                   /* ... the whole prompt from position 0 */
+    const Out off = run(5, 0, 1, false);
+    CHECK(off.got == ref);                                   /* today: the piece in its lone step */
+    CHECK_EQ(off.mixed, 0);
+    CHECK_EQ(off.lone, 1);
+    CHECK_EQ(off.n[0], (int64_t)0);
+    const Out on = run(5, 256, 1, false);
+    CHECK(on.got == ref);                                    /* PLAN COMPARE: the same piece (position, rows, snapshot row) */
+    CHECK_EQ(on.mixed, 1);                                   /* beside d's decode row, in the turn */
+    CHECK_EQ(on.lone, 0);
+    CHECK_EQ(on.n[0], (int64_t)1);
+    CHECK_EQ(on.n[3], (int64_t)0);                           /* the model's ride, not an exploring one */
+    CHECK_EQ(on.xs, (int64_t)1);                             /* the ride step feeds X */
+    CHECK(prefix_eq(on.dpos, off.dpos));                     /* d's rows: the same positions, one row each */
+    const Out costly = run(5, 256, 2, false);
+    CHECK(costly.got == ref);
+    CHECK_EQ(costly.mixed, 0);                               /* X 40 >= D 20 + 3.3: its lone step */
+    CHECK_EQ(costly.lone, 1);
+    CHECK_EQ(costly.n[0], (int64_t)0);
+    CHECK(costly.n[1] >= 1);
+    const Out below = run(5, 256, 3, false), above = run(5, 256, 4, false);
+    CHECK_EQ(below.mixed, 1);                                /* X 23.2 < 23.3 */
+    CHECK_EQ(above.mixed, 0);                                /* X 23.4 > 23.3 */
+    CHECK(below.got == ref && above.got == ref);
+    const Out expl = run(5, 256, 0, false);
+    CHECK(expl.got == ref);
+    CHECK_EQ(expl.mixed, 1);                                 /* nothing measured: it explores */
+    CHECK_EQ(expl.n[3], (int64_t)1);
+    const Out over = run(5, len - 1, 1, false);              /* NEGATIVE CONTROL: one row over N */
+    CHECK(over.got == ref);
+    CHECK_EQ(over.mixed, 0);
+    CHECK_EQ(over.n[0], (int64_t)0);
+    CHECK(over.n[5] >= 1);
+    const Out poff = run(5, 0, 1, true);                     /* NEGATIVE CONTROL: history > 0 (a prefix hit) */
+    REQUIRE(!poff.got.empty());
+    CHECK(poff.got[0] > 0);                                  /* the hit happened: the control is not vacuous */
+    const Out pon = run(5, 256, 1, true);
+    CHECK(pon.got == poff.got);                              /* its lone step with its hit, as without the switch ... */
+    CHECK_EQ(pon.mixed, 0);                                  /* ... history > 0 never rides RWC */
+    CHECK_EQ(pon.lone, poff.lone);                           /* and no turn after turn waits for it (rwc_no) */
+    CHECK_EQ(pon.n[0], (int64_t)0);
+    CHECK(pon.n[5] >= 1);
+    const Out six = run(6, 256, 1, false), six0 = run(6, 0, 1, false);   /* chunking 6: its own plan, the switch never acts */
+    CHECK(six.got == six0.got);
+    CHECK_EQ(six.mixed, six0.mixed);
+    CHECK_EQ(six.n[0], (int64_t)0);
+    CHECK_EQ(six.n[5], (int64_t)0);
+}
+
+/* qamd lever RWC: the ride model itself -- L(rows) a least-squares line over lone steps (X needs it: a ride before it is not
+ * taken), the decision per bucket of the turn's decoders (explore a ride while X is unknown, a lone step while L or D is), the
+ * margin, and every 16th eligible turn of a bucket taking the model's other branch, either way. */
+TEST(qamd_rwc_the_ride_model_fits_decides_and_probes) {
+    Fixture f;
+    f.build();
+    CHECK_OK(f.start());
+    CHECK_EQ(f.sch.rwc_decide(4), 2);                          /* nothing measured: an exploring ride */
+    for (int k = 0; k < 2; ++k) f.sch.rwc_note(1, 400, 4, 90.0);
+    CHECK_EQ(f.sch.rwc_count(7), (int64_t)0);                  /* no L yet: X is not taken */
+    for (int k = 0; k < 4; ++k) f.sch.rwc_note(0, 200 + 100 * k, 0, 30.0 + 0.05 * (200 + 100 * k));
+    CHECK_EQ(f.sch.rwc_count(6), (int64_t)4);
+    CHECK(f.sch.rwc_lone(400.0) > 49.99 && f.sch.rwc_lone(400.0) < 50.01);   /* 30 + 0.05 x 400 */
+    CHECK(f.sch.rwc_lone(1000.0) > 79.99 && f.sch.rwc_lone(1000.0) < 80.01);
+    for (int k = 0; k < 2; ++k) f.sch.rwc_note(1, 400, 4, 90.0);   /* X = 90 - L(400) = 40 */
+    CHECK(f.sch.rwc_x(0) > 39.99 && f.sch.rwc_x(0) < 40.01);
+    CHECK_EQ(f.sch.rwc_decide(4), 4);                          /* D unknown: a lone step */
+    for (int k = 0; k < 2; ++k) f.sch.rwc_note(2, 0, 4, 30.0);     /* D = 30: X 40 >= 33.3, declined */
+    int n0 = 0, n3 = 0, other = 0;
+    for (int k = 0; k < 32; ++k) {
+        const int d = f.sch.rwc_decide(4);
+        n0 += d == 0; n3 += d == 3; other += d != 0 && d != 3;
+    }
+    CHECK_EQ(n0, 30);
+    CHECK_EQ(n3, 2);                                           /* turns 16 and 32 of the bucket probe a ride */
+    CHECK_EQ(other, 0);
+    CHECK_EQ(f.sch.rwc_decide(30), 2);                         /* another bucket keeps its own state */
+    for (int k = 0; k < 30; ++k) f.sch.rwc_note(1, 400, 4, 70.0);  /* X -> 20 (EMA) < 33.3: cheap */
+    CHECK(f.sch.rwc_x(0) > 19.9 && f.sch.rwc_x(0) < 20.2);
+    int n1 = 0, n5 = 0;
+    other = 0;
+    for (int k = 0; k < 32; ++k) {
+        const int d = f.sch.rwc_decide(4);
+        n1 += d == 1; n5 += d == 5; other += d != 1 && d != 5;
+    }
+    CHECK_EQ(n1, 30);
+    CHECK_EQ(n5, 2);                                           /* turns 48 and 64 probe a lone step */
+    CHECK_EQ(other, 0);
+    /* the classification step_finished applies: a lone step of a last piece feeds L, a decode-only step D */
+    Fixture g;
+    g.build();
+    CHECK_OK(g.start());
+    g.submit(200, 4);
+    REQUIRE(g.sch.step());
+    g.sch.rwc_sample_now(25.0);
+    CHECK_EQ(g.sch.rwc_count(6), (int64_t)1);
+    g.commit_plain();
+    REQUIRE(g.sch.step());
+    g.sch.rwc_sample_now(10.0);
+    CHECK_EQ(g.sch.rwc_count(8), (int64_t)1);
+    CHECK(g.sch.rwc_d(0) > 9.99 && g.sch.rwc_d(0) < 10.01);
+}
+
+/* qamd lever RWF (fn4 sched_bi_rwf = M, 04.12.2026; RWC2-g2's refusal read): under BI chunking 5 WITH lever SRB on (sched_bi_srpt
+ * 20000, the served form), the request a step would run alone (SRB's pick, else the queue's head) rides the decode rows' step
+ * when the step carries at least M decoders, no running prompt holds a piece, and the request is fresh, ONE alone piece within the
+ * rows cap and uncached by the probe. THE REFUSAL, reproduced: RWC (sched_bi_rwc 256, its model saying cheap for 17-24 decoders)
+ * with SRB on leaves a newcomer that arrives after a decode step to its lone step without one counter moving (SRB's pick set
+ * srb_wslot_, RWC's gate needs srb_wslot_ < 0); with SRB off the same newcomer rides. RWF under SRB: it rides IN THE STEP its lone
+ * step would have run (step 0 after its arrival); PLAN COMPARE: its piece = its alone piece (position, rows, snapshot row) and
+ * every decoder beside it carries its own rows (the same positions and rows as in the off arm's next step, the turn). NEGATIVE
+ * CONTROLS: M - 1 decoders; a cached prefix by the probe (its lone step with its hit at the same step: the decision does not delay
+ * it); one row over the rows cap; a running prompt holding a piece; chunking 6 -- each with plans equal to the switch-off arm's,
+ * step by step (set but never engaging = unset). FALLBACK: a hit the probe cannot see -- the ride is refused at the admission
+ * (rwc_no) and the request takes its lone step one step later with the off arm's piece. SRB'S ORDER: two prompts waiting, the
+ * shorter behind the head -- the shorter rides first (SRB's pick), the head the next step, each as its alone piece. */
+TEST(qamd_rwf_a_fresh_newcomer_rides_the_step_it_would_take_alone_at_m_decoders_under_srb) {
+    std::string err;
+    int da[rad::fn4::kSwitches];
+    auto setsw = [&](const char* n, int v) {
+        CHECK(rad::fn4::request(n, v, &err));
+        rad::fn4::apply_pending(0, da);
+    };
+    const int len = 200;   /* one alone piece at interval 256; 200 rows + 18 decode rows fit the shared budget (256) */
+    const int M = 17;      /* the kit's value: the 17-24 bucket of the mb price table and up */
+    auto fixture = [&](Fixture& f, bool exact) {
+        f.build();                        /* interval 256, budget 512 -> shared 256 */
+        f.cfg.prefill_span = 2;
+        f.cfg.prefix_exact = exact;       /* nearest (false): the seeded prompt is a hit at any block */
+        CHECK_OK(f.start());
+        f.sch.set_tail_inner_capable(true);
+        f.sch.set_tail_inner_pieces(true);
+    };
+    auto distinct = [&](Fixture& f, int n, int max_tokens, int base) {
+        auto r = f.request(n, max_tokens);
+        for (int i = 0; i < n; ++i) r->prompt[(size_t)i] = base + i;
+        return r;
+    };
+    /* a prompt's pieces alone on an idle engine: (position, rows, snapshot row) */
+    auto pieces_alone = [&](int n, int base) {
+        setsw("sched_bi_chunk", 5);
+        Fixture f;
+        fixture(f, true);
+        const uint64_t a = f.add(distinct(f, n, 2, base));
+        std::vector<int32_t> pc;
+        for (int k = 0; k < 20 && f.sch.step(); ++k) {
+            for (const StepEntry& e : f.sch.plan().e)
+                if (e.seq == a && e.is_prefill) { pc.push_back(e.ctx_len); pc.push_back(e.n_tokens); pc.push_back(e.ckpt_tok); }
+            f.commit_plain();
+        }
+        setsw("sched_bi_chunk", 0);
+        return pc;
+    };
+    using Plan = std::vector<std::array<int64_t, 5>>;   /* (seq, position, rows, prefill, snapshot row) a step */
+    struct Rider { int step; uint64_t seq; int32_t ctx, n, ck; int beside; };
+    struct Out {
+        std::vector<Plan> plans;             /* every step from the newcomer's arrival */
+        std::vector<int32_t> got;            /* the newcomer's pieces */
+        std::vector<Rider> riders;           /* prefill pieces beside decode rows */
+        int a_step = -1, mixed = 0, lone = 0;
+        std::map<uint64_t, std::pair<int32_t, int32_t>> dec_at[4];   /* the decoders' (position, rows) in steps 0..3 */
+        int64_t rwf[7] = {}, rwc[9] = {};
+        uint64_t a = 0, b = 0;
+    };
+    /* mode 0 one fresh newcomer; 1 its prefix cached, the probe sees it; 2 a running prompt holds a piece when it arrives;
+     * 3 two fresh newcomers, the shorter (120 rows) behind the head; 4 its prefix cached, the probe cannot say (-1) */
+    auto run = [&](int bic, int rwf, int rwc, int srb, int ndec, int mode, int64_t rows_cap) -> Out {
+        setsw("sched_bi_chunk", bic);
+        setsw("sched_bi_rwf", 0);
+        setsw("sched_bi_rwc", 0);
+        setsw("sched_bi_srpt", 0);
+        Out o;
+        Fixture f;
+        fixture(f, !(mode == 1 || mode == 4));
+        std::vector<uint64_t> ds;
+        for (int i = 0; i < ndec; ++i)
+            ds.push_back(f.add([&] { auto r = distinct(f, 16, 400, 30000 + 100 * i); r->ignore_eos = true; return r; }()));
+        /* every decoder decoding, and the last step a decode-only step (not a lone step: the next one is no turn) */
+        int clean = 0;
+        for (int k = 0; k < 8 * ndec + 16 && clean < 2 && f.sch.step(); ++k) {
+            const StepPlan& p = f.sch.plan();
+            bool pf = false;
+            for (const StepEntry& e : p.e) pf = pf || e.is_prefill;
+            clean = !pf && (int)p.e.size() == ndec ? clean + 1 : 0;
+            f.commit_plain();
+        }
+        CHECK_EQ(clean, 2);
+        if (clean != 2) return o;
+        /* the levers from here on, so every arm ramped up alike */
+        setsw("sched_bi_srpt", srb);
+        setsw("sched_bi_rwc", rwc);
+        setsw("sched_bi_rwf", rwf);
+        CHECK_EQ(rad::fn4::sched_bi_rwf(), rwf);
+        f.sch.rwf_set_rows(rows_cap);
+        if (rwc > 0) {   /* RWC's model, the 17-24 bucket: L = 30 + 0.1 x rows, D 20 ms, X 10 ms -> cheap */
+            for (int k = 0; k < 4; ++k) f.sch.rwc_note(0, 100 + 200 * k, 0, 30.0 + 0.1 * (100 + 200 * k));
+            for (int k = 0; k < 2; ++k) f.sch.rwc_note(2, 0, ndec, 20.0);
+            for (int k = 0; k < 2; ++k) f.sch.rwc_note(1, len, ndec, 30.0 + 0.1 * len + 10.0);
+        }
+        if (mode == 2) {   /* L: 3000 rows, its first piece run; it holds pieces when the newcomer comes */
+            const uint64_t l = f.add(distinct(f, 3000, 2, 40000));
+            CHECK(l != 0);
+            for (int k = 0; k < 2 && f.sch.step(); ++k) f.commit_plain();
+            (void)l;
+        }
+        if (mode == 1 || mode == 4) {   /* a cached conversation: the newcomer resumes at a hit (attention 192, its snapshot 128) */
+            f.pc.seed(len);
+            f.pc.lin = 128;
+            f.pc.src = 3;
+            for (uint64_t d : ds) f.pc.attn_by[d] = 0;
+        }
+        o.a = f.add(distinct(f, len, 2, 50000));
+        if (mode == 1) f.pc.probe_hit[o.a] = 128;
+        if (mode == 3) o.b = f.add(distinct(f, 120, 2, 60000));
+        for (int k = 0; k < 12 && f.sch.step(); ++k) {
+            const StepPlan& p = f.sch.plan();
+            Plan pl;
+            int ndc = 0;
+            const StepEntry* pf = nullptr;
+            for (const StepEntry& e : p.e) {
+                pl.push_back({ (int64_t)e.seq, e.ctx_len, e.n_tokens, e.is_prefill ? 1 : 0, e.ckpt_tok });
+                if (!e.is_prefill) {
+                    ++ndc;
+                    if (k < 4) o.dec_at[k][e.seq] = { e.ctx_len, e.n_tokens };
+                } else {
+                    pf = &e;
+                }
+                if (e.seq == o.a && e.is_prefill) {
+                    o.got.push_back(e.ctx_len); o.got.push_back(e.n_tokens); o.got.push_back(e.ckpt_tok);
+                    if (o.a_step < 0) o.a_step = k;
+                }
+            }
+            if (pf && ndc > 0) {
+                ++o.mixed;
+                o.riders.push_back({ k, pf->seq, pf->ctx_len, pf->n_tokens, pf->ckpt_tok, ndc });
+            } else if (pf && p.e.size() == 1) {
+                ++o.lone;
+            }
+            o.plans.push_back(pl);
+            f.commit_plain();
+        }
+        for (int k = 0; k < 7; ++k) o.rwf[k] = f.sch.rwf_count(k);
+        for (int k = 0; k < 9; ++k) o.rwc[k] = f.sch.rwc_count(k);
+        setsw("sched_bi_rwf", 0);
+        setsw("sched_bi_rwc", 0);
+        setsw("sched_bi_srpt", 0);
+        setsw("sched_bi_chunk", 0);
+        return o;
+    };
+    const std::vector<int32_t> ref = pieces_alone(len, 50000), ref120 = pieces_alone(120, 60000);
+    REQUIRE(ref.size() == 3);                                 /* one alone piece: the whole prompt from position 0 */
+    CHECK_EQ(ref[0], 0);
+    CHECK_EQ(ref[1], len);
+    REQUIRE(ref120.size() == 3);
+
+    /* THE REFUSAL (RWC2-g2's mb blocks): RWC with SRB on never asks its model on the step after a decode step */
+    const Out rwc_srb = run(5, 0, 256, 20000, M, 0, 0), rwc_nosrb = run(5, 0, 256, 0, M, 0, 0);
+    CHECK_EQ(rwc_srb.mixed, 0);
+    CHECK_EQ(rwc_srb.a_step, 0);                              /* its lone step at once ... */
+    CHECK_EQ(rwc_srb.rwc[0], (int64_t)0);
+    CHECK_EQ(rwc_srb.rwc[1] + rwc_srb.rwc[2] + rwc_srb.rwc[4] + rwc_srb.rwc[5], (int64_t)0);   /* ... and RWC's gate never ran */
+    CHECK_EQ(rwc_nosrb.mixed, 1);                             /* without SRB the same newcomer rides (RWC's own test's form) */
+    CHECK_EQ(rwc_nosrb.rwc[0], (int64_t)1);
+
+    /* today (off) vs RWF M under SRB */
+    const Out off = run(5, 0, 0, 20000, M, 0, 0), on = run(5, M, 0, 20000, M, 0, 0);
+    CHECK(off.got == ref);
+    CHECK_EQ(off.a_step, 0);
+    CHECK_EQ(off.mixed, 0);
+    CHECK_EQ(off.lone, 1);
+    CHECK_EQ(off.rwf[4], (int64_t)0);                         /* off: no decision at all */
+    CHECK(on.got == ref);                                     /* PLAN COMPARE: its alone piece (position, rows, snapshot row) */
+    CHECK_EQ(on.a_step, 0);                                   /* in the step its lone step would have run */
+    CHECK_EQ(on.mixed, 1);
+    CHECK_EQ(on.lone, 0);
+    REQUIRE(on.riders.size() == 1);
+    CHECK_EQ(on.riders[0].seq, on.a);
+    CHECK_EQ(on.riders[0].beside, M);                         /* beside every decoder */
+    std::map<uint64_t, std::pair<int32_t, int32_t>> off_turn = off.dec_at[1];
+    CHECK(off_turn.erase(off.a) == 1);                        /* off's turn: the decoders + the newcomer's first decode row */
+    CHECK(on.dec_at[0] == off_turn);                          /* the decoders' own rows: the same positions and rows as off's turn */
+    CHECK(on.dec_at[1].size() == (size_t)M + 1);              /* the rider decodes from the next step */
+    CHECK_EQ(on.rwf[0], (int64_t)1);
+    CHECK_EQ(on.rwf[6], (int64_t)0);
+    CHECK(on.plans.size() >= 3 && off.plans.size() >= 4);
+    CHECK((int)on.plans[0].size() == M + 1);                  /* one step instead of off's two (lone + turn) */
+    CHECK((int)off.plans[0].size() == 1 && (int)off.plans[1].size() == M + 1);
+
+    /* NEGATIVE CONTROLS: set, never engaging = the off arm's plans step by step */
+    const Out few_on = run(5, M, 0, 20000, M - 1, 0, 0), few_off = run(5, 0, 0, 20000, M - 1, 0, 0);
+    CHECK(few_on.plans == few_off.plans);
+    CHECK_EQ(few_on.rwf[0], (int64_t)0);
+    CHECK(few_on.rwf[3] >= 1);                                /* declined: fewer decoders than M */
+    const Out hit_on = run(5, M, 0, 20000, M, 1, 0), hit_off = run(5, 0, 0, 20000, M, 1, 0);
+    REQUIRE(!hit_off.got.empty());
+    CHECK(hit_off.got[0] > 0);                                /* the hit happened: the control is not vacuous */
+    CHECK(hit_on.plans == hit_off.plans);                     /* its lone step with its hit, not delayed */
+    CHECK_EQ(hit_on.rwf[0], (int64_t)0);
+    CHECK(hit_on.rwf[2] >= 1);                                /* declined by the probe ... */
+    CHECK_EQ(hit_on.rwf[6], (int64_t)0);                      /* ... never asked the admission */
+    const Out over = run(5, M, 0, 20000, M, 0, len - 1);      /* one row over the rows cap */
+    CHECK(over.plans == off.plans);
+    CHECK_EQ(over.rwf[0], (int64_t)0);
+    CHECK(over.rwf[1] >= 1);
+    const Out lp_on = run(5, M, 0, 20000, M, 2, 0), lp_off = run(5, 0, 0, 20000, M, 2, 0);
+    CHECK(lp_on.plans == lp_off.plans);                       /* a running prompt holds a piece: no decision */
+    CHECK_EQ(lp_on.rwf[0], (int64_t)0);
+    CHECK(lp_off.a_step >= 0);                                /* the newcomer ran in the window: the control is not vacuous */
+    const Out six_on = run(6, M, 0, 20000, M, 0, 0), six_off = run(6, 0, 0, 20000, M, 0, 0);
+    CHECK(six_on.plans == six_off.plans);                     /* chunking 6: its own plan, the switch never acts */
+    CHECK_EQ(six_on.rwf[4], (int64_t)0);
+
+    /* FALLBACK: a hit the probe does not see -- refused at the admission, its lone step one step later, the off arm's piece */
+    const Out blind_on = run(5, M, 0, 20000, M, 4, 0), blind_off = run(5, 0, 0, 20000, M, 4, 0);
+    REQUIRE(!blind_off.got.empty());
+    CHECK(blind_off.got[0] > 0);
+    CHECK(blind_on.got == blind_off.got);
+    CHECK_EQ(blind_on.a_step, blind_off.a_step + 1);
+    CHECK_EQ(blind_on.mixed, 0);
+    CHECK_EQ(blind_on.rwf[6], (int64_t)1);
+    CHECK_EQ(blind_on.rwf[0], (int64_t)0);
+
+    /* SRB'S ORDER: the shorter (behind the head) rides first, the head the next step, each its alone piece */
+    const Out two = run(5, M, 0, 20000, M, 3, 0);
+    REQUIRE(two.riders.size() == 2);
+    CHECK_EQ(two.riders[0].step, 0);
+    CHECK_EQ(two.riders[0].seq, two.b);
+    CHECK(std::vector<int32_t>({ two.riders[0].ctx, two.riders[0].n, two.riders[0].ck }) == ref120);
+    CHECK_EQ(two.riders[0].beside, M);
+    CHECK_EQ(two.riders[1].step, 1);
+    CHECK_EQ(two.riders[1].seq, two.a);
+    CHECK(two.got == ref);
+    CHECK_EQ(two.riders[1].beside, M + 1);
+    CHECK_EQ(two.rwf[0], (int64_t)2);
+    CHECK_EQ(two.lone, 0);
+}
+
+/* qamd lever RWF: 'unset = today' as a trace. One scripted BI5 run in the served scheduling (sched_bi_chunk 5, SRB 20000, TLR 1536):
+ * 24 long decoders, 20 newcomers one at a time (100-220 rows, every third with a cached prefix the probe and the lookup see), a
+ * 3,000-row prompt mid-way (pieces, TLR's last piece, a running prompt holding a piece), short requests finishing and freeing
+ * slots -- every plan (sequence, position, rows, prefill, snapshot row, produces a token) hashed in order. Compiled unchanged
+ * into the base tree (RWC + BKSR + step classes, no RWF) and the RWF tree: with nothing extra set the two hashes must be equal;
+ * RWF_TRACE_SWITCH / RWF_TRACE_VALUE (env) set one switch after the ramp-up (the RWF tree: sched_bi_rwf 17 -> another hash,
+ * the scenario reaches the gate). Prints 'RWF-TRACE <hash> steps <n> mixed <m> lone <l> switch <name> <value>'. */
+TEST(qamd_rwf_unset_trace_hash) {
+    std::string err;
+    int da[rad::fn4::kSwitches];
+    auto setsw = [&](const char* n, int v) {
+        CHECK(rad::fn4::request(n, v, &err));
+        rad::fn4::apply_pending(0, da);
+    };
+    const char* sw = std::getenv("RWF_TRACE_SWITCH");
+    const int swv = std::getenv("RWF_TRACE_VALUE") ? std::atoi(std::getenv("RWF_TRACE_VALUE")) : 0;
+    setsw("sched_bi_chunk", 5);
+    setsw("sched_bi_srpt", 20000);
+    setsw("sched_bi_ride", 1536);
+    Fixture f;
+    f.build();
+    f.cfg.prefill_span = 2;
+    f.cfg.prefix_exact = false;
+    CHECK_OK(f.start());
+    f.sch.set_tail_inner_capable(true);
+    f.sch.set_tail_inner_pieces(true);
+    auto distinct = [&](int n, int max_tokens, int base, bool eos_off) {
+        auto r = f.request(n, max_tokens);
+        for (int i = 0; i < n; ++i) r->prompt[(size_t)i] = base + i;
+        r->ignore_eos = eos_off;
+        return r;
+    };
+    f.pc.seed(200);
+    f.pc.lin = 128;
+    f.pc.src = 3;
+    std::vector<uint64_t> bg;
+    for (int i = 0; i < 24; ++i) {
+        const uint64_t id = f.add(distinct(16 + (i % 5) * 8, 260, 20000 + 100 * i, true));
+        f.pc.attn_by[id] = 0;
+        bg.push_back(id);
+    }
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](int64_t v) { h ^= (uint64_t)v; h *= 1099511628211ull; };
+    int steps = 0, mixed = 0, lone = 0, nc = 0;
+    bool set = false;
+    for (int k = 0; k < 900; ++k) {
+        if (!set && k == 110) {
+            if (sw) setsw(sw, swv);
+            set = true;
+        }
+        if (k >= 120 && k % 7 == 0 && nc < 20) {   /* a newcomer; every third one a cached conversation (probe + lookup) */
+            const int n = 100 + (nc * 37) % 121;
+            const uint64_t id = f.add(distinct(n, 24 + (nc % 4) * 8, 40000 + 300 * nc, false));
+            if (nc % 3 == 2) f.pc.probe_hit[id] = 128;
+            else f.pc.attn_by[id] = 0;
+            ++nc;
+        }
+        if (k == 160) f.pc.attn_by[f.add(distinct(3000, 8, 50000, false))] = 0;   /* a long prompt: pieces, TLR, pf_running */
+        if (!f.sch.step()) break;
+        const StepPlan& p = f.sch.plan();
+        bool pf = false, dec = false;
+        for (const StepEntry& e : p.e) {
+            mix((int64_t)e.seq); mix(e.ctx_len); mix(e.n_tokens); mix(e.is_prefill ? 1 : 0); mix(e.ckpt_tok); mix(e.produces_token ? 1 : 0);
+            pf = pf || e.is_prefill;
+            dec = dec || !e.is_prefill;
+        }
+        mix(-1);
+        ++steps;
+        mixed += pf && dec;
+        lone += pf && !dec;
+        f.commit_plain();
+    }
+    std::printf("RWF-TRACE %016llx steps %d mixed %d lone %d switch %s %d\n", (unsigned long long)h, steps, mixed, lone,
+                sw ? sw : "-", sw ? swv : 0);
+    CHECK(steps > 300);
+    CHECK_EQ(nc, 20);
+    if (sw) setsw(sw, 0);
+    setsw("sched_bi_ride", 0);
+    setsw("sched_bi_srpt", 0);
+    setsw("sched_bi_chunk", 0);
+}
+
+/* qamd lever L84 (fn4 sched_lone_span = S, 04.12.2026; GO-Z84: the candidate form at 8192 / 4 cold 64k +12.4 % / 128k +14.3 %, but 8192 /
+ * 4 served lost AgentX): under BI chunking 5 a prompt running ALONE (the only running request, no decode row, nobody waiting) takes S
+ * intervals a step from a resume-grid point; every other step keeps the start's span. Here interval 256, the start's span 2 (grid 512
+ * from 256), max_tok 1024, S 4. RULE A'S PLAN SIDE: the lone plan's chunk ends are a subset of the start-span plan's (every piece an
+ * interval, every chunk end a grid point, the tail or the prompt's end), its snapshot rows a subset with the SAME last (tail) row, at
+ * least one 4-interval chunk; with a decoder the plan is the start-span plan exactly; a newcomer arriving mid-prompt turns the rest
+ * back to the start's span on the grid; a resume at a grid point (a hit) spans from there; S 3 (not a multiple of the span) and S 8
+ * (8 x 256 > max_tok) are inert (plan unchanged, said once). */
+/* qamd lever L84: RADIANCE_SCHED_SHARED_TOK (read once a process) keeps the shared budget of an 8192-token start at the 4,096 / 2
+ * start's own; unset, the computed value. Run alone with and without the variable (the kit's host proof runs both). */
+TEST(qamd_l84_shared_tok_start_override) {
+    Config c;
+    c.max_tok = 8192;
+    c.checkpoint_interval = 2048;
+    c.prefill_span = 2;
+    const char* v = std::getenv("RADIANCE_SCHED_SHARED_TOK");
+    const int64_t want = (v && std::strtoll(v, nullptr, 10) == 2048) ? 2048 : 6144;   /* max(min(8192, 2048), 8192 - 2048) = 6144 */
+    CHECK_EQ(rad::prefill_shared_tok(c), want);
+    c.prefill_span = 4;                       /* 8192 - 3 x 2048 = 2048: below the override's reach -> the computed value */
+    CHECK_EQ(rad::prefill_shared_tok(c), (int64_t)2048);
+    Config d;
+    d.max_tok = 4096;
+    d.checkpoint_interval = 2048;
+    d.prefill_span = 2;                       /* the served 4,096 / 2: 2048 either way */
+    CHECK_EQ(rad::prefill_shared_tok(d), (int64_t)2048);
+}
+
+TEST(qamd_l84_a_lone_prompt_takes_the_lone_span_from_the_grid_everything_else_the_starts) {
+    std::string err;
+    int da[rad::fn4::kSwitches];
+    const int len = 2900;
+    struct Out { std::vector<int32_t> s, n, ck; int64_t c[3] = {}; bool dec = false; };
+    auto run = [&](int ls, bool with_dec, int newcomer_after, int hit_lin) {
+        CHECK(rad::fn4::request("sched_bi_chunk", 5, &err));
+        CHECK(rad::fn4::request("sched_lone_span", ls, &err));
+        rad::fn4::apply_pending(0, da);
+        CHECK_EQ(rad::fn4::sched_lone_span(), ls);
+        Out o;
+        Fixture f;
+        f.build(4096, 64, 1024);          /* interval 256, budget 1024 = four intervals */
+        f.cfg.prefill_span = 2;
+        f.cfg.prefix_exact = true;
+        CHECK_OK(f.start());
+        uint64_t d = 0;
+        if (with_dec) {
+            auto rd = f.request(100, 400);
+            for (int i = 0; i < 100; ++i) rd->prompt[(size_t)i] = 30000 + i;
+            rd->ignore_eos = true;
+            d = f.add(std::move(rd));
+            if (hit_lin > 0) f.pc.attn_by[d] = 0;
+            for (int k = 0; k < 3 && f.sch.step(); ++k) f.commit_plain();
+        }
+        if (hit_lin > 0) { f.pc.seed(len); f.pc.lin = hit_lin; f.pc.src = 3; }
+        const uint64_t a = f.submit(len, 2);
+        int pieces = 0;
+        for (int k = 0; k < 80 && f.sch.step(); ++k) {
+            for (const StepEntry& e : f.sch.plan().e) {
+                if (e.seq == a && e.is_prefill) {
+                    o.s.push_back(e.ctx_len); o.n.push_back(e.n_tokens); o.ck.push_back(e.ckpt_tok >= 0 ? e.ctx_len + e.ckpt_tok + 1 : -1);
+                    ++pieces;
+                    if (newcomer_after > 0 && pieces == newcomer_after) {
+                        auto rn = f.request(50, 2);
+                        for (int i = 0; i < 50; ++i) rn->prompt[(size_t)i] = 40000 + i;
+                        f.add(std::move(rn));
+                    }
+                }
+                if (with_dec && e.seq == d && !e.is_prefill) o.dec = true;
+            }
+            f.commit_plain();
+        }
+        for (int k = 0; k < 3; ++k) o.c[k] = f.sch.lone_span_count(k);
+        CHECK(rad::fn4::request("sched_lone_span", 0, &err));
+        CHECK(rad::fn4::request("sched_bi_chunk", 0, &err));
+        rad::fn4::apply_pending(1, da);
+        return o;
+    };
+    auto ends = [](const Out& o) { std::vector<int32_t> v; for (size_t i = 0; i < o.s.size(); ++i) v.push_back(o.s[i] + o.n[i]); return v; };
+    auto subset = [](const std::vector<int32_t>& x, const std::vector<int32_t>& y) {
+        for (int32_t v : x) if (v >= 0 && std::find(y.begin(), y.end(), v) == y.end()) return false;
+        return true;
+    };
+    auto last_ck = [](const Out& o) { int32_t v = -1; for (int32_t c : o.ck) if (c >= 0) v = c; return v; };
+    const Out off = run(0, false, 0, 0);
+    REQUIRE(off.s.size() >= 5);
+    CHECK_EQ(ends(off).back(), len);
+    for (size_t i = 1; i < off.n.size(); ++i) CHECK(off.n[i] <= 512);       /* the start's span: two intervals a chunk */
+    CHECK_EQ(off.c[0], (int64_t)0);
+    const Out on = run(4, false, 0, 0);
+    CHECK_EQ(ends(on).back(), len);
+    int big = 0;
+    for (size_t i = 0; i < on.n.size(); ++i) {
+        CHECK(on.n[i] <= 1024);
+        if (on.n[i] == 1024) { ++big; CHECK_EQ((on.s[i] - 256) % 512, 0); CHECK_EQ((on.s[i] + 1024 - 256) % 512, 0); }   /* grid to grid */
+    }
+    CHECK(big >= 1);
+    CHECK(on.s.size() < off.s.size());
+    CHECK(subset(ends(on), ends(off)));                 /* PLAN SIDE OF RULE A: every lone chunk end is a start-span chunk end */
+    CHECK(subset(on.ck, off.ck));                       /* every lone snapshot row is a start-span snapshot row ... */
+    CHECK_EQ(last_ck(on), last_ck(off));                /* ... the tail's the same */
+    CHECK_EQ(on.c[0], (int64_t)big);
+    const Out doff = run(0, true, 0, 0), don = run(4, true, 0, 0);   /* a decoder beside it: the start's span, the same plan */
+    CHECK(doff.dec && don.dec);
+    CHECK(don.s == doff.s && don.n == doff.n && don.ck == doff.ck);
+    CHECK_EQ(don.c[0], (int64_t)0);
+    const Out late = run(4, false, 2, 0);               /* a newcomer after the second chunk: the rest at the start's span */
+    CHECK_EQ(ends(late).back(), len);
+    CHECK(subset(ends(late), ends(off)));
+    REQUIRE(late.n.size() >= 3);
+    CHECK_EQ(late.n[1], 1024);                          /* alone: the lone span ... */
+    for (size_t i = 2; i < late.n.size(); ++i) CHECK(late.n[i] <= 512);   /* ... then a newcomer waits: the start's span */
+    const Out hoff = run(0, false, 0, 768), hon = run(4, false, 0, 768);   /* a hit at the grid point 768 */
+    REQUIRE(!hoff.s.empty() && !hon.s.empty());
+    CHECK_EQ(hoff.s[0], 768);
+    CHECK_EQ(hon.s[0], 768);
+    CHECK_EQ(hon.n[0], 1024);                           /* the lone span from the hit's grid point: [768, 1792) */
+    CHECK(subset(ends(hon), ends(hoff)));
+    CHECK_EQ(last_ck(hon), last_ck(hoff));
+    const Out s3 = run(3, false, 0, 0), s8 = run(8, false, 0, 0);   /* inert values */
+    CHECK(s3.s == off.s && s3.n == off.n && s3.ck == off.ck);
+    CHECK(s8.s == off.s && s8.n == off.n && s8.ck == off.ck);
+    CHECK(s3.c[2] >= 1 && s8.c[2] >= 1);
+    CHECK_EQ(s3.c[0] + s8.c[0], (int64_t)0);
+}
+
+/* QC3 (04.12.2026, the QC3 served candidate: levers L84 + RWF in ONE core, qamd-qc3-core): fn4 sched_lone_span S and fn4 sched_bi_rwf
+ * M in one start, under the served scheduling words (BI chunking 5, SRB 20000, TLR 1536). L84 takes the lone span only for a prompt
+ * running ALONE (no decode row, nobody waiting); RWF rides only beside >= M decoders. Here interval 256, the start's span 2 (grid 512
+ * from 256), max_tok 1024 (four intervals: the 8192 / 2 start's analog; run alone with RADIANCE_SCHED_SHARED_TOK=256 for the served
+ * shared budget, the full run takes the computed one), arms (S, M) = (0, 0) (4, 0) (0, 17) (4, 17), the same events in every arm:
+ *   phase 1 an idle engine's one prompt P1 (2,900 rows, 2 tokens) -- alone: S 4 takes 1,024-row chunks grid to grid;
+ *   phase 2 twenty decoders (16 rows, ignore_eos) ramp up, then ONE fresh newcomer N1 (200 rows): at M 17 it rides the decode rows'
+ *           step (its alone piece [0, 200), all twenty decoders beside it), at M 0 it takes its lone step;
+ *   phase 3 a long prompt P3 (2,900 rows) arrives beside the twenty decoders: every piece at the start's span (<= 512 rows), RWF
+ *           never takes it (over the rows cap, not one piece), no lone-span step;
+ *   phase 4 a cached conversation P4 (2,900 rows, the hit at the grid point 768) is admitted beside the decoders: it resumes at 768
+ *           and every piece keeps the start's span (an idle engine's lone span must not leak into a later admission).
+ * CHECKS: (1) engagement -- lone-span steps only at S 4 and only in phase 1, RWF rides only at M 17; (2) phase 1, S 4 vs S 0: every
+ * chunk end a start-span chunk end, the snapshot rows a subset with the same last row, >= one 1,024-row chunk (rule A's plan side);
+ * M 17 vs M 0 at the same S: phase 1's plans identical; (3) phases 2-3 (from the decoders' arrival), S 4 vs S 0 at the same M: every
+ * step's plan identical, the same RWF counts; (4) N1 at M 17 rides at once with its alone piece, at M 0 takes a lone step; (5) P3's
+ * pieces <= 512 rows in every arm; (6) P4 resumes at 768 with pieces <= 512 rows in every arm. */
+TEST(qamd_qc3_lone_span_and_rwf_in_one_start) {
+    std::string err;
+    int da[rad::fn4::kSwitches];
+    auto setsw = [&](const char* n, int v) {
+        CHECK(rad::fn4::request(n, v, &err));
+        rad::fn4::apply_pending(0, da);
+    };
+    const int nlong = 2900, ndec = 20, nnew = 200, M = 17;
+    using Step = std::vector<std::array<int64_t, 5>>;   /* (seq, position, rows, prefill, snapshot row) */
+    struct Out {
+        std::vector<Step> p1, rest;                      /* phase 1's steps; phases 2-4 from the decoders' arrival */
+        std::vector<int32_t> s, n, ck;                   /* P1's pieces: position, rows, snapshot row (absolute, -1 none) */
+        std::vector<int32_t> p3n, p4s, p4n;              /* P3's piece rows; P4's piece positions / rows */
+        int64_t lone1 = 0, lone_all = 0, rwf[7] = {};
+        int n1_ride = -1, n1_lone = -1, n1_rows = -1, n1_pos = -1, n1_beside = -1, ramp_clean = 0, p3_steps = 0;
+        bool p1_done = false, p3_done = false, p4_done = false;
+    };
+    auto distinct = [&](Fixture& f, int n, int max_tokens, int base, bool eos_off) {
+        auto r = f.request(n, max_tokens);
+        for (int i = 0; i < n; ++i) r->prompt[(size_t)i] = base + i;
+        r->ignore_eos = eos_off;
+        return r;
+    };
+    auto snap = [](const StepPlan& p) {
+        Step st;
+        for (const StepEntry& e : p.e) st.push_back({ (int64_t)e.seq, e.ctx_len, e.n_tokens, e.is_prefill ? 1 : 0, e.ckpt_tok });
+        return st;
+    };
+    auto run = [&](int S, int m) -> Out {
+        setsw("sched_bi_chunk", 5);
+        setsw("sched_bi_srpt", 20000);
+        setsw("sched_bi_ride", 1536);
+        setsw("sched_lone_span", S);
+        setsw("sched_bi_rwf", m);
+        CHECK_EQ(rad::fn4::sched_lone_span(), S);
+        CHECK_EQ(rad::fn4::sched_bi_rwf(), m);
+        Out o;
+        Fixture f;
+        f.build(4096, 64, 1024);          /* interval 256, budget 1024 = four intervals */
+        f.cfg.prefill_span = 2;
+        f.cfg.prefix_exact = true;
+        CHECK_OK(f.start());
+        f.sch.set_tail_inner_capable(true);
+        f.sch.set_tail_inner_pieces(true);
+        /* phase 1: P1 alone on an idle engine, until the engine is idle again (P1 done) */
+        const uint64_t p1 = f.add(distinct(f, nlong, 2, 30000, false));
+        CHECK(p1 != 0);
+        for (int k = 0; k < 60; ++k) {
+            if (!f.sch.step()) { o.p1_done = true; break; }
+            o.p1.push_back(snap(f.sch.plan()));
+            for (const StepEntry& e : f.sch.plan().e)
+                if (e.seq == p1 && e.is_prefill) {
+                    o.s.push_back(e.ctx_len); o.n.push_back(e.n_tokens); o.ck.push_back(e.ckpt_tok >= 0 ? e.ctx_len + e.ckpt_tok + 1 : -1);
+                }
+            f.commit_plain();
+        }
+        o.lone1 = f.sch.lone_span_count(0);
+        /* phase 2: twenty decoders ramp up (two decode-only steps of all twenty), then N1 */
+        std::vector<uint64_t> ds;
+        for (int i = 0; i < ndec; ++i) ds.push_back(f.add(distinct(f, 16, 600, 40000 + 100 * i, true)));
+        uint64_t n1 = 0, p3 = 0, p4 = 0;
+        int k_n1 = -1, k_p3 = -1, k_p4 = -1;
+        for (int k = 0; k < 600; ++k) {
+            if (n1 == 0 && o.ramp_clean >= 2) { n1 = f.add(distinct(f, nnew, 2, 50000, false)); k_n1 = k; }
+            if (n1 != 0 && p3 == 0 && k >= k_n1 + 12) { p3 = f.add(distinct(f, nlong, 2, 60000, false)); k_p3 = k; }
+            if (o.p3_done && k_p4 < 0 && k >= k_p3 + 4) {  /* once: the cache now holds a conversation, the next admission hits at 768 */
+                f.pc.seed(nlong);
+                f.pc.lin = 768;
+                f.pc.src = 3;
+                p4 = f.add(distinct(f, nlong, 2, 5000, false));
+                k_p4 = k;
+                CHECK(p4 != 0);
+            }
+            if (!f.sch.step()) break;
+            const StepPlan& p = f.sch.plan();
+            o.rest.push_back(snap(p));
+            int ndc = 0;
+            bool pf = false;
+            for (const StepEntry& e : p.e) { if (!e.is_prefill) ++ndc; else pf = true; }
+            if (n1 == 0) o.ramp_clean = !pf && ndc == ndec ? o.ramp_clean + 1 : 0;
+            for (const StepEntry& e : p.e) {
+                if (n1 != 0 && e.seq == n1 && e.is_prefill && o.n1_pos < 0) {
+                    o.n1_pos = e.ctx_len; o.n1_rows = e.n_tokens; o.n1_beside = ndc;
+                    if (ndc > 0) o.n1_ride = k - k_n1; else o.n1_lone = k - k_n1;
+                }
+                if (p3 != 0 && e.seq == p3 && e.is_prefill) {
+                    o.p3n.push_back(e.n_tokens);
+                    if (e.ctx_len + e.n_tokens >= nlong) o.p3_done = true;
+                }
+                if (p4 != 0 && e.seq == p4 && e.is_prefill) {
+                    o.p4s.push_back(e.ctx_len); o.p4n.push_back(e.n_tokens);
+                    if (e.ctx_len + e.n_tokens >= nlong) o.p4_done = true;
+                }
+            }
+            if (p3 != 0 && !o.p3_done) ++o.p3_steps;
+            f.commit_plain();
+            if (o.p4_done && k > k_p4 + 4) break;
+        }
+        o.lone_all = f.sch.lone_span_count(0);
+        for (int i = 0; i < 7; ++i) o.rwf[i] = f.sch.rwf_count(i);
+        setsw("sched_bi_rwf", 0);
+        setsw("sched_lone_span", 0);
+        setsw("sched_bi_ride", 0);
+        setsw("sched_bi_srpt", 0);
+        setsw("sched_bi_chunk", 0);
+        rad::fn4::apply_pending(1, da);
+        return o;
+    };
+    auto ends = [](const Out& o) { std::vector<int32_t> v; for (size_t i = 0; i < o.s.size(); ++i) v.push_back(o.s[i] + o.n[i]); return v; };
+    auto subset = [](const std::vector<int32_t>& x, const std::vector<int32_t>& y) {
+        for (int32_t v : x) if (v >= 0 && std::find(y.begin(), y.end(), v) == y.end()) return false;
+        return true;
+    };
+    auto last_ck = [](const Out& o) { int32_t v = -1; for (int32_t c : o.ck) if (c >= 0) v = c; return v; };
+    const Out a00 = run(0, 0), a40 = run(4, 0), a0m = run(0, M), a4m = run(4, M);
+    for (const Out* o : { &a00, &a40, &a0m, &a4m }) {
+        CHECK(o->p1_done);
+        REQUIRE(!o->s.empty());
+        CHECK_EQ(ends(*o).back(), nlong);
+        CHECK_EQ(o->ramp_clean, 2);
+        CHECK(o->n1_pos == 0);                                /* N1 from position 0, its whole prompt in one piece */
+        CHECK_EQ(o->n1_rows, nnew);
+        CHECK(o->p3_done);
+        REQUIRE(!o->p3n.empty());
+        for (int32_t r : o->p3n) CHECK(r <= 512);             /* (5) beside decoders: the start's span */
+        CHECK(o->p4_done);                                    /* (6) the hit taken at the grid point, the start's span from there */
+        REQUIRE(!o->p4s.empty());
+        CHECK_EQ(o->p4s.front(), 768);
+        for (int32_t r : o->p4n) CHECK(r <= 512);
+        CHECK_EQ(o->lone_all, o->lone1);                      /* (1) no lone-span step after phase 1 */
+    }
+    /* (1) engagement */
+    CHECK_EQ(a00.lone1, (int64_t)0);
+    CHECK_EQ(a0m.lone1, (int64_t)0);
+    CHECK(a40.lone1 >= 1);
+    CHECK(a4m.lone1 >= 1);
+    CHECK_EQ(a00.rwf[0], (int64_t)0);
+    CHECK_EQ(a40.rwf[0], (int64_t)0);
+    CHECK(a0m.rwf[0] >= 1);
+    CHECK(a4m.rwf[0] >= 1);
+    /* (2) phase 1 */
+    for (const Out* on : { &a40, &a4m }) {
+        const Out& off = on == &a40 ? a00 : a0m;
+        int big = 0;
+        for (size_t i = 0; i < on->n.size(); ++i)
+            if (on->n[i] == 1024) { ++big; CHECK_EQ((on->s[i] - 256) % 512, 0); CHECK_EQ((on->s[i] + 1024 - 256) % 512, 0); }
+        CHECK(big >= 1);
+        CHECK(on->s.size() < off.s.size());
+        CHECK(subset(ends(*on), ends(off)));
+        CHECK(subset(on->ck, off.ck));
+        CHECK_EQ(last_ck(*on), last_ck(off));
+    }
+    CHECK(a0m.p1 == a00.p1);                                  /* RWF never engages without decoders */
+    CHECK(a4m.p1 == a40.p1);
+    /* (3) phases 2-4: the lone span changes nothing beside decoders */
+    CHECK(a40.rest == a00.rest);
+    CHECK(a4m.rest == a0m.rest);
+    for (int i = 0; i < 7; ++i) { CHECK_EQ(a40.rwf[i], a00.rwf[i]); CHECK_EQ(a4m.rwf[i], a0m.rwf[i]); }
+    /* (4) N1 */
+    for (const Out* o : { &a0m, &a4m }) { CHECK_EQ(o->n1_ride, 0); CHECK_EQ(o->n1_beside, ndec); }
+    for (const Out* o : { &a00, &a40 }) { CHECK(o->n1_lone >= 0); CHECK_EQ(o->n1_ride, -1); }
+    std::printf("QC3-L84-RWF: P1 pieces S0 %zu / S4 %zu (lone-span steps %lld), N1 at M %d: ride at +%d beside %d, at M 0: lone at +%d; "
+                "P3 pieces %zu (max %d rows) beside %d decoders; P4 from %d in %zu pieces (max %d rows); RWF rides %lld / %lld; phases 2-4 %zu steps, "
+                "S 4 = S 0: %s / %s\n",
+                a00.s.size(), a40.s.size(), (long long)a40.lone1, M, a0m.n1_ride, a0m.n1_beside, a00.n1_lone, a00.p3n.size(),
+                *std::max_element(a00.p3n.begin(), a00.p3n.end()), ndec, a00.p4s.front(), a00.p4n.size(),
+                *std::max_element(a00.p4n.begin(), a00.p4n.end()), (long long)a0m.rwf[0], (long long)a4m.rwf[0], a00.rest.size(),
+                a40.rest == a00.rest ? "yes" : "NO", a4m.rest == a0m.rest ? "yes" : "NO");
 }
 
 /* Qwen loop round 75 (FINDINGS DEV note 07:54, the arms of DEV ASK 07:29): fn4 sched_interleave N under BI chunking 5 -- how many
@@ -20142,4 +20968,246 @@ TEST(qwen_pce_the_room_gate_asks_in_the_cache_s_own_entries) {
     CHECK_EQ(u.evict_calls, 1);
     CHECK_EQ(p64.evict_calls, 1);
     CHECK(p64.evicted * 4 >= u.evicted && p64.evicted * 4 < u.evicted + 4);   /* the same blocks, a quarter of the entries */
+}
+
+/* AGX-CLEAN-1203 (core/sched/stepcls.h, fn4 step_cls): the step classes on the tracker alone -- every interleaving of two lanes'
+ * steps the pipeline makes: a decode step with a prefill step opened and closed inside it, one opened before it and still in
+ * flight, a mixed step beside it, a prefill step alone, a prefill step inside a decode step, a cancelled step (out of the counts,
+ * classified nowhere). Then the NEGATIVE CONTROL: the same sequence with the overlaps taken out reads every decode step clean
+ * and every prefill step lone. */
+TEST(agx_clean_1203_step_classes_on_the_tracker) {
+    ScTrack t;
+    ScStep a, b, c;
+    /* decode A; prefill B opens and closes inside it -> A decode_pf, B prefill_in */
+    sc_open(t, a, 0, 32, 0, 32, 100);
+    sc_open(t, b, 2, 0, 4096, 0, 110);
+    CHECK_EQ(sc_close(t, b), (int)kScPfIn);
+    CHECK_EQ(sc_close(t, a), (int)kScDecPf);
+    /* prefill B in flight before decode A opens, closes after it -> both touched */
+    sc_open(t, b, 2, 0, 4096, 0, 200);
+    sc_open(t, a, 0, 32, 0, 32, 210);
+    CHECK_EQ(sc_close(t, a), (int)kScDecPf);
+    CHECK_EQ(sc_close(t, b), (int)kScPfIn);
+    /* decode alone -> clean; prefill alone -> lone */
+    sc_open(t, a, 0, 32, 0, 32, 300);
+    CHECK_EQ(sc_close(t, a), (int)kScDecClean);
+    sc_open(t, b, 2, 0, 4096, 0, 400);
+    CHECK_EQ(sc_close(t, b), (int)kScPfLone);
+    /* a mixed step beside a decode step: the decode step carried prefill work */
+    sc_open(t, a, 0, 32, 0, 32, 500);
+    sc_open(t, c, 1, 16, 512, 16, 505);
+    CHECK_EQ(sc_close(t, c), (int)kScMixed);
+    CHECK_EQ(sc_close(t, a), (int)kScDecPf);
+    /* a mixed step beside a prefill step: the prefill step shared its time with decode rows */
+    sc_open(t, b, 2, 0, 4096, 0, 600);
+    sc_open(t, c, 1, 16, 512, 16, 605);
+    CHECK_EQ(sc_close(t, c), (int)kScMixed);
+    CHECK_EQ(sc_close(t, b), (int)kScPfIn);
+    /* a cancelled prefill step leaves the counts: the decode step after it is clean */
+    sc_open(t, b, 2, 0, 4096, 0, 700);
+    sc_cancel(t, b);
+    CHECK(!b.on);
+    sc_open(t, a, 0, 32, 0, 32, 710);
+    CHECK_EQ(sc_close(t, a), (int)kScDecClean);
+    CHECK_EQ(t.pf_open.load(), 0);
+    CHECK_EQ(t.dec_open.load(), 0);
+    /* NEGATIVE CONTROL: the same steps one after another (no overlap) -> clean / lone only */
+    ScTrack u;
+    int n_dirty = 0;
+    for (int k = 0; k < 4; ++k) {
+        sc_open(u, a, 0, 32, 0, 32, 1000 + k);
+        n_dirty += sc_close(u, a) != (int)kScDecClean;
+        sc_open(u, b, 2, 0, 4096, 0, 1100 + k);
+        n_dirty += sc_close(u, b) != (int)kScPfLone;
+    }
+    CHECK_EQ(n_dirty, 0);
+    /* UNWAITED: a prefill step that sampled no row (the engine's collect does not wait) stays in flight after its close, until a step
+     * that waited and opened after it closes -- the decode turn after a prompt's non-last piece carries the piece's card time */
+    ScTrack w;
+    sc_open(w, b, 2, 0, 4096, 0, 2000);
+    CHECK_EQ(sc_close(w, b, /*waited=*/false), (int)kScPfLone);
+    CHECK_EQ(w.pf_open.load(), 1);                   /* still on the card */
+    sc_open(w, a, 0, 32, 0, 32, 2010);               /* the decode turn after it */
+    CHECK_EQ(sc_close(w, a, true), (int)kScDecPf);   /* its wait covered the piece */
+    CHECK_EQ(w.pf_open.load(), 0);                   /* released */
+    sc_open(w, a, 0, 32, 0, 32, 2020);
+    CHECK_EQ(sc_close(w, a, true), (int)kScDecClean);
+    /* a waited step opened BEFORE the unwaited one closed does not release it (another lane's, issued before it) */
+    sc_open(w, a, 0, 32, 0, 32, 2030);
+    sc_open(w, b, 2, 0, 4096, 0, 2031);
+    CHECK_EQ(sc_close(w, b, false), (int)kScPfIn);
+    CHECK_EQ(sc_close(w, a, true), (int)kScDecPf);
+    CHECK_EQ(w.pf_open.load(), 1);                   /* not released by it */
+    sc_open(w, c, 0, 32, 0, 32, 2040);
+    CHECK_EQ(sc_close(w, c, true), (int)kScDecPf);
+    CHECK_EQ(w.pf_open.load(), 0);
+    CHECK_EQ(w.pf_unwaited.load(), 0);
+    /* NEGATIVE CONTROL: the same piece WAITED leaves the decode turn after it clean */
+    ScTrack v;
+    sc_open(v, b, 2, 0, 4096, 0, 3000);
+    CHECK_EQ(sc_close(v, b, true), (int)kScPfLone);
+    sc_open(v, a, 0, 32, 0, 32, 3010);
+    CHECK_EQ(sc_close(v, a, true), (int)kScDecClean);
+}
+
+/* AGX-CLEAN-1203 in the scheduler: lever NCA's loop (the qnewc test's: step or promote, a newcomer arrives while the step is in
+ * flight, step_next, commit, step_finished, promote or step) at sched_ahead_all 3 (AHA + NCA) and 1 (AHA only), step_cls 0 and 1.
+ * RULE A AT THE SCHEDULER: the plans (every entry's sequence, kind, position, rows, snapshot row) are the same list with the
+ * counters off and on. Counters: off -> every class 0; on -> every finished step counted once in the class its plan and the
+ * pieces issued ahead inside it give (decode steps clean / with a piece inside, mixed, lone prefill / prefill issued ahead
+ * inside a decode step), the decode classes' host time = engine_step_seconds_decode's exactly, the rows = the plans' rows;
+ * the piece issued ahead is timed from its issue (its class time >= its own step time). NEGATIVE CONTROL: with NCA off (arm 1)
+ * nothing is issued ahead -> no decode_pf / prefill_in step, while arm 3 has them. */
+TEST(agx_clean_1203_step_classes_in_the_nca_loop_change_no_plan) {
+    std::string err;
+    int da[rad::fn4::kSwitches];
+    struct Rec {
+        uint64_t seq; bool pf; int32_t ctx, n, ck;
+        bool operator==(const Rec& o) const { return seq == o.seq && pf == o.pf && ctx == o.ctx && n == o.n && ck == o.ck; }
+    };
+    struct Out {
+        std::vector<std::vector<Rec>> steps;
+        SchedMetrics m;
+        int64_t dec_steps = 0, mixed_steps = 0, pf_steps = 0, rows_dec = 0, rows_pf = 0, seqs_dec = 0;
+        int64_t nca_in_dec = 0;     /* pieces issued ahead while a decode-carrying step was in flight */
+        int64_t dec_with_nca = 0;   /* decode-only steps a piece was issued ahead inside */
+        int64_t dec_pf_want = 0;    /* decode-only steps with a piece inside or an UNWAITED piece still on the card at their open */
+        int64_t unwaited = 0;       /* prefill-only steps that sampled no row */
+        int64_t issued = 0;
+    };
+    auto run = [&](int sw, int cls, int chunk) {
+        Out o;
+        CHECK(rad::fn4::request("sched_bi_chunk", chunk, &err));
+        CHECK(rad::fn4::request("sched_ahead_all", sw, &err));
+        CHECK(rad::fn4::request("step_cls", cls, &err));
+        rad::fn4::apply_pending(0, da);
+        Fixture f;
+        f.build();
+        f.cfg.prefill_span = 2;
+        CHECK_OK(f.start());
+        f.sch.set_newcomer_ahead_capable(true);
+        auto mk = [&](int n, int mt, int base) {
+            auto r = f.request(n, mt);
+            for (int i = 0; i < n; ++i) r->prompt[(size_t)i] = base + i;
+            r->ignore_eos = true;
+            r->speculation_fixed = true;
+            f.pc.attn_by[r->id] = 0;
+            return f.add(std::move(r));
+        };
+        /* one step's plan (current, i.e. opened) into the expected counts (and the plan list); `pending` = an unwaited prefill
+         * piece is still on the card (stepcls.h: until a step that waited, opened after it, closes) */
+        bool pending = false, waited = false, pf_only = false;
+        auto note = [&](const StepPlan& p, bool* dec_only, int64_t* sdo) {
+            std::vector<Rec> rs;
+            int64_t rd = 0, rp = 0, sd = 0;
+            waited = false;
+            for (const StepEntry& e : p.e) {
+                rs.push_back({ e.seq, e.is_prefill, e.ctx_len, e.n_tokens, e.ckpt_tok });
+                if (e.is_prefill) rp += e.n_tokens; else { rd += e.n_tokens; ++sd; }
+                waited = waited || e.produces_token;
+            }
+            o.steps.push_back(rs);
+            *dec_only = rp == 0 && sd > 0;
+            *sdo = sd;
+            pf_only = rp > 0 && sd == 0;
+            o.dec_steps += *dec_only; o.mixed_steps += rp > 0 && sd > 0; o.pf_steps += pf_only;
+            o.rows_dec += rd; o.rows_pf += rp; o.seqs_dec += sd;
+            if (*dec_only && pending) ++o.dec_pf_want;   /* the card still runs an unwaited piece at its open */
+        };
+        /* the step noted last closes (step_finished): an unwaited piece stays pending, a waited step clears what was before it */
+        auto closed = [&]() {
+            if (pf_only && !waited) { ++o.unwaited; pending = true; }
+            else if (waited) pending = false;
+        };
+        bool dec_only = false;
+        int64_t sd = 0;
+        mk(100, 400, 30000);
+        for (int k = 0; k < 3 && f.sch.step(); ++k) { note(f.sch.plan(), &dec_only, &sd); f.commit_plain(); f.sch.step_finished(); closed(); }
+        if (!f.sch.step()) return o;
+        bool open = true;
+        for (int k = 0; k < 48; ++k) {
+            note(f.sch.plan(), &dec_only, &sd);
+            if (k == 2) mk(700, 3, 40000);     /* arrive while the step is in flight */
+            if (k == 14) mk(300, 3, 50000);
+            if (k == 15) mk(200, 3, 60000);
+            if (k == 30) mk(900, 3, 70000);
+            const RadBatch* nb = f.sch.step_next();
+            const bool nca = nb && f.sch.next_is_newcomer();
+            if (nca) {
+                o.nca_in_dec += sd > 0;
+                o.dec_with_nca += dec_only;
+                if (dec_only && !pending) ++o.dec_pf_want;   /* a piece issued ahead inside it (counted once) */
+            }
+            f.commit_plain();
+            f.sch.step_finished();
+            closed();
+            if (nb) f.sch.promote_next();
+            else if (!f.sch.step()) { open = false; break; }
+        }
+        /* the step in flight at the loop's end: finished, as the engine finishes every step it ran */
+        if (open) {
+            note(f.sch.plan(), &dec_only, &sd);
+            f.commit_plain();
+            f.sch.step_finished();
+            closed();
+        }
+        o.m = f.sch.metrics();
+        o.issued = f.sch.newcomer_ahead_count(0);
+        CHECK(rad::fn4::request("sched_ahead_all", 0, &err));
+        CHECK(rad::fn4::request("sched_bi_chunk", 0, &err));
+        CHECK(rad::fn4::request("step_cls", 0, &err));
+        rad::fn4::apply_pending(1, da);
+        return o;
+    };
+    for (const int sw : { 3, 1, 0 }) {
+        const int chunk = sw == 0 ? 0 : 5;   /* arm 0: today's chunking (prefill rides beside decode rows: MIXED steps) */
+        const Out off = run(sw, 0, chunk), on = run(sw, 1, chunk);
+        REQUIRE(off.steps.size() >= 40);
+        CHECK(off.steps == on.steps);          /* the counters change no plan */
+        CHECK_EQ(off.issued, on.issued);
+        int64_t z = 0;
+        for (int c = 0; c < kScN; ++c) z += off.m.sc_steps[c] + off.m.sc_ns[c] + off.m.sc_rows_dec[c] + off.m.sc_rows_pf[c];
+        CHECK_EQ(z, (int64_t)0);               /* off: nothing counted */
+        CHECK_EQ(off.m.sc_on, 0);
+        CHECK_EQ(on.m.sc_on, 1);               /* metrics() was read while the switch was on */
+        const SchedMetrics& m = on.m;
+        CHECK_EQ(m.sc_steps[kScDecClean] + m.sc_steps[kScDecPf], on.dec_steps);
+        CHECK_EQ(m.sc_steps[kScMixed], on.mixed_steps);
+        CHECK_EQ(m.sc_steps[kScPfLone] + m.sc_steps[kScPfIn], on.pf_steps);
+        CHECK_EQ(m.sc_steps[kScDecPf], on.dec_pf_want);   /* a piece issued ahead inside, or an unwaited piece still on the card */
+        CHECK_EQ(m.sc_steps[kScPfIn], on.nca_in_dec);
+        CHECK_EQ(m.sc_pf_unwaited, on.unwaited);
+        CHECK(m.sc_pf_unwaited_rows > 0 || on.unwaited == 0);
+        int64_t rd = 0, rp = 0, sd = 0;
+        for (int c = 0; c < kScN; ++c) { rd += m.sc_rows_dec[c]; rp += m.sc_rows_pf[c]; sd += m.sc_seqs_dec[c]; }
+        CHECK_EQ(rd, on.rows_dec);
+        CHECK_EQ(rp, on.rows_pf);
+        CHECK_EQ(sd, on.seqs_dec);
+        CHECK_EQ(m.sc_ns[kScDecClean] + m.sc_ns[kScDecPf], m.step_ns_decode);   /* the decode classes' time = the decode counter's */
+        int64_t all = 0;
+        for (int c = 0; c < kScN; ++c) all += m.sc_ns[c];
+        CHECK(all >= m.step_ns);               /* a piece issued ahead is timed from its issue (>= its own step time) */
+        if (chunk == 5) CHECK(on.unwaited >= 2);   /* lone pieces: the 700 / 900-token prompts' first pieces sample no row */
+        if (sw == 3) {
+            CHECK(on.issued >= 2);
+            CHECK(on.dec_with_nca >= 1);       /* pieces went ahead inside decode steps */
+            CHECK(m.sc_steps[kScDecPf] >= on.dec_with_nca);
+            CHECK(m.sc_steps[kScPfIn] >= 1);
+            CHECK(m.sc_steps[kScDecClean] >= 10);
+        } else {
+            CHECK_EQ(on.issued, (int64_t)0);   /* NEGATIVE CONTROL: no NCA, no prefill inside a decode step ... */
+            CHECK_EQ(m.sc_steps[kScPfIn], (int64_t)0);
+            /* ... and every decode_pf step is one an unwaited piece was still on the card for */
+            if (sw == 1) CHECK(m.sc_steps[kScPfLone] >= 2);
+            if (sw == 0) CHECK(m.sc_steps[kScMixed] >= 2);   /* the newcomers' chunks rode the decode steps */
+        }
+        fprintf(stderr, "    AGX-CLEAN step classes, sched_ahead_all %d: %zu steps; decode clean %lld / with a piece inside or still on the "
+                "card %lld, mixed %lld, prefill lone %lld / inside a decode step %lld; pieces issued ahead %lld, unwaited %lld\n", sw,
+                on.steps.size(), (long long)m.sc_steps[kScDecClean], (long long)m.sc_steps[kScDecPf], (long long)m.sc_steps[kScMixed],
+                (long long)m.sc_steps[kScPfLone], (long long)m.sc_steps[kScPfIn], (long long)on.issued, (long long)on.unwaited);
+    }
+    CHECK(rad::fn4::request("step_cls", 2, &err) == false);   /* range 0..1 */
+    CHECK(rad::fn4::request("step_cls", 1, &err));
+    CHECK(rad::fn4::request("step_cls", 0, &err));
+    rad::fn4::apply_pending(1, da);
 }

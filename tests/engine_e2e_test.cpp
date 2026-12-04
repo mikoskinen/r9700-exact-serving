@@ -5176,3 +5176,70 @@ TEST(lever_g_at_128_resumes_at_an_odd_multiple_and_returns_what_a_cold_run_does)
 }
 
 RAD_TEST_MAIN()
+
+/* AGX-CLEAN-1203 (core/sched/stepcls.h, fn4 step_cls; metrics only): an engine serving prompts one at a time and four at once (prompts
+ * of different lengths: their chunks ride beside the others' decode rows) gives the same tokens with the step-class counters ON
+ * (RADIANCE_FN4_STEP_CLS=1 at start) as OFF; its /metrics then names every step once in a class (their sum = radiance:engine_steps_total,
+ * the decode classes' time = engine_step_seconds_decode exactly, the decode classes' steps = engine_steps_decode), the gauge reads 1;
+ * off, every class stays 0. POST step_cls 0: a completion moves no class; POST 1: they move again. */
+TEST(agx_clean_1203_step_classes_count_every_step_and_change_no_token) {
+    REQUIRE(world().ok);
+    auto run = [&](Server& s) {
+        std::vector<std::vector<int32_t>> out;
+        for (uint64_t seed : { 3, 4 }) out.push_back(tokens_of(post(s.port, "/completion", completion(prompt_ids(seed, 60 + 30 * seed), 24))));
+        std::vector<std::thread> th;
+        std::vector<std::vector<int32_t>> par(4);
+        for (int i = 0; i < 4; ++i)
+            th.emplace_back([&, i] { par[(size_t)i] = tokens_of(post(s.port, "/completion", completion(prompt_ids(10 + i, 40 + 50 * i), 16 + 4 * i))); });
+        for (auto& t : th) t.join();
+        for (auto& p : par) out.push_back(p);
+        return out;
+    };
+    static const char* const kCls[5] = { "radiance:engine_steps_decode_clean_total", "radiance:engine_steps_decode_pf_total",
+                                         "radiance:engine_steps_mixed_timed_total", "radiance:prefill_passes_lone_total",
+                                         "radiance:prefill_passes_in_decode_total" };
+    auto classes = [&](int port, double* v) {
+        double s = 0;
+        for (int c = 0; c < 5; ++c) { v[c] = metric(port, kCls[c]); s += std::max(0.0, v[c]); }
+        return s;
+    };
+    Server off, on;
+    REQUIRE(off.start(world().lfm2, kPlain));
+    REQUIRE(on.start(world().lfm2, kPlain, { "RADIANCE_FN4_STEP_CLS=1" }));
+    const auto a = run(off), b = run(on);
+    CHECK(a == b);   /* the counters change no token */
+    for (const auto& t : a) CHECK(!t.empty());
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    double v0[5], v1[5];
+    CHECK_EQ(classes(off.port, v0), 0.0);
+    CHECK_EQ(metric(off.port, "radiance:step_class_on"), 0.0);
+    const double s1 = classes(on.port, v1);
+    const double steps = metric(on.port, "radiance:engine_steps_total");
+    const double dsteps = metric(on.port, "radiance:engine_steps_decode_total");
+    const double dsec = metric(on.port, "radiance:engine_step_seconds_decode_total");
+    const double csec = metric(on.port, "radiance:engine_step_seconds_decode_clean_total") + metric(on.port, "radiance:engine_step_seconds_decode_pf_total");
+    fprintf(stderr, "    AGX-CLEAN engine: classes decode clean %.0f / pf %.0f, mixed %.0f, prefill lone %.0f / in %.0f = %.0f of %.0f steps "
+                    "(decode %.0f); decode s %.6f, classes %.6f\n", v1[0], v1[1], v1[2], v1[3], v1[4], s1, steps, dsteps, dsec, csec);
+    CHECK_EQ(s1, steps);
+    CHECK_EQ(v1[0] + v1[1], dsteps);
+    CHECK(std::fabs(csec - dsec) < 1e-6 + 1e-9 * dsec);
+    CHECK(v1[2] + v1[3] + v1[4] > 0);
+    CHECK_EQ(metric(on.port, "radiance:step_class_on"), 1.0);
+    int st = 0;
+    (void)post(on.port, "/admin/fn4", json{ { "step_cls", 0 } }, &st);
+    CHECK_EQ(st, 200);
+    (void)post(on.port, "/completion", completion(prompt_ids(20, 40), 4));   /* the step that applies it */
+    double va[5], vb[5];
+    const double sa = classes(on.port, va);
+    CHECK(!tokens_of(post(on.port, "/completion", completion(prompt_ids(21, 50), 12))).empty());
+    CHECK_EQ(classes(on.port, vb), sa);
+    CHECK_EQ(metric(on.port, "radiance:step_class_on"), 0.0);
+    (void)post(on.port, "/admin/fn4", json{ { "step_cls", 1 } }, &st);
+    CHECK_EQ(st, 200);
+    (void)post(on.port, "/completion", completion(prompt_ids(22, 40), 4));
+    (void)post(on.port, "/completion", completion(prompt_ids(23, 40), 8));
+    double vc[5];
+    CHECK(classes(on.port, vc) > sa);
+    CHECK_EQ(off.stop(), 0);
+    CHECK_EQ(on.stop(), 0);
+}

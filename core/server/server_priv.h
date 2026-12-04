@@ -42,6 +42,10 @@ struct Server::Generation {
     std::string stop_word;           /* the stop string at stop_cut, "" when the decoder cut it */
     size_t      emitted = 0;         /* streaming: text already handed to the delta stream */
     std::vector<int32_t> tokens;     /* llama-server's native shape: the ids generated */
+    /* vLLM #71578 (OaiRequest::wrapper_ids): where the dedicated tool-call wrappers landed in
+     * `text`, and (streaming) how many of them the delta stream was given. */
+    std::vector<IDetokenizer::Span> marks;
+    size_t      marks_sent = 0;
     size_t      tokens_sent = 0;     /* ...and how many of them a stream chunk carried */
     int32_t     progress_sent = -1;  /* streaming: the prompt_progress last sent, -1 for none */
     bool        retired = false;     /* reap() has been said for this id, at most once */

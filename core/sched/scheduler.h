@@ -18,6 +18,7 @@
 #include "lookup.h"
 #include "metrics.h"
 #include "ngram.h"
+#include "stepcls.h"
 
 #include <chrono>
 #include <cmath>
@@ -60,6 +61,8 @@ struct SchedReq {
     /* Lever DST (sched_short_bypass): an admission on a held step turned this request away because its uncached rest is
      * longer than the bypass or not one alone piece; held steps do not ask it again (its next admission is an ordinary one). */
     bool     bypass_no = false;
+    bool    rwc_no = false;      /* qamd lever RWC: its ride was tried and the admission refused it (history > 0, not one piece,
+                                  * room, blocks): it takes its lone step, never a ride again (lever RWF's tries too) */
     /* sched_bypass_total: the bypass took this request; it runs its alone plan piece by piece (Scheduler::bypass_piece),
      * held steps included, until its prompt is done. */
     bool     bypass_run = false;
@@ -618,6 +621,9 @@ public:
      * so the draft rounds are charged to the step (see the definition). Without it the counters
      * stay correct but there is no timing. */
     void            step_finished();
+    /* AGX-CLEAN-1203 (stepcls.h, fn4 step_cls): a pipeline leader's engine adds the step in flight's cross-node wait and held time
+     * (ns) before its step_finished; nothing when the step is not being classified. */
+    void            note_step_cross(int64_t xwait_ns, int64_t held_ns);
 
     /* ---------------------------------------------------- the serial drafter (spec §10)
      *
@@ -1181,6 +1187,48 @@ private:
      * last pieces the turn saw but left to a lone step (over N rows, no room beside the decoders, blocks) ([1]) */
     int64_t       tlr_n_[2] = {0, 0};
     int64_t       tlr_logged_ = 0;
+    /* qamd lever RWC (fn4 sched_bi_rwc, 03.12.2026): the run's own ride model -- the lone-step fit L(rows) = a + b x rows
+     * (exponentially weighted least squares, decay kRwcDecay, over BI5 lone steps of a last piece) and, by the turn's
+     * decoders in buckets of 8 (1-8 .. 25-32), the EMAs of a ride step's wall time less L(rows) (x) and of a decode-only
+     * step's (d); elig = eligible turns a bucket (the probe clock). rwc_n_: [0] rides, [1] turns the model declined, [2]
+     * probes (the model's other branch, either way), [3] exploring rides, [4] exploring lone steps, [5] turns whose first
+     * waiting request was not eligible (not fresh, history > 0, not one alone piece, over N, no room, blocks, CST), [6] / [7]
+     * / [8] the model's L / X / D samples. */
+    struct RwcModel {
+        double  w = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+        int64_t nl = 0;
+        double  x[4] = {0, 0, 0, 0}, d[4] = {0, 0, 0, 0};
+        int64_t nx[4] = {0, 0, 0, 0}, nd[4] = {0, 0, 0, 0}, elig[4] = {0, 0, 0, 0};
+    };
+    RwcModel      rwc_{};
+    int64_t       rwc_n_[9] = {};
+    int64_t       rwc_logged_ = 0;
+    bool          rwc_admit_ = false;   /* admit_one: this attempt is RWC's (whole_max = N, own history 0 only) */
+    static int    rwc_bucket(int64_t n_dec) { return n_dec <= 8 ? 0 : n_dec <= 16 ? 1 : n_dec <= 24 ? 2 : 3; }
+    void          rwc_note_locked(int kind, int64_t rows, int64_t n_dec, double ms);
+    void          rwc_sample_locked(double ms);
+    void          rwc_log(int64_t n);
+    bool          rwc_head_ok(int64_t n, int64_t n_dec);
+    bool          ride_fits(const SchedReq& w, int64_t n, int64_t n_dec);   /* RWC's head test for any waiting request (RWF) */
+    /* qamd lever RWF (fn4 sched_bi_rwf, 04.12.2026): rwf_n_ [0] rides, [1] decisions whose request was not eligible (not fresh,
+     * refused before, over the rows, no room beside the decoders, CST), [2] a cached prefix by the probe (own history > 0),
+     * [3] fewer decoders than M, [4] decisions (a step that would run a waiting request's lone step, or BI5's turn with one
+     * waiting, no running prompt holding a piece), [5] decided but the step changed under it / the walk never asked the request
+     * (TLR's rider, a hold), [6] the admission refused the ride (history found there, not one piece, blocks); rwf_rows_ the rows
+     * cap (RADIANCE_SCHED_RWF_ROWS at the first use; a test may set it) */
+    int64_t       rwf_n_[7] = {};
+    int64_t       rwf_logged_ = 0;
+    int64_t       rwf_rows_ = 0;
+    int           rwf_check(int32_t slot, int64_t n_dec);
+    void          rwf_log(int64_t n);
+    /* qamd lever L84 (fn4 sched_lone_span): the span plan_chunk takes for the chunk being planned now (0 = geo_.span) -- set only
+     * around the running loop's plan of the one prompt running alone; l84_n_: [0] lone steps taken, [1] their rows, [2] steps a
+     * lone prompt kept the start's span (inert value / budget); l84_warned_: the inert value said once */
+    int64_t       span_lone_ = 0;
+    int64_t       l84_admit_span_ = 0;   /* the lone span for this step's admission (an idle engine's one waiting prompt), 0 none */
+    int64_t       l84_n_[3] = {0, 0, 0};
+    int64_t       l84_logged_ = 0;
+    int           l84_warned_ = -1;
     bool          keep_possible();
     int           rejoin_kept(SchedReq& s);
     void          unkeep(SchedReq& s);
@@ -1200,6 +1248,23 @@ public:
     const StepPlan& plan_next() const { return plan_next_; }
     /* lever TLR: [0] last pieces that rode a BI5 decode turn, [1] last pieces a turn left to their lone step */
     int64_t tail_ride_count(int k) const { return k == 0 || k == 1 ? tlr_n_[k] : 0; }
+    /* qamd lever RWC: its counts (rwc_n_), the model (L(rows), < 0 unfitted; x / d of a bucket, < 0 unmeasured), the decision
+     * for a turn of n_dec decoders (1 ride, 2 exploring ride, 3 probe ride; 0 declined, 4 exploring lone step, 5 probe lone
+     * step -- it advances the bucket's probe clock), and for tests one sample (kind 0 lone step of a last piece, 1 ride step,
+     * 2 decode-only step; ms its wall time) or the plan in force classified as step_finished does */
+    int64_t rwc_count(int k) const { return k >= 0 && k < 9 ? rwc_n_[k] : 0; }
+    double  rwc_lone(double rows) const;
+    double  rwc_x(int b) const { return b >= 0 && b < 4 && rwc_.nx[b] > 0 ? rwc_.x[b] : -1.0; }
+    double  rwc_d(int b) const { return b >= 0 && b < 4 && rwc_.nd[b] > 0 ? rwc_.d[b] : -1.0; }
+    int     rwc_decide(int64_t n_dec);
+    void    rwc_note(int kind, int64_t rows, int64_t n_dec, double ms);
+    void    rwc_sample_now(double ms);
+    /* qamd lever RWF: its counts (rwf_n_) and, for tests, the rows cap (0 = RADIANCE_SCHED_RWF_ROWS / 2048) */
+    int64_t rwf_count(int k) const { return k >= 0 && k < 7 ? rwf_n_[k] : 0; }
+    int64_t rwf_rows() const;
+    void    rwf_set_rows(int64_t n) { rwf_rows_ = n > 0 ? n : 0; }
+    /* qamd lever L84: lone steps taken ([0]), their rows ([1]), lone prompts that kept the start's span ([2]) */
+    int64_t lone_span_count(int k) const { return k >= 0 && k < 3 ? l84_n_[k] : 0; }
     /* levers LGF / TIF-lone (sched_tail_inner 6 / 7): Scheduler::tfl_n_ */
     int64_t tail_lone_count(int k) const { return k >= 0 && k < 7 ? tfl_n_[k] : 0; }
     /* IDEAS lever KPC: 0 = BI5 decode turns deferred for a lone piece, 1 = turns taken under k >= 2 */
@@ -1595,6 +1660,13 @@ private:
 
     SchedMetrics m_{};
     std::chrono::steady_clock::time_point step_start_{};
+    /* AGX-CLEAN-1203 (stepcls.h): the step in flight's class record (opened where step_start_ is taken, closed in step_finished),
+     * a prefill piece issued ahead behind it (lever NCA: opened at its issue, current from its promotion), and the tracker every
+     * lane of the engine shares (LaneSet::init points the lanes at lane 0's) */
+    ScTrack  sc_own_;
+    ScTrack* sc_trk_ = &sc_own_;
+    ScStep   sc_cur_, sc_next_;
+    void     sc_open_plan(ScStep& s, const StepPlan& p, std::chrono::steady_clock::time_point at);
     /* When the last step ended. An idle engine runs no steps, so nothing adds time to the
      * throughput window; metrics() decays what it reports by this. */
     std::chrono::steady_clock::time_point last_step_at_ = std::chrono::steady_clock::now();
