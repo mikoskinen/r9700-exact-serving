@@ -3204,9 +3204,9 @@ int Scheduler::rwf_check(int32_t slot, int64_t n_dec) {
     return 0;
 }
 
-/* n < 0: the first ride; else every 2,000 decisions */
+/* n < 0: the first ride; else every 64 decisions (a screen reads the causes block by block) */
 void Scheduler::rwf_log(int64_t n) {
-    if (n >= 0 && n - rwf_logged_ < 2000) return;
+    if (n >= 0 && n - rwf_logged_ < 64) return;
     if (n >= 0) rwf_logged_ = n;
     RAD_INFO("fn4 sched_bi_rwf %d (qamd lever RWF): %lld fresh prompts rode the decode rows' step of %lld decisions; declined: "
              "%lld fewer decoders, %lld a cached prefix (probe), %lld not eligible; %lld decided but not asked, %lld refused at "
@@ -5486,6 +5486,11 @@ const RadBatch* Scheduler::step() {
                 } else {
                     ++rwf_n_[6];
                     s.rwc_no = true;   /* its lone step next, never another try */
+                    static const bool log_refused = std::getenv("RADIANCE_LOG_STEPS") != nullptr;
+                    if (log_refused)
+                        RAD_INFO("fn4 sched_bi_rwf %d (qamd lever RWF): refused %lld -- request %llu at the admission (%d: history found "
+                                 "there, not one piece, no room or blocks); its lone step next", fn4::sched_bi_rwf(),
+                                 (long long)rwf_n_[6], (unsigned long long)s.req->id, as);
                 }
             }
             if (rwc_try) {   /* qamd lever RWC: a ride, or the request waits for its lone step (history > 0, not one piece, blocks) */
