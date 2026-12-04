@@ -2058,6 +2058,88 @@ TEST(qamd_rwf_a_fresh_newcomer_rides_the_step_it_would_take_alone_at_m_decoders_
     CHECK_EQ(two.lone, 0);
 }
 
+/* qamd lever RWF: 'unset = today' as a trace. One scripted BI5 run in the served scheduling (sched_bi_chunk 5, SRB 20000, TLR 1536):
+ * 24 long decoders, 20 newcomers one at a time (100-220 rows, every third with a cached prefix the probe and the lookup see), a
+ * 3,000-row prompt mid-way (pieces, TLR's last piece, a running prompt holding a piece), short requests finishing and freeing
+ * slots -- every plan (sequence, position, rows, prefill, snapshot row, produces a token) hashed in order. Compiled unchanged
+ * into the base tree (RWC + BKSR + step classes, no RWF) and the RWF tree: with nothing extra set the two hashes must be equal;
+ * RWF_TRACE_SWITCH / RWF_TRACE_VALUE (env) set one switch after the ramp-up (the RWF tree: sched_bi_rwf 17 -> another hash,
+ * the scenario reaches the gate). Prints 'RWF-TRACE <hash> steps <n> mixed <m> lone <l> switch <name> <value>'. */
+TEST(qamd_rwf_unset_trace_hash) {
+    std::string err;
+    int da[rad::fn4::kSwitches];
+    auto setsw = [&](const char* n, int v) {
+        CHECK(rad::fn4::request(n, v, &err));
+        rad::fn4::apply_pending(0, da);
+    };
+    const char* sw = std::getenv("RWF_TRACE_SWITCH");
+    const int swv = std::getenv("RWF_TRACE_VALUE") ? std::atoi(std::getenv("RWF_TRACE_VALUE")) : 0;
+    setsw("sched_bi_chunk", 5);
+    setsw("sched_bi_srpt", 20000);
+    setsw("sched_bi_ride", 1536);
+    Fixture f;
+    f.build();
+    f.cfg.prefill_span = 2;
+    f.cfg.prefix_exact = false;
+    CHECK_OK(f.start());
+    f.sch.set_tail_inner_capable(true);
+    f.sch.set_tail_inner_pieces(true);
+    auto distinct = [&](int n, int max_tokens, int base, bool eos_off) {
+        auto r = f.request(n, max_tokens);
+        for (int i = 0; i < n; ++i) r->prompt[(size_t)i] = base + i;
+        r->ignore_eos = eos_off;
+        return r;
+    };
+    f.pc.seed(200);
+    f.pc.lin = 128;
+    f.pc.src = 3;
+    std::vector<uint64_t> bg;
+    for (int i = 0; i < 24; ++i) {
+        const uint64_t id = f.add(distinct(16 + (i % 5) * 8, 260, 20000 + 100 * i, true));
+        f.pc.attn_by[id] = 0;
+        bg.push_back(id);
+    }
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](int64_t v) { h ^= (uint64_t)v; h *= 1099511628211ull; };
+    int steps = 0, mixed = 0, lone = 0, nc = 0;
+    bool set = false;
+    for (int k = 0; k < 900; ++k) {
+        if (!set && k == 110) {
+            if (sw) setsw(sw, swv);
+            set = true;
+        }
+        if (k >= 120 && k % 7 == 0 && nc < 20) {   /* a newcomer; every third one a cached conversation (probe + lookup) */
+            const int n = 100 + (nc * 37) % 121;
+            const uint64_t id = f.add(distinct(n, 24 + (nc % 4) * 8, 40000 + 300 * nc, false));
+            if (nc % 3 == 2) f.pc.probe_hit[id] = 128;
+            else f.pc.attn_by[id] = 0;
+            ++nc;
+        }
+        if (k == 160) f.pc.attn_by[f.add(distinct(3000, 8, 50000, false))] = 0;   /* a long prompt: pieces, TLR, pf_running */
+        if (!f.sch.step()) break;
+        const StepPlan& p = f.sch.plan();
+        bool pf = false, dec = false;
+        for (const StepEntry& e : p.e) {
+            mix((int64_t)e.seq); mix(e.ctx_len); mix(e.n_tokens); mix(e.is_prefill ? 1 : 0); mix(e.ckpt_tok); mix(e.produces_token ? 1 : 0);
+            pf = pf || e.is_prefill;
+            dec = dec || !e.is_prefill;
+        }
+        mix(-1);
+        ++steps;
+        mixed += pf && dec;
+        lone += pf && !dec;
+        f.commit_plain();
+    }
+    std::printf("RWF-TRACE %016llx steps %d mixed %d lone %d switch %s %d\n", (unsigned long long)h, steps, mixed, lone,
+                sw ? sw : "-", sw ? swv : 0);
+    CHECK(steps > 300);
+    CHECK_EQ(nc, 20);
+    if (sw) setsw(sw, 0);
+    setsw("sched_bi_ride", 0);
+    setsw("sched_bi_srpt", 0);
+    setsw("sched_bi_chunk", 0);
+}
+
 /* Qwen loop round 75 (FINDINGS DEV note 07:54, the arms of DEV ASK 07:29): fn4 sched_interleave N under BI chunking 5 -- how many
  * decode-only steps separate two pieces of a prompt that spans pieces while another sequence decodes. BI5 already gives the decode
  * rows ONE turn after every lone piece (its turn holds prefill). Read by code (scheduler.cpp: the hold is armed after a non-last
