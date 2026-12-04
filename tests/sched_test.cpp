@@ -19,6 +19,7 @@
 #include "server/sink.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <map>
@@ -1821,6 +1822,240 @@ TEST(qamd_rwc_the_ride_model_fits_decides_and_probes) {
     g.sch.rwc_sample_now(10.0);
     CHECK_EQ(g.sch.rwc_count(8), (int64_t)1);
     CHECK(g.sch.rwc_d(0) > 9.99 && g.sch.rwc_d(0) < 10.01);
+}
+
+/* qamd lever RWF (fn4 sched_bi_rwf = M, 04.12.2026; RWC2-g2's refusal read): under BI chunking 5 WITH lever SRB on (sched_bi_srpt
+ * 20000, the served form), the request a step would run alone (SRB's pick, else the queue's head) rides the decode rows' step
+ * when the step carries at least M decoders, no running prompt holds a piece, and the request is fresh, ONE alone piece within the
+ * rows cap and uncached by the probe. THE REFUSAL, reproduced: RWC (sched_bi_rwc 256, its model saying cheap for 17-24 decoders)
+ * with SRB on leaves a newcomer that arrives after a decode step to its lone step without one counter moving (SRB's pick set
+ * srb_wslot_, RWC's gate needs srb_wslot_ < 0); with SRB off the same newcomer rides. RWF under SRB: it rides IN THE STEP its lone
+ * step would have run (step 0 after its arrival); PLAN COMPARE: its piece = its alone piece (position, rows, snapshot row) and
+ * every decoder beside it carries its own rows (the same positions and rows as in the off arm's next step, the turn). NEGATIVE
+ * CONTROLS: M - 1 decoders; a cached prefix by the probe (its lone step with its hit at the same step: the decision does not delay
+ * it); one row over the rows cap; a running prompt holding a piece; chunking 6 -- each with plans equal to the switch-off arm's,
+ * step by step (set but never engaging = unset). FALLBACK: a hit the probe cannot see -- the ride is refused at the admission
+ * (rwc_no) and the request takes its lone step one step later with the off arm's piece. SRB'S ORDER: two prompts waiting, the
+ * shorter behind the head -- the shorter rides first (SRB's pick), the head the next step, each as its alone piece. */
+TEST(qamd_rwf_a_fresh_newcomer_rides_the_step_it_would_take_alone_at_m_decoders_under_srb) {
+    std::string err;
+    int da[rad::fn4::kSwitches];
+    auto setsw = [&](const char* n, int v) {
+        CHECK(rad::fn4::request(n, v, &err));
+        rad::fn4::apply_pending(0, da);
+    };
+    const int len = 200;   /* one alone piece at interval 256; 200 rows + 18 decode rows fit the shared budget (256) */
+    const int M = 17;      /* the kit's value: the 17-24 bucket of the mb price table and up */
+    auto fixture = [&](Fixture& f, bool exact) {
+        f.build();                        /* interval 256, budget 512 -> shared 256 */
+        f.cfg.prefill_span = 2;
+        f.cfg.prefix_exact = exact;       /* nearest (false): the seeded prompt is a hit at any block */
+        CHECK_OK(f.start());
+        f.sch.set_tail_inner_capable(true);
+        f.sch.set_tail_inner_pieces(true);
+    };
+    auto distinct = [&](Fixture& f, int n, int max_tokens, int base) {
+        auto r = f.request(n, max_tokens);
+        for (int i = 0; i < n; ++i) r->prompt[(size_t)i] = base + i;
+        return r;
+    };
+    /* a prompt's pieces alone on an idle engine: (position, rows, snapshot row) */
+    auto pieces_alone = [&](int n, int base) {
+        setsw("sched_bi_chunk", 5);
+        Fixture f;
+        fixture(f, true);
+        const uint64_t a = f.add(distinct(f, n, 2, base));
+        std::vector<int32_t> pc;
+        for (int k = 0; k < 20 && f.sch.step(); ++k) {
+            for (const StepEntry& e : f.sch.plan().e)
+                if (e.seq == a && e.is_prefill) { pc.push_back(e.ctx_len); pc.push_back(e.n_tokens); pc.push_back(e.ckpt_tok); }
+            f.commit_plain();
+        }
+        setsw("sched_bi_chunk", 0);
+        return pc;
+    };
+    using Plan = std::vector<std::array<int64_t, 5>>;   /* (seq, position, rows, prefill, snapshot row) a step */
+    struct Rider { int step; uint64_t seq; int32_t ctx, n, ck; int beside; };
+    struct Out {
+        std::vector<Plan> plans;             /* every step from the newcomer's arrival */
+        std::vector<int32_t> got;            /* the newcomer's pieces */
+        std::vector<Rider> riders;           /* prefill pieces beside decode rows */
+        int a_step = -1, mixed = 0, lone = 0;
+        std::map<uint64_t, std::pair<int32_t, int32_t>> dec_at[4];   /* the decoders' (position, rows) in steps 0..3 */
+        int64_t rwf[7] = {}, rwc[9] = {};
+        uint64_t a = 0, b = 0;
+    };
+    /* mode 0 one fresh newcomer; 1 its prefix cached, the probe sees it; 2 a running prompt holds a piece when it arrives;
+     * 3 two fresh newcomers, the shorter (120 rows) behind the head; 4 its prefix cached, the probe cannot say (-1) */
+    auto run = [&](int bic, int rwf, int rwc, int srb, int ndec, int mode, int64_t rows_cap) -> Out {
+        setsw("sched_bi_chunk", bic);
+        setsw("sched_bi_rwf", 0);
+        setsw("sched_bi_rwc", 0);
+        setsw("sched_bi_srpt", 0);
+        Out o;
+        Fixture f;
+        fixture(f, !(mode == 1 || mode == 4));
+        std::vector<uint64_t> ds;
+        for (int i = 0; i < ndec; ++i)
+            ds.push_back(f.add([&] { auto r = distinct(f, 16, 400, 30000 + 100 * i); r->ignore_eos = true; return r; }()));
+        /* every decoder decoding, and the last step a decode-only step (not a lone step: the next one is no turn) */
+        int clean = 0;
+        for (int k = 0; k < 8 * ndec + 16 && clean < 2 && f.sch.step(); ++k) {
+            const StepPlan& p = f.sch.plan();
+            bool pf = false;
+            for (const StepEntry& e : p.e) pf = pf || e.is_prefill;
+            clean = !pf && (int)p.e.size() == ndec ? clean + 1 : 0;
+            f.commit_plain();
+        }
+        CHECK_EQ(clean, 2);
+        if (clean != 2) return o;
+        /* the levers from here on, so every arm ramped up alike */
+        setsw("sched_bi_srpt", srb);
+        setsw("sched_bi_rwc", rwc);
+        setsw("sched_bi_rwf", rwf);
+        CHECK_EQ(rad::fn4::sched_bi_rwf(), rwf);
+        f.sch.rwf_set_rows(rows_cap);
+        if (rwc > 0) {   /* RWC's model, the 17-24 bucket: L = 30 + 0.1 x rows, D 20 ms, X 10 ms -> cheap */
+            for (int k = 0; k < 4; ++k) f.sch.rwc_note(0, 100 + 200 * k, 0, 30.0 + 0.1 * (100 + 200 * k));
+            for (int k = 0; k < 2; ++k) f.sch.rwc_note(2, 0, ndec, 20.0);
+            for (int k = 0; k < 2; ++k) f.sch.rwc_note(1, len, ndec, 30.0 + 0.1 * len + 10.0);
+        }
+        if (mode == 2) {   /* L: 3000 rows, its first piece run; it holds pieces when the newcomer comes */
+            const uint64_t l = f.add(distinct(f, 3000, 2, 40000));
+            CHECK(l != 0);
+            for (int k = 0; k < 2 && f.sch.step(); ++k) f.commit_plain();
+            (void)l;
+        }
+        if (mode == 1 || mode == 4) {   /* a cached conversation: the newcomer resumes at a hit (attention 192, its snapshot 128) */
+            f.pc.seed(len);
+            f.pc.lin = 128;
+            f.pc.src = 3;
+            for (uint64_t d : ds) f.pc.attn_by[d] = 0;
+        }
+        o.a = f.add(distinct(f, len, 2, 50000));
+        if (mode == 1) f.pc.probe_hit[o.a] = 128;
+        if (mode == 3) o.b = f.add(distinct(f, 120, 2, 60000));
+        for (int k = 0; k < 12 && f.sch.step(); ++k) {
+            const StepPlan& p = f.sch.plan();
+            Plan pl;
+            int ndc = 0;
+            const StepEntry* pf = nullptr;
+            for (const StepEntry& e : p.e) {
+                pl.push_back({ (int64_t)e.seq, e.ctx_len, e.n_tokens, e.is_prefill ? 1 : 0, e.ckpt_tok });
+                if (!e.is_prefill) {
+                    ++ndc;
+                    if (k < 4) o.dec_at[k][e.seq] = { e.ctx_len, e.n_tokens };
+                } else {
+                    pf = &e;
+                }
+                if (e.seq == o.a && e.is_prefill) {
+                    o.got.push_back(e.ctx_len); o.got.push_back(e.n_tokens); o.got.push_back(e.ckpt_tok);
+                    if (o.a_step < 0) o.a_step = k;
+                }
+            }
+            if (pf && ndc > 0) {
+                ++o.mixed;
+                o.riders.push_back({ k, pf->seq, pf->ctx_len, pf->n_tokens, pf->ckpt_tok, ndc });
+            } else if (pf && p.e.size() == 1) {
+                ++o.lone;
+            }
+            o.plans.push_back(pl);
+            f.commit_plain();
+        }
+        for (int k = 0; k < 7; ++k) o.rwf[k] = f.sch.rwf_count(k);
+        for (int k = 0; k < 9; ++k) o.rwc[k] = f.sch.rwc_count(k);
+        setsw("sched_bi_rwf", 0);
+        setsw("sched_bi_rwc", 0);
+        setsw("sched_bi_srpt", 0);
+        setsw("sched_bi_chunk", 0);
+        return o;
+    };
+    const std::vector<int32_t> ref = pieces_alone(len, 50000), ref120 = pieces_alone(120, 60000);
+    REQUIRE(ref.size() == 3);                                 /* one alone piece: the whole prompt from position 0 */
+    CHECK_EQ(ref[0], 0);
+    CHECK_EQ(ref[1], len);
+    REQUIRE(ref120.size() == 3);
+
+    /* THE REFUSAL (RWC2-g2's mb blocks): RWC with SRB on never asks its model on the step after a decode step */
+    const Out rwc_srb = run(5, 0, 256, 20000, M, 0, 0), rwc_nosrb = run(5, 0, 256, 0, M, 0, 0);
+    CHECK_EQ(rwc_srb.mixed, 0);
+    CHECK_EQ(rwc_srb.a_step, 0);                              /* its lone step at once ... */
+    CHECK_EQ(rwc_srb.rwc[0], (int64_t)0);
+    CHECK_EQ(rwc_srb.rwc[1] + rwc_srb.rwc[2] + rwc_srb.rwc[4] + rwc_srb.rwc[5], (int64_t)0);   /* ... and RWC's gate never ran */
+    CHECK_EQ(rwc_nosrb.mixed, 1);                             /* without SRB the same newcomer rides (RWC's own test's form) */
+    CHECK_EQ(rwc_nosrb.rwc[0], (int64_t)1);
+
+    /* today (off) vs RWF M under SRB */
+    const Out off = run(5, 0, 0, 20000, M, 0, 0), on = run(5, M, 0, 20000, M, 0, 0);
+    CHECK(off.got == ref);
+    CHECK_EQ(off.a_step, 0);
+    CHECK_EQ(off.mixed, 0);
+    CHECK_EQ(off.lone, 1);
+    CHECK_EQ(off.rwf[4], (int64_t)0);                         /* off: no decision at all */
+    CHECK(on.got == ref);                                     /* PLAN COMPARE: its alone piece (position, rows, snapshot row) */
+    CHECK_EQ(on.a_step, 0);                                   /* in the step its lone step would have run */
+    CHECK_EQ(on.mixed, 1);
+    CHECK_EQ(on.lone, 0);
+    REQUIRE(on.riders.size() == 1);
+    CHECK_EQ(on.riders[0].seq, on.a);
+    CHECK_EQ(on.riders[0].beside, M);                         /* beside every decoder */
+    std::map<uint64_t, std::pair<int32_t, int32_t>> off_turn = off.dec_at[1];
+    CHECK(off_turn.erase(off.a) == 1);                        /* off's turn: the decoders + the newcomer's first decode row */
+    CHECK(on.dec_at[0] == off_turn);                          /* the decoders' own rows: the same positions and rows as off's turn */
+    CHECK(on.dec_at[1].size() == (size_t)M + 1);              /* the rider decodes from the next step */
+    CHECK_EQ(on.rwf[0], (int64_t)1);
+    CHECK_EQ(on.rwf[6], (int64_t)0);
+    CHECK(on.plans.size() >= 3 && off.plans.size() >= 4);
+    CHECK((int)on.plans[0].size() == M + 1);                  /* one step instead of off's two (lone + turn) */
+    CHECK((int)off.plans[0].size() == 1 && (int)off.plans[1].size() == M + 1);
+
+    /* NEGATIVE CONTROLS: set, never engaging = the off arm's plans step by step */
+    const Out few_on = run(5, M, 0, 20000, M - 1, 0, 0), few_off = run(5, 0, 0, 20000, M - 1, 0, 0);
+    CHECK(few_on.plans == few_off.plans);
+    CHECK_EQ(few_on.rwf[0], (int64_t)0);
+    CHECK(few_on.rwf[3] >= 1);                                /* declined: fewer decoders than M */
+    const Out hit_on = run(5, M, 0, 20000, M, 1, 0), hit_off = run(5, 0, 0, 20000, M, 1, 0);
+    REQUIRE(!hit_off.got.empty());
+    CHECK(hit_off.got[0] > 0);                                /* the hit happened: the control is not vacuous */
+    CHECK(hit_on.plans == hit_off.plans);                     /* its lone step with its hit, not delayed */
+    CHECK_EQ(hit_on.rwf[0], (int64_t)0);
+    CHECK(hit_on.rwf[2] >= 1);                                /* declined by the probe ... */
+    CHECK_EQ(hit_on.rwf[6], (int64_t)0);                      /* ... never asked the admission */
+    const Out over = run(5, M, 0, 20000, M, 0, len - 1);      /* one row over the rows cap */
+    CHECK(over.plans == off.plans);
+    CHECK_EQ(over.rwf[0], (int64_t)0);
+    CHECK(over.rwf[1] >= 1);
+    const Out lp_on = run(5, M, 0, 20000, M, 2, 0), lp_off = run(5, 0, 0, 20000, M, 2, 0);
+    CHECK(lp_on.plans == lp_off.plans);                       /* a running prompt holds a piece: no decision */
+    CHECK_EQ(lp_on.rwf[0], (int64_t)0);
+    CHECK(lp_off.a_step >= 0);                                /* the newcomer ran in the window: the control is not vacuous */
+    const Out six_on = run(6, M, 0, 20000, M, 0, 0), six_off = run(6, 0, 0, 20000, M, 0, 0);
+    CHECK(six_on.plans == six_off.plans);                     /* chunking 6: its own plan, the switch never acts */
+    CHECK_EQ(six_on.rwf[4], (int64_t)0);
+
+    /* FALLBACK: a hit the probe does not see -- refused at the admission, its lone step one step later, the off arm's piece */
+    const Out blind_on = run(5, M, 0, 20000, M, 4, 0), blind_off = run(5, 0, 0, 20000, M, 4, 0);
+    REQUIRE(!blind_off.got.empty());
+    CHECK(blind_off.got[0] > 0);
+    CHECK(blind_on.got == blind_off.got);
+    CHECK_EQ(blind_on.a_step, blind_off.a_step + 1);
+    CHECK_EQ(blind_on.mixed, 0);
+    CHECK_EQ(blind_on.rwf[6], (int64_t)1);
+    CHECK_EQ(blind_on.rwf[0], (int64_t)0);
+
+    /* SRB'S ORDER: the shorter (behind the head) rides first, the head the next step, each its alone piece */
+    const Out two = run(5, M, 0, 20000, M, 3, 0);
+    REQUIRE(two.riders.size() == 2);
+    CHECK_EQ(two.riders[0].step, 0);
+    CHECK_EQ(two.riders[0].seq, two.b);
+    CHECK(std::vector<int32_t>({ two.riders[0].ctx, two.riders[0].n, two.riders[0].ck }) == ref120);
+    CHECK_EQ(two.riders[0].beside, M);
+    CHECK_EQ(two.riders[1].step, 1);
+    CHECK_EQ(two.riders[1].seq, two.a);
+    CHECK(two.got == ref);
+    CHECK_EQ(two.riders[1].beside, M + 1);
+    CHECK_EQ(two.rwf[0], (int64_t)2);
+    CHECK_EQ(two.lone, 0);
 }
 
 /* Qwen loop round 75 (FINDINGS DEV note 07:54, the arms of DEV ASK 07:29): fn4 sched_interleave N under BI chunking 5 -- how many

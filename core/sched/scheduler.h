@@ -62,7 +62,7 @@ struct SchedReq {
      * longer than the bypass or not one alone piece; held steps do not ask it again (its next admission is an ordinary one). */
     bool     bypass_no = false;
     bool    rwc_no = false;      /* qamd lever RWC: its ride was tried and the admission refused it (history > 0, not one piece,
-                                  * room, blocks): it takes its lone step, never a ride again */
+                                  * room, blocks): it takes its lone step, never a ride again (lever RWF's tries too) */
     /* sched_bypass_total: the bypass took this request; it runs its alone plan piece by piece (Scheduler::bypass_piece),
      * held steps included, until its prompt is done. */
     bool     bypass_run = false;
@@ -1209,6 +1209,18 @@ private:
     void          rwc_sample_locked(double ms);
     void          rwc_log(int64_t n);
     bool          rwc_head_ok(int64_t n, int64_t n_dec);
+    bool          ride_fits(const SchedReq& w, int64_t n, int64_t n_dec);   /* RWC's head test for any waiting request (RWF) */
+    /* qamd lever RWF (fn4 sched_bi_rwf, 04.12.2026): rwf_n_ [0] rides, [1] decisions whose request was not eligible (not fresh,
+     * refused before, over the rows, no room beside the decoders, CST), [2] a cached prefix by the probe (own history > 0),
+     * [3] fewer decoders than M, [4] decisions (a step that would run a waiting request's lone step, or BI5's turn with one
+     * waiting, no running prompt holding a piece), [5] decided but the step changed under it / the walk never asked the request
+     * (TLR's rider, a hold), [6] the admission refused the ride (history found there, not one piece, blocks); rwf_rows_ the rows
+     * cap (RADIANCE_SCHED_RWF_ROWS at the first use; a test may set it) */
+    int64_t       rwf_n_[7] = {};
+    int64_t       rwf_logged_ = 0;
+    int64_t       rwf_rows_ = 0;
+    int           rwf_check(int32_t slot, int64_t n_dec);
+    void          rwf_log(int64_t n);
     bool          keep_possible();
     int           rejoin_kept(SchedReq& s);
     void          unkeep(SchedReq& s);
@@ -1239,6 +1251,10 @@ public:
     int     rwc_decide(int64_t n_dec);
     void    rwc_note(int kind, int64_t rows, int64_t n_dec, double ms);
     void    rwc_sample_now(double ms);
+    /* qamd lever RWF: its counts (rwf_n_) and, for tests, the rows cap (0 = RADIANCE_SCHED_RWF_ROWS / 2048) */
+    int64_t rwf_count(int k) const { return k >= 0 && k < 7 ? rwf_n_[k] : 0; }
+    int64_t rwf_rows() const;
+    void    rwf_set_rows(int64_t n) { rwf_rows_ = n > 0 ? n : 0; }
     /* levers LGF / TIF-lone (sched_tail_inner 6 / 7): Scheduler::tfl_n_ */
     int64_t tail_lone_count(int k) const { return k >= 0 && k < 7 ? tfl_n_[k] : 0; }
     /* IDEAS lever KPC: 0 = BI5 decode turns deferred for a lone piece, 1 = turns taken under k >= 2 */
