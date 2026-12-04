@@ -4,6 +4,8 @@
 #include "rad_internal.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 
 namespace rad {
@@ -16,6 +18,15 @@ KVBks& kvbks() {
 std::atomic<int>& KVBks::test_mutation() {
     static std::atomic<int> m{0};
     return m;
+}
+
+/* lever BKSR: the start word, read once (tests store the atomic) */
+std::atomic<int>& KVBks::ranged_form() {
+    static std::atomic<int> f{ [] {
+        const char* e = std::getenv("RADIANCE_FN4_BKS_RANGES");
+        return e && std::atoi(e) == 1 ? 1 : 0;
+    }() };
+    return f;
 }
 
 int KVBks::configure(int32_t group, int64_t n_ids, int64_t n_slots, int64_t n_layers, int64_t layer_bytes,
@@ -39,10 +50,26 @@ int KVBks::configure(int32_t group, int64_t n_ids, int64_t n_slots, int64_t n_la
     stats_ = Stats{};
     stamp_.assign((size_t)n_slots, 0u);
     cur_ = 0;
+    if (ranged_form().load(std::memory_order_relaxed) == 1)
+        RAD_INFO("lever BKSR (RADIANCE_FN4_KVS_BKS's copies, RADIANCE_FN4_BKS_RANGES=1) declared: group %d's write-backs and loads "
+                 "as ONE ranged copy a list a rank (pieces of <= 4 KiB, %lld layers of %lld B a block), not one blit a segment",
+                 (int)group, (long long)n_layers, (long long)layer_bytes);
     return RAD_OK;
 }
 
+void KVBks::free_ranged() {
+    for (RangeBuf& b : rbuf_) {
+        if (b.pending)
+            for (RadEvent e : b.ev) (void)rad_event_sync(e);
+        for (RadEvent e : b.ev) if (e) rad_event_destroy(e);
+        if (b.host) rad_dev_free(b.host, RAD_MEM_HOST_PINNED);
+        b = RangeBuf{};
+    }
+    rbuf_cur_ = 0;
+}
+
 void KVBks::reset() {
+    free_ranged();
     *this = KVBks{};
 }
 
@@ -233,6 +260,51 @@ void KVBks::lists(const KVBksRank& r, std::vector<RadCopySeg>* wb, std::vector<R
     }
 }
 
+void KVBks::ranges(std::vector<RadCopyRange>* wb, std::vector<RadCopyRange>* ld, int64_t cut, int64_t* segs) const {
+    wb->clear();
+    ld->clear();
+    if (segs) *segs = 0;
+    if (ranks_.empty()) return;
+    const int64_t ds = ranks_[0].dev_layer_stride, hs = ranks_[0].host_layer_stride;
+    cut = std::max<int64_t>(16, cut / 16 * 16);
+    /* one (run, layer): src / dst offsets, bytes, cut into pieces of <= cut bytes */
+    auto put = [cut](std::vector<RadCopyRange>* v, int64_t src, int64_t dst, int64_t bytes) {
+        for (int64_t o = 0; o < bytes; o += cut)
+            v->push_back(RadCopyRange{ src + o, dst + o, std::min<int64_t>(cut, bytes - o) });
+    };
+    /* write-backs: runs of consecutive (slot, id), as lists() */
+    for (size_t i = 0; i < wb_.size();) {
+        size_t j = i + 1;
+        while (j < wb_.size() && wb_[j].first == wb_[j - 1].first + 1 && wb_[j].second == wb_[j - 1].second + 1) ++j;
+        const int64_t n = (int64_t)(j - i);
+        for (int64_t l = 0; l < n_layers_; ++l)
+            put(wb, l * ds + (int64_t)wb_[i].first * lbb_, l * hs + (int64_t)wb_[i].second * lbb_, n * lbb_);
+        if (segs) *segs += n_layers_;
+        i = j;
+    }
+    /* loads: those still current, once a slot, as lists() */
+    if (++cur_ == 0) {
+        std::fill(stamp_.begin(), stamp_.end(), 0u);
+        cur_ = 1;
+    }
+    std::vector<std::pair<int32_t, int32_t>> cur;
+    cur.reserve(ld_.size());
+    for (const auto& x : ld_) {
+        if (slot_[(size_t)x.first] != x.second || stamp_[(size_t)x.second] == cur_) continue;
+        stamp_[(size_t)x.second] = cur_;
+        cur.push_back(x);
+    }
+    for (size_t i = 0; i < cur.size();) {
+        size_t j = i + 1;
+        while (j < cur.size() && cur[j].first == cur[j - 1].first + 1 && cur[j].second == cur[j - 1].second + 1) ++j;
+        const int64_t n = (int64_t)(j - i);
+        for (int64_t l = 0; l < n_layers_; ++l)
+            put(ld, l * hs + (int64_t)cur[i].first * lbb_, l * ds + (int64_t)cur[i].second * lbb_, n * lbb_);
+        if (segs) *segs += n_layers_;
+        i = j;
+    }
+}
+
 void KVBks::clear_queue() {
     wb_.clear();
     ld_.clear();
@@ -253,6 +325,18 @@ static int bks_copy_segs(const std::vector<RadCopySeg>& v, RadStream s) {
 
 int KVBks::issue() {
     if (group_ < 0 || !queued()) return RAD_OK;
+    if (ranged_form().load(std::memory_order_relaxed) == 1) {
+        bool uniform = !ranks_.empty();
+        for (const KVBksRank& r : ranks_)
+            uniform = uniform && r.dev_layer_stride == ranks_[0].dev_layer_stride &&
+                      r.host_layer_stride == ranks_[0].host_layer_stride && !(((uintptr_t)r.dev | (uintptr_t)r.host) & 15);
+        if (uniform) return issue_ranged();
+        static bool told = false;
+        if (!told) {
+            told = true;
+            RAD_WARN("lever BKSR: the ranks' layer strides differ or a base is not 16-byte aligned: today's blits");
+        }
+    }
     const bool loads_first = test_mutation().load(std::memory_order_relaxed) == 4;
     std::vector<RadCopySeg> wb, ld;
     int64_t nwb = 0, nld = 0;
@@ -292,6 +376,114 @@ int KVBks::issue() {
                  (long long)stats_.wb_segs, (long long)stats_.evictions, (long long)stats_.clean_evictions,
                  (long long)stats_.fresh, (long long)stats_.max_pinned, (long long)n_slots_, (long long)stats_.max_ld,
                  (long long)stats_.max_wb, (long long)stats_.refused, (long long)stats_.full);
+    clear_queue();
+    return RAD_OK;
+}
+
+/* lever BKSR: the same lists as one ranged copy a list a rank (bks.h) */
+int KVBks::issue_ranged() {
+    int64_t segs = 0;
+    ranges(&rwb_, &rld_, 4096, &segs);
+    const int64_t nwb = (int64_t)rwb_.size(), nld = (int64_t)rld_.size(), need = nwb + nld;
+    const int64_t qwb = (int64_t)wb_.size(), qld = (int64_t)ld_.size();
+    if (need > 0) {
+        if (need > INT32_MAX) {
+            RAD_ERR("lever BKSR: %lld ranges in one build", (long long)need);
+            return RAD_E_INVAL;
+        }
+        RangeBuf& b = rbuf_[rbuf_cur_ ^ 1];   /* the buffer the previous build did not fill */
+        if (b.pending) {                       /* every rank passed the copies that read it (they ran before that build's pass) */
+            for (RadEvent e : b.ev) RAD_TRY(rad_event_sync(e));
+            b.pending = false;
+        }
+        if (b.cap < need) {
+            if (b.host) rad_dev_free(b.host, RAD_MEM_HOST_PINNED);
+            const int64_t c = std::max<int64_t>({ need, 2 * b.cap, 65536 });
+            b.host = static_cast<RadCopyRange*>(rad_dev_alloc(c * (int64_t)sizeof(RadCopyRange), RAD_MEM_HOST_PINNED));
+            b.cap = b.host ? c : 0;
+            if (!b.host) {
+                RAD_ERR("lever BKSR: no pinned buffer for %lld ranges (%lld B)", (long long)c,
+                        (long long)(c * (int64_t)sizeof(RadCopyRange)));
+                return RAD_E_NOMEM;
+            }
+        }
+        while (b.ev.size() < ranks_.size()) {
+            RadEvent e = nullptr;
+            if (rad_event_create_as(&e, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT) < 0 || !e) {
+                RAD_ERR("lever BKSR: could not create a rank's event");
+                return RAD_E_DEVICE;
+            }
+            b.ev.push_back(e);
+        }
+        if (nwb) std::memcpy(b.host, rwb_.data(), (size_t)nwb * sizeof(RadCopyRange));
+        if (nld) std::memcpy(b.host + nwb, rld_.data(), (size_t)nld * sizeof(RadCopyRange));
+        const bool loads_first = test_mutation().load(std::memory_order_relaxed) == 4;
+        std::vector<RadCopySeg> swb, sld;
+        for (size_t i = 0; i < ranks_.size(); ++i) {
+            const KVBksRank& r = ranks_[i];
+            bool segs_made = false;
+            for (int k = 0; k < 2; ++k) {
+                const bool wbk = (k == 0) != loads_first;
+                const int64_t n = wbk ? nwb : nld;
+                if (!n) continue;
+                int st = ranged_form().load(std::memory_order_relaxed) == 1
+                             ? (wbk ? rad_memcpy_ranges_async(r.host, r.dev, 0, b.host, (int)n, r.stream)
+                                    : rad_memcpy_ranges_async(r.dev, r.host, 0, b.host + nwb, (int)n, r.stream))
+                             : RAD_E_UNSUPPORTED;
+                if (st >= 0) { ++stats_.rng_dispatches; continue; }
+                /* a card that refuses the ranged copy (an address it cannot reach): this list and every later one as today's
+                 * blits -- the same bytes in the same stream order (this rank's other list already went or goes alike) */
+                if (ranged_form().exchange(0) == 1)
+                    RAD_WARN("lever BKSR: rank on card %d refused the %s ranged copy (%lld ranges: %s) -> today's blits from here "
+                             "on", r.device, wbk ? "write-back" : "load", (long long)n, rad_strerror(st));
+                if (!segs_made) { lists(r, &swb, &sld); segs_made = true; }
+                st = bks_copy_segs(wbk ? swb : sld, r.stream);
+                if (st < 0) {
+                    RAD_ERR("lever BKS: rank on card %d: the %s copies (%zu segments) -> %s", r.device,
+                            wbk ? "write-back" : "load", (wbk ? swb : sld).size(), rad_strerror(st));
+                    return st;
+                }
+            }
+            RAD_TRY(rad_event_record(b.ev[i], r.stream));
+        }
+        b.pending = true;
+        rbuf_cur_ ^= 1;
+    }
+    int64_t bytes = 0;
+    for (const RadCopyRange& x : rwb_) bytes += x.bytes;
+    for (const RadCopyRange& x : rld_) bytes += x.bytes;
+    ++stats_.issues;
+    ++stats_.rng_issues;
+    stats_.rng_ranges += need;
+    stats_.rng_bytes += bytes;
+    stats_.max_rng = std::max<int64_t>(stats_.max_rng, need);
+    /* the segment counts the blits would have taken (today's line's fields, so readers compare like for like) */
+    int64_t wsegs = 0;
+    for (size_t i = 0; i < wb_.size();) {
+        size_t j = i + 1;
+        while (j < wb_.size() && wb_[j].first == wb_[j - 1].first + 1 && wb_[j].second == wb_[j - 1].second + 1) ++j;
+        wsegs += n_layers_;
+        i = j;
+    }
+    stats_.wb_segs += wsegs;
+    stats_.ld_segs += segs - wsegs;
+    stats_.max_wb = std::max<int64_t>(stats_.max_wb, qwb);
+    stats_.max_ld = std::max<int64_t>(stats_.max_ld, qld);
+    if (stats_.rng_issues == 1)
+        RAD_INFO("lever BKSR: first ranged build: %lld write-back + %lld load ranges (%lld B a rank) in %d dispatches a rank "
+                 "where today's blits would be %lld segments", (long long)nwb, (long long)nld, (long long)bytes,
+                 (nwb ? 1 : 0) + (nld ? 1 : 0), (long long)segs);
+    if (stats_.issues == 1 || stats_.issues % 256 == 0)
+        RAD_INFO("lever BKS: %lld copy builds: %lld blocks loaded back (%lld segments a rank), %lld written back (%lld "
+                 "segments), %lld evictions of which %lld clean, %lld fresh pins; most pinned %lld of %lld slots, most "
+                 "loaded / written back in one build %lld / %lld; %lld hits refused for room, %lld pins with no slot; lever "
+                 "BKSR: %lld ranged builds, %lld dispatches, %lld ranges a rank (most %lld in one build), %.1f MiB a rank",
+                 (long long)stats_.issues, (long long)stats_.loads, (long long)stats_.ld_segs, (long long)stats_.writebacks,
+                 (long long)stats_.wb_segs, (long long)stats_.evictions, (long long)stats_.clean_evictions,
+                 (long long)stats_.fresh, (long long)stats_.max_pinned, (long long)n_slots_, (long long)stats_.max_ld,
+                 (long long)stats_.max_wb, (long long)stats_.refused, (long long)stats_.full, (long long)stats_.rng_issues,
+                 (long long)stats_.rng_dispatches, (long long)stats_.rng_ranges, (long long)stats_.max_rng,
+                 (double)stats_.rng_bytes / 1048576.0);
     clear_queue();
     return RAD_OK;
 }
