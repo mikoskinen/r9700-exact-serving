@@ -604,6 +604,25 @@ TEST(qwen4s_template_renders_its_effort_line_and_a_compact_reasoning_opener) {
     }
 }
 
+/* A replayed call's `arguments` arrive as the OpenAI JSON string; Qwen 4's template reads them as a dict
+ * ("other types cause exceptions"), so the chat layer's object-arguments probe must find it and convert:
+ * a multi-turn agent trace (AgentX's replays) renders the parameter XML instead of a 400 (04.12.2026). */
+TEST(qwen4s_template_renders_replayed_string_arguments_as_parameter_xml) {
+    if (!qwen4().need()) return;
+    CHECK(qwen4().t->caps().object_arguments);
+    json msgs = q4_user();
+    json call = {{"id", "c1"}, {"type", "function"},
+                 {"function", {{"name", "read"}, {"arguments", "{\"path\": \"/work/a.py\", \"limit\": 40}"}}}};
+    msgs.push_back({{"role", "assistant"}, {"content", ""}, {"tool_calls", json::array({call})}});
+    msgs.push_back({{"role", "tool"}, {"tool_call_id", "c1"}, {"content", "print(1)\n"}});
+    msgs.push_back({{"role", "user"}, {"content", "Now with limit 80."}});
+    ChatPrompt p;
+    CHECK_OK(render_q4(&p, msgs, true, nullptr));
+    CHECK(p.prompt.find("<function=read>") != std::string::npos);
+    CHECK(p.prompt.find("<parameter=path>") != std::string::npos);
+    CHECK(p.prompt.find("{\"path\": \"/work/a.py\"") == std::string::npos);
+}
+
 TEST(qwen4s_template_renders_a_tool_result_as_its_own_turn) {
     if (!qwen4().need()) return;
     json msgs = q4_user();
