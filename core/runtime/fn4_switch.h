@@ -1076,6 +1076,16 @@
  *                   saves 5.8 / 6.0 / 11.1 / 13.7 ms a newcomer at 1-8 / 9-16 / 17-24 / 25-32 decoders (GO-BISC chunk 6),
  *                   3.8 / 7.3 / 10.5 / 11.8 (RWC2-g2). Ahead of RWC where both are set (RWC as before below M / when RWF
  *                   declines). 0 today, M = decoders                                                    RADIANCE_SCHED_BI_RWF
+ *   sched_lone_span scheduler (qamd lever L84, 04.12.2026; GO-Z84 qz84-1204-0452: the candidate form at 8192 / 4 with P4J, cold 64k
+ *                   +12.4 % / 128k +14.3 % over INT2b's ALL at 4096 / 2, identity 4 / 4; 8192 / 4 as the SERVED form lost AgentX, CST7b
+ *                   919 vs 969): with S > the start's --prefill-span and a multiple of it, a prompt that runs ALONE -- under BI chunking
+ *                   5 the only running request, no decode row, nobody waiting, no lanes -- takes S intervals a step from a resume-grid
+ *                   point (an 8,192-row step = four 2,048-row pieces at S 4, interval 2,048), its chunk ending on the grid again; every
+ *                   other step keeps the start's span (4,096 / 2: BI5's lone steps beside decoders, the decode turns, mixed steps).
+ *                   The GRID stays the start's (--prefix-resume exact: grid = interval x the start's span), so every resume point, the
+ *                   tail snapshot row (TIF / TIP / lever G) and the pieces (2,048 rows, the interval) are today's; a lone chunk ends on
+ *                   a grid point and snapshots there (one snapshot an entry: the grid point inside it, every other one, is not taken).
+ *                   Needs --max-num-batched-tokens >= S x the interval (else inert, said once). 0 today          RADIANCE_SCHED_LONE_SPAN
  *   aql_waitk       core/device (Qwen loop round 64, lever WAITK in process = the DS line's tp8 loop W1s form of switch 106 in the
  *                   Qwen range): 0 an event / ride wait is its barrier-AND alone; 1 an event wait still pending at enqueue gets the
  *                   one-wave wait kernel (aql_blit.hip aql_wait_signal, an aside packet) ahead of its UNCHANGED barrier-AND; 2 = 1
@@ -1223,6 +1233,9 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
                                * rides the decode rows' step when it is fresh, history 0 (probe + admission), one alone piece of at most
                                * RADIANCE_SCHED_RWF_ROWS rows and the step carries at least M decoders (M = the value); start env
                                * RADIANCE_SCHED_BI_RWF */
+              kSchedLoneSpan, /* qamd lever L84 (04.12.2026, GO-Z84's read): the scheduler, a prompt running ALONE takes S intervals a step
+                               * (8,192 rows at S 4) where everything else keeps the start's span (4,096 / 2); start env
+                               * RADIANCE_SCHED_LONE_SPAN */
               kSwitches };
 static constexpr int kQwenFirst = kNoRoute;
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
@@ -1254,6 +1267,7 @@ int  sched_bi_rwc();                          /* qamd lever RWC: N > 0 = a fresh
                                                * when the run's ride model says it is cheaper than that turn */
 int  sched_bi_rwf();                          /* qamd lever RWF: M > 0 = a fresh prompt (history 0, one piece, <= RADIANCE_SCHED_RWF_ROWS rows)
                                                * rides the decode rows' step it would otherwise wait for or take alone, at >= M decoders */
+int  sched_lone_span();                       /* qamd lever L84: S = the intervals a step of a prompt running ALONE takes (0 = the start's span) */
 int  aql_waitk();                             /* lever WAITK in process (round 64): 0 off, 1 event waits, 2 + ride waits; start = RADIANCE_AQL_WAITK */
 int  core_form();                             /* qwen-amd decode-fusion lane: the core's decode-step forms (bit 1 fix TC-a); 0 = today */
 int  step_cls();                              /* AGX-CLEAN-1203: the scheduler's step-class counters, 0 off (today) / 1 on */

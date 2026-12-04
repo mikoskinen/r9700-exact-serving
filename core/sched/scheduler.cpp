@@ -2392,7 +2392,8 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
                 if (n_computed % I == 0) ++tg_n_[5];
             }
         } else if (geo_.span > 1 && span_now_ && n_computed >= I && n_computed % I == 0) {
-            far = n_computed + geo_.span * I;
+            /* qamd lever L84: the lone prompt's span from a grid point (its chunk ends on the grid: S a multiple of the span) */
+            far = n_computed + (span_lone_ > 0 && geo_.on_grid(n_computed) ? span_lone_ : geo_.span) * I;
         }
         if (n_computed + want > far)
             want = far - n_computed;
@@ -2475,7 +2476,7 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
          * budget cuts short of the span's end steps back to the last boundary it crosses. */
         int64_t far = next;
         if (geo_.span > 1 && span_now_ && n_computed >= I && n_computed % I == 0)
-            far = n_computed + geo_.span * I;
+            far = n_computed + (span_lone_ > 0 ? span_lone_ : geo_.span) * I;   /* qamd lever L84 */
         if (n_computed + want > far)
             want = far - n_computed;
         else if (n_computed + want > next && n_computed + want < n_target)
@@ -3891,7 +3892,10 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve, int64_t w
          * to what really has to run. */
         const int64_t cap = busy_cap(r.n_computed, target, budget, reserve, !plan_.e.empty());
         const int64_t end = chunk_end(r, target);
+        span_lone_ = l84_admit_span_;   /* qamd lever L84: an idle engine's one prompt (a resume at a grid point spans from there) */
         want = plan_chunk(r.n_computed, end, cap, &ckpt, r.checkpoint_at, &r);
+        span_lone_ = 0;
+        if (l84_admit_span_ > 0 && want > geo_.span * geo_.checkpoint_interval) { ++l84_n_[0]; l84_n_[1] += want; }
         /* A run read both ways (bidi_fit) the share cannot hold takes the step instead. */
         if (want <= 0 && cap < budget && prog_->encoder.bidirectional)
             want = plan_chunk(r.n_computed, end, budget, &ckpt, r.checkpoint_at, &r);
@@ -4673,6 +4677,8 @@ const RadBatch* Scheduler::step() {
      * step a chunk (the stall a per-sequence K pin would save). */
     int32_t bi_lone_slot = -1;
     bool bi_lone_admit = false;
+    int32_t l84_slot = -1;   /* qamd lever L84: the prompt running alone this step (its chunk at l84_span intervals) */
+    int64_t l84_span = 0;
     bool bi5_turn = false;   /* lever TLR: this step is BI5's decode rows' turn */
     srb_wslot_ = -1;   /* lever SRB: this step's choice only (a step under another chunking, or after a POST, carries none) */
     int rwc_kind = -1;       /* qamd lever RWC: this step's decision (rwc_decide), -1 none */
@@ -4693,6 +4699,28 @@ const RadBatch* Scheduler::step() {
         const bool pf_running = bi_lone_slot >= 0;   /* qamd lever RWF: a running prompt holds a piece (before SRB's choice) */
         const bool admit_possible = !waiting_.empty() && !free_cards_.empty() &&
                                     (int64_t)running_.size() < cfg_.max_seqs;
+        /* qamd lever L84 (fn4 sched_lone_span): the one prompt running ALONE -- the only running request, prefilling, no decode row,
+         * nobody waiting, no lanes -- plans its chunk at the lone span (the running loop below, l84_slot) */
+        /* (an idle engine's ONE waiting prompt too: its admission's first chunk, admit_one's plan -- a resume at a grid point) */
+        l84_admit_span_ = 0;
+        const bool l84_run = bi_lone_slot >= 0 && running_.size() == 1 && waiting_.empty();
+        const bool l84_adm = bi_lone_slot < 0 && running_.empty() && waiting_.size() == 1 && admit_possible;
+        if (const int ls = !lanes_ ? fn4::sched_lone_span() : 0; ls > 0 && !any_dec && (l84_run || l84_adm)) {
+            const int64_t I = geo_.checkpoint_interval;
+            if (geo_.span > 1 && cfg_.prefill_span > 1 && ls > geo_.span && ls % geo_.span == 0 && I > 0 && (int64_t)ls * I <= cfg_.max_tok) {
+                if (l84_run) l84_slot = bi_lone_slot;
+                else l84_admit_span_ = ls;
+                l84_span = ls;
+            } else {
+                ++l84_n_[2];
+                if (l84_warned_ != ls) {
+                    l84_warned_ = ls;
+                    RAD_WARN("fn4 sched_lone_span %d (qamd lever L84): inert -- needs a multiple of the start's span %lld above it and "
+                             "--max-num-batched-tokens %lld >= %d x the interval %lld", ls, (long long)geo_.span, (long long)cfg_.max_tok,
+                             ls, (long long)I);
+                }
+            }
+        }
         /* qfn-on-ds lever SRB (fn4 sched_bi_srpt, Qwen loop round 58): the lone step's prompt by the fewest rows left, a
          * waiting one admitted ahead where its rows past the cache's hit are fewer (srb_choose); 0 = the FIFO choice above */
         /* IDEAS lever KPC (fn4 sched_bi_kpiece = k, ~/gpu/ds41/tp8/ideas/STATE.md item 6; HYPERFLARE-IDEAS row 5): up to k
@@ -4988,7 +5016,23 @@ const RadBatch* Scheduler::step() {
         /* fn4 BI chunking 5 / 6 (the Qwen line): a lone step holds its one prefill, nothing else */
         else if ((bi_chunk_ == 5 || bi6_lone) && (bi_lone_admit || (bi_lone_slot >= 0 && slot != bi_lone_slot))) { ++i; continue; }
         else if (prefill && bi_chunk_ == 5) {
+            span_lone_ = slot == l84_slot ? l84_span : 0;   /* qamd lever L84: only this plan, only the prompt running alone */
             want = plan_chunk(r.n_computed, chunk_end(r, target), budget, &ckpt, r.checkpoint_at, &r);
+            span_lone_ = 0;
+            if (slot == l84_slot && want > 0) {
+                const int64_t I = geo_.checkpoint_interval;
+                if (want > geo_.span * I) {
+                    ++l84_n_[0];
+                    l84_n_[1] += want;
+                    if (l84_n_[0] == 1 || l84_n_[0] - l84_logged_ >= 500) {
+                        l84_logged_ = l84_n_[0];
+                        RAD_INFO("fn4 sched_lone_span %lld (qamd lever L84): %lld steps of a prompt running alone took the lone span (%lld rows; "
+                                 "this one sequence %llu rows %lld..%lld, snapshot %lld); every other step at the start's span %lld",
+                                 (long long)l84_span, (long long)l84_n_[0], (long long)l84_n_[1], (unsigned long long)r.id,
+                                 (long long)r.n_computed, (long long)(r.n_computed + want), (long long)ckpt, (long long)geo_.span);
+                    }
+                }
+            }
             if (want <= 0) { ++i; continue; }
             /* qamd L1 levers LGF / TIF-lone (sched_tail_inner 6 / 7): the lone step's tail counted by form, logged at the first
              * of each and every 500 */

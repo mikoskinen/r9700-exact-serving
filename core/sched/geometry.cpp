@@ -1,6 +1,7 @@
 /* geometry.cpp -- reconciles the linear-state chunk length with the attention block size.
  * See geometry.h.
  */
+#include <cstdlib>
 #include "geometry.h"
 
 #include <algorithm>
@@ -37,7 +38,18 @@ static void note(std::string& why, const char* what, int64_t v, const char* from
 int64_t prefill_shared_tok(const Config& cfg) {
     if (cfg.prefill_span <= 1 || cfg.checkpoint_interval <= 0) return cfg.max_tok;
     const int64_t I = cfg.checkpoint_interval;
-    return std::max(std::min(cfg.max_tok, I), cfg.max_tok - (cfg.prefill_span - 1) * I);
+    const int64_t s = std::max(std::min(cfg.max_tok, I), cfg.max_tok - (cfg.prefill_span - 1) * I);
+    /* qamd lever L84 (04.12.2026): RADIANCE_SCHED_SHARED_TOK=N at start (the interval <= N < the value above, a multiple of it):
+     * the shared budget of a start whose --max-num-batched-tokens holds a prompt running ALONE at more intervals (fn4
+     * sched_lone_span: 8192 with --prefill-span 2, so the resume grid stays 4,096 / 2's) kept at the 4,096 / 2 start's own
+     * (2,048 at interval 2,048) -- the scheduler's mixed steps, the plugin's max_mixed_tok and its arenas are that start's.
+     * Read once; unset = the value above (every caller -- geometry, bring-up, lanes -- reads this one function). */
+    static const int64_t ov = [] {
+        const char* v = std::getenv("RADIANCE_SCHED_SHARED_TOK");
+        return v && *v ? (int64_t)std::strtoll(v, nullptr, 10) : (int64_t)0;
+    }();
+    if (ov >= I && ov < s && ov % I == 0) return ov;
+    return s;
 }
 
 /* What a prefix hit restores beside the cached blocks: linear state, or a trunk's sliding window.

@@ -1,6 +1,7 @@
 /* sched_test.cpp -- the scheduler, chunker, step batch, derivations and draft controller, against
  * fakes for core/mem and the device layer (sched_fakes.h).
  */
+#include "sched/geometry.h"
 #include "rad_test.h"
 
 #include "mm/processor.h"
@@ -2138,6 +2139,130 @@ TEST(qamd_rwf_unset_trace_hash) {
     setsw("sched_bi_ride", 0);
     setsw("sched_bi_srpt", 0);
     setsw("sched_bi_chunk", 0);
+}
+
+/* qamd lever L84 (fn4 sched_lone_span = S, 04.12.2026; GO-Z84: the candidate form at 8192 / 4 cold 64k +12.4 % / 128k +14.3 %, but 8192 /
+ * 4 served lost AgentX): under BI chunking 5 a prompt running ALONE (the only running request, no decode row, nobody waiting) takes S
+ * intervals a step from a resume-grid point; every other step keeps the start's span. Here interval 256, the start's span 2 (grid 512
+ * from 256), max_tok 1024, S 4. RULE A'S PLAN SIDE: the lone plan's chunk ends are a subset of the start-span plan's (every piece an
+ * interval, every chunk end a grid point, the tail or the prompt's end), its snapshot rows a subset with the SAME last (tail) row, at
+ * least one 4-interval chunk; with a decoder the plan is the start-span plan exactly; a newcomer arriving mid-prompt turns the rest
+ * back to the start's span on the grid; a resume at a grid point (a hit) spans from there; S 3 (not a multiple of the span) and S 8
+ * (8 x 256 > max_tok) are inert (plan unchanged, said once). */
+/* qamd lever L84: RADIANCE_SCHED_SHARED_TOK (read once a process) keeps the shared budget of an 8192-token start at the 4,096 / 2
+ * start's own; unset, the computed value. Run alone with and without the variable (the kit's host proof runs both). */
+TEST(qamd_l84_shared_tok_start_override) {
+    Config c;
+    c.max_tok = 8192;
+    c.checkpoint_interval = 2048;
+    c.prefill_span = 2;
+    const char* v = std::getenv("RADIANCE_SCHED_SHARED_TOK");
+    const int64_t want = (v && std::strtoll(v, nullptr, 10) == 2048) ? 2048 : 6144;   /* max(min(8192, 2048), 8192 - 2048) = 6144 */
+    CHECK_EQ(rad::prefill_shared_tok(c), want);
+    c.prefill_span = 4;                       /* 8192 - 3 x 2048 = 2048: below the override's reach -> the computed value */
+    CHECK_EQ(rad::prefill_shared_tok(c), (int64_t)2048);
+    Config d;
+    d.max_tok = 4096;
+    d.checkpoint_interval = 2048;
+    d.prefill_span = 2;                       /* the served 4,096 / 2: 2048 either way */
+    CHECK_EQ(rad::prefill_shared_tok(d), (int64_t)2048);
+}
+
+TEST(qamd_l84_a_lone_prompt_takes_the_lone_span_from_the_grid_everything_else_the_starts) {
+    std::string err;
+    int da[rad::fn4::kSwitches];
+    const int len = 2900;
+    struct Out { std::vector<int32_t> s, n, ck; int64_t c[3] = {}; bool dec = false; };
+    auto run = [&](int ls, bool with_dec, int newcomer_after, int hit_lin) {
+        CHECK(rad::fn4::request("sched_bi_chunk", 5, &err));
+        CHECK(rad::fn4::request("sched_lone_span", ls, &err));
+        rad::fn4::apply_pending(0, da);
+        CHECK_EQ(rad::fn4::sched_lone_span(), ls);
+        Out o;
+        Fixture f;
+        f.build(4096, 64, 1024);          /* interval 256, budget 1024 = four intervals */
+        f.cfg.prefill_span = 2;
+        f.cfg.prefix_exact = true;
+        CHECK_OK(f.start());
+        uint64_t d = 0;
+        if (with_dec) {
+            auto rd = f.request(100, 400);
+            for (int i = 0; i < 100; ++i) rd->prompt[(size_t)i] = 30000 + i;
+            rd->ignore_eos = true;
+            d = f.add(std::move(rd));
+            if (hit_lin > 0) f.pc.attn_by[d] = 0;
+            for (int k = 0; k < 3 && f.sch.step(); ++k) f.commit_plain();
+        }
+        if (hit_lin > 0) { f.pc.seed(len); f.pc.lin = hit_lin; f.pc.src = 3; }
+        const uint64_t a = f.submit(len, 2);
+        int pieces = 0;
+        for (int k = 0; k < 80 && f.sch.step(); ++k) {
+            for (const StepEntry& e : f.sch.plan().e) {
+                if (e.seq == a && e.is_prefill) {
+                    o.s.push_back(e.ctx_len); o.n.push_back(e.n_tokens); o.ck.push_back(e.ckpt_tok >= 0 ? e.ctx_len + e.ckpt_tok + 1 : -1);
+                    ++pieces;
+                    if (newcomer_after > 0 && pieces == newcomer_after) {
+                        auto rn = f.request(50, 2);
+                        for (int i = 0; i < 50; ++i) rn->prompt[(size_t)i] = 40000 + i;
+                        f.add(std::move(rn));
+                    }
+                }
+                if (with_dec && e.seq == d && !e.is_prefill) o.dec = true;
+            }
+            f.commit_plain();
+        }
+        for (int k = 0; k < 3; ++k) o.c[k] = f.sch.lone_span_count(k);
+        CHECK(rad::fn4::request("sched_lone_span", 0, &err));
+        CHECK(rad::fn4::request("sched_bi_chunk", 0, &err));
+        rad::fn4::apply_pending(1, da);
+        return o;
+    };
+    auto ends = [](const Out& o) { std::vector<int32_t> v; for (size_t i = 0; i < o.s.size(); ++i) v.push_back(o.s[i] + o.n[i]); return v; };
+    auto subset = [](const std::vector<int32_t>& x, const std::vector<int32_t>& y) {
+        for (int32_t v : x) if (v >= 0 && std::find(y.begin(), y.end(), v) == y.end()) return false;
+        return true;
+    };
+    auto last_ck = [](const Out& o) { int32_t v = -1; for (int32_t c : o.ck) if (c >= 0) v = c; return v; };
+    const Out off = run(0, false, 0, 0);
+    REQUIRE(off.s.size() >= 5);
+    CHECK_EQ(ends(off).back(), len);
+    for (size_t i = 1; i < off.n.size(); ++i) CHECK(off.n[i] <= 512);       /* the start's span: two intervals a chunk */
+    CHECK_EQ(off.c[0], (int64_t)0);
+    const Out on = run(4, false, 0, 0);
+    CHECK_EQ(ends(on).back(), len);
+    int big = 0;
+    for (size_t i = 0; i < on.n.size(); ++i) {
+        CHECK(on.n[i] <= 1024);
+        if (on.n[i] == 1024) { ++big; CHECK_EQ((on.s[i] - 256) % 512, 0); CHECK_EQ((on.s[i] + 1024 - 256) % 512, 0); }   /* grid to grid */
+    }
+    CHECK(big >= 1);
+    CHECK(on.s.size() < off.s.size());
+    CHECK(subset(ends(on), ends(off)));                 /* PLAN SIDE OF RULE A: every lone chunk end is a start-span chunk end */
+    CHECK(subset(on.ck, off.ck));                       /* every lone snapshot row is a start-span snapshot row ... */
+    CHECK_EQ(last_ck(on), last_ck(off));                /* ... the tail's the same */
+    CHECK_EQ(on.c[0], (int64_t)big);
+    const Out doff = run(0, true, 0, 0), don = run(4, true, 0, 0);   /* a decoder beside it: the start's span, the same plan */
+    CHECK(doff.dec && don.dec);
+    CHECK(don.s == doff.s && don.n == doff.n && don.ck == doff.ck);
+    CHECK_EQ(don.c[0], (int64_t)0);
+    const Out late = run(4, false, 2, 0);               /* a newcomer after the second chunk: the rest at the start's span */
+    CHECK_EQ(ends(late).back(), len);
+    CHECK(subset(ends(late), ends(off)));
+    REQUIRE(late.n.size() >= 3);
+    CHECK_EQ(late.n[1], 1024);                          /* alone: the lone span ... */
+    for (size_t i = 2; i < late.n.size(); ++i) CHECK(late.n[i] <= 512);   /* ... then a newcomer waits: the start's span */
+    const Out hoff = run(0, false, 0, 768), hon = run(4, false, 0, 768);   /* a hit at the grid point 768 */
+    REQUIRE(!hoff.s.empty() && !hon.s.empty());
+    CHECK_EQ(hoff.s[0], 768);
+    CHECK_EQ(hon.s[0], 768);
+    CHECK_EQ(hon.n[0], 1024);                           /* the lone span from the hit's grid point: [768, 1792) */
+    CHECK(subset(ends(hon), ends(hoff)));
+    CHECK_EQ(last_ck(hon), last_ck(hoff));
+    const Out s3 = run(3, false, 0, 0), s8 = run(8, false, 0, 0);   /* inert values */
+    CHECK(s3.s == off.s && s3.n == off.n && s3.ck == off.ck);
+    CHECK(s8.s == off.s && s8.n == off.n && s8.ck == off.ck);
+    CHECK(s3.c[2] >= 1 && s8.c[2] >= 1);
+    CHECK_EQ(s3.c[0] + s8.c[0], (int64_t)0);
 }
 
 /* Qwen loop round 75 (FINDINGS DEV note 07:54, the arms of DEV ASK 07:29): fn4 sched_interleave N under BI chunking 5 -- how many

@@ -1221,6 +1221,14 @@ private:
     int64_t       rwf_rows_ = 0;
     int           rwf_check(int32_t slot, int64_t n_dec);
     void          rwf_log(int64_t n);
+    /* qamd lever L84 (fn4 sched_lone_span): the span plan_chunk takes for the chunk being planned now (0 = geo_.span) -- set only
+     * around the running loop's plan of the one prompt running alone; l84_n_: [0] lone steps taken, [1] their rows, [2] steps a
+     * lone prompt kept the start's span (inert value / budget); l84_warned_: the inert value said once */
+    int64_t       span_lone_ = 0;
+    int64_t       l84_admit_span_ = 0;   /* the lone span for this step's admission (an idle engine's one waiting prompt), 0 none */
+    int64_t       l84_n_[3] = {0, 0, 0};
+    int64_t       l84_logged_ = 0;
+    int           l84_warned_ = -1;
     bool          keep_possible();
     int           rejoin_kept(SchedReq& s);
     void          unkeep(SchedReq& s);
@@ -1255,6 +1263,8 @@ public:
     int64_t rwf_count(int k) const { return k >= 0 && k < 7 ? rwf_n_[k] : 0; }
     int64_t rwf_rows() const;
     void    rwf_set_rows(int64_t n) { rwf_rows_ = n > 0 ? n : 0; }
+    /* qamd lever L84: lone steps taken ([0]), their rows ([1]), lone prompts that kept the start's span ([2]) */
+    int64_t lone_span_count(int k) const { return k >= 0 && k < 3 ? l84_n_[k] : 0; }
     /* levers LGF / TIF-lone (sched_tail_inner 6 / 7): Scheduler::tfl_n_ */
     int64_t tail_lone_count(int k) const { return k >= 0 && k < 7 ? tfl_n_[k] : 0; }
     /* IDEAS lever KPC: 0 = BI5 decode turns deferred for a lone piece, 1 = turns taken under k >= 2 */
