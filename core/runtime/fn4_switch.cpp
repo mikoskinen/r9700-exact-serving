@@ -53,7 +53,7 @@ const char* const kNames[kSwitches] = { "draft_adaptive", "gg_gemv", "aql_acq", 
                                         "kvs_vic", "qsa_split", "sp_ple", "ar_fence", "sp_route", "rg_tail", "gnq8", "draft_dmask", "aql_chi", "exl3_drz", "draft_uni",
                                         "ar_lanethreads_s", "ar_laneblocks_s", "f8_pp", "hc_x_lb", "hc_b3x_e", "hc_b3x_p", "hc_b3x_d", "gdn_epd", "hc_rf", "mtp_dec", "kvs_flat", "kvs_fix", "sched_bi_srpt",
                                         "sched_ahead_all", "sched_bi_ride", "aql_waitk", "moe_sdf", "pc_walk", "pf_hide", "role_split", "sched_bi_kpiece", "draft_vba", "vba_forms", "chain_rows", "draft_dcap2", "draft_vconf",
-                                        "hc_plane", "mem_form", "sched_form", "dec_form", "struct_form", "core_form", "fus_form", "step_cls", "sched_bi_rwc", "sched_bi_rwf", "sched_lone_span" };
+                                        "hc_plane", "mem_form", "sched_form", "dec_form", "struct_form", "core_form", "fus_form", "step_cls", "sched_bi_rwc", "sched_bi_rwf", "sched_lone_span", "pc_keep" };
 /* The Qwen line's switches' start variables (that line's kEnv, for its own switches), and its start-value rule: unset /
  * empty / 0 -> 0, a number > 1 as given, anything else 1 -- as the plugins read the same variables. */
 const char* const kEnvQ[kSwitches - kQwenFirst] = {
@@ -73,7 +73,8 @@ const char* const kEnvQ[kSwitches - kQwenFirst] = {
     "RADIANCE_SCHED_BI_SRPT", "RADIANCE_SCHED_AHEAD_ALL", "RADIANCE_SCHED_BI_RIDE",
     nullptr /* aql_waitk: RADIANCE_AQL_WAITK by the AQL backend's own parse, env_aql_waitk */, "RADIANCE_FN4_MOE_SDF",
     "RADIANCE_PC_WALK", "RADIANCE_FN4_PF_HIDE", "RADIANCE_FN4_ROLE_SPLIT", "RADIANCE_SCHED_BI_KPIECE", "RADIANCE_FN4_DRAFT_VBA", "RADIANCE_FN4_VBA_FORMS", "RADIANCE_FN4_CHAIN_ROWS", "RADIANCE_FN4_DRAFT_DCAP2",
-    "RADIANCE_FN4_DRAFT_VCONF", "RADIANCE_FN4_HC_PLANE", "RADIANCE_FN4_MEM_FORM", "RADIANCE_FN4_SCHED_FORM", "RADIANCE_FN4_DEC_FORM", "RADIANCE_FN4_STRUCT_FORM", "RADIANCE_FN4_CORE_FORM", "RADIANCE_FN4_FUS_FORM", "RADIANCE_FN4_STEP_CLS", "RADIANCE_SCHED_BI_RWC", "RADIANCE_SCHED_BI_RWF", "RADIANCE_SCHED_LONE_SPAN" };
+    "RADIANCE_FN4_DRAFT_VCONF", "RADIANCE_FN4_HC_PLANE", "RADIANCE_FN4_MEM_FORM", "RADIANCE_FN4_SCHED_FORM", "RADIANCE_FN4_DEC_FORM", "RADIANCE_FN4_STRUCT_FORM", "RADIANCE_FN4_CORE_FORM", "RADIANCE_FN4_FUS_FORM", "RADIANCE_FN4_STEP_CLS", "RADIANCE_SCHED_BI_RWC", "RADIANCE_SCHED_BI_RWF", "RADIANCE_SCHED_LONE_SPAN",
+    nullptr /* pc_keep: RADIANCE_PC_KEEP by the scheduler's own parse, env_pc_keep */ };
 /* Qwen loop round 64 (switch aql_waitk): RADIANCE_AQL_WAITK by rad::aql::waitk_mode_of's parse -- unset / empty / 0 / negative / not
  * a number = 0, 1 = event waits, 2 or more = event + ride waits. */
 int env_aql_waitk() {
@@ -83,6 +84,13 @@ int env_aql_waitk() {
     const long v = std::strtol(e, &end, 10);
     if (end == e || v <= 0) return 0;
     return v >= 2 ? 2 : 1;
+}
+/* qwen4-pck lever PCK: RADIANCE_PC_KEEP as the scheduler read it for lever PCR before the switch existed (atoi; unset / empty / not a
+ * number / <= 0 = 0), so a start without a POST keeps the reserve it kept; above 19 = 16 (R 4 none, P 0), what that parse made of it */
+int env_pc_keep() {
+    const char* e = std::getenv("RADIANCE_PC_KEEP");
+    const int v = e && *e ? std::atoi(e) : 0;
+    return v <= 0 ? 0 : v > 19 ? 16 : v;
 }
 int env_val(const char* k) {
     const char* v = k ? std::getenv(k) : nullptr;
@@ -108,6 +116,7 @@ int qwen_hi(int i) {
          : i == kSchedBiRwc ? 65536     /* qamd lever RWC: the most rows a fresh prompt's one piece rides BI5's decode turn with */
          : i == kSchedBiRwf ? 4096      /* qamd lever RWF: the fewest decoding sequences a step carries for a fresh prompt to ride it */
          : i == kSchedLoneSpan ? 16     /* qamd lever L84: the intervals a step of a prompt running alone takes */
+         : i == kPcKeep ? 19            /* qwen4-pck lever PCK (the DS line's P82 pc_keep): P + 4 x R, P 0..3 retention, R 0..4 reserve */
          : i == kSchedAheadAll ? 7      /* bit 1 lever AHA (round 59); bit 2 lever NCA (prefill-1130 qnewc): a newcomer's first lone
                                          * piece planned during the step in flight and issued behind it; bit 4: NCA's admission may
                                          * evict from the prefix cache as the walk after the commit may */
@@ -169,7 +178,8 @@ bool plugin_switch(int i) {
            (qwen_switch(i) && i != kNoRoute && i != kResumeCold && i != kPreemptKeep && i != kDraftDmask &&
             i != kAqlChi && i != kDraftUni && i != kSchedBiSrpt && i != kSchedAheadAll &&
             i != kSchedBiRide && i != kAqlWaitk && i != kPcWalk && i != kSchedBiKpiece && i != kDraftVba &&
-            i != kDraftDcap2 && i != kDraftVconf && i != kCoreForm && i != kStepCls && i != kSchedBiRwc && i != kSchedBiRwf && i != kSchedLoneSpan);
+            i != kDraftDcap2 && i != kDraftVconf && i != kCoreForm && i != kStepCls && i != kSchedBiRwc && i != kSchedBiRwf && i != kSchedLoneSpan &&
+            i != kPcKeep);
 }
 
 /* One loaded object's hooks; accepts and value may be absent (a plugin built before them). */
@@ -212,6 +222,7 @@ struct State {
     std::atomic<int> conf_capable{-1}, alt_capable{-1};   /* dspark_conf / dspark_alt: -1 no engine registered */
     std::atomic<uint64_t> epoch{0};
     std::atomic<int> applied_step{-1};
+    int pck_start = 0;   /* qwen4-pck lever PCK: pc_keep's start value (env_pc_keep) */
     std::atomic<int64_t> cnt[8];   /* note_draft_counts */
     std::atomic<int64_t> dcap[2];  /* note_draft_dcap (SPB) */
     std::atomic<int> lend_capable{-1};   /* -1 no scheduler registered, 0 / 1 */
@@ -279,6 +290,10 @@ struct State {
         /* Qwen loop round 64: aql_waitk starts at RADIANCE_AQL_WAITK by the AQL backend's parse (unset / empty / 0 / negative / not
          * a number = 0, 1, 2 or more = 2), so its value before any POST is the mode the backend ran at before the switch existed */
         val[kAqlWaitk].store(env_aql_waitk(), std::memory_order_relaxed);
+        /* qwen4-pck lever PCK: pc_keep starts at RADIANCE_PC_KEEP by the scheduler's parse (env_pc_keep), so its reserve part is the
+         * one lever PCR kept before the switch existed and its retention part 0 (the start's --checkpoint-policy) in every Qwen form */
+        pck_start = env_pc_keep();
+        val[kPcKeep].store(pck_start, std::memory_order_relaxed);
         if (val[kNoRoute].load(std::memory_order_relaxed))
             RAD_INFO("RADIANCE_FN4_NO_ROUTE: no routing reports (the heat engine, mover and file "
                      "stager get no histograms; for --placement all_vram)");
@@ -603,6 +618,8 @@ int aql_waitk() { return st().val[kAqlWaitk].load(std::memory_order_acquire); }
 int core_form() { const int v = st().val[kCoreForm].load(std::memory_order_acquire); return v < 0 ? 0 : v; }
 int step_cls() { const int v = st().val[kStepCls].load(std::memory_order_acquire); return v < 0 ? 0 : v; }   /* AGX-CLEAN-1203 */
 int pc_walk() { return st().val[kPcWalk].load(std::memory_order_acquire); }
+int pc_keep() { const int v = st().val[kPcKeep].load(std::memory_order_acquire); return v < 0 ? 0 : v; }   /* qwen4-pck lever PCK */
+int pc_keep_start() { return st().pck_start; }
 int sched_bi_kpiece() { return st().val[kSchedBiKpiece].load(std::memory_order_acquire); }
 int draft_vba() { return st().val[kDraftVba].load(std::memory_order_acquire); }
 int vba_forms() { return st().val[kVbaForms].load(std::memory_order_acquire); }
@@ -1096,7 +1113,7 @@ static bool check_here(const std::string& name, int v, std::string* err) {
                         "stage_full_pick, mhc_fuse, ix_lds, ix_ni, ds41_arcoded, sched_row_cap, ds41_mix_wv, ds41_gq, ds41_e2, "
                         "sched_cb_hold_ms, sched_cb_hold_k, exl3_x3d, ar_xpush, gg_gemv_m16, place_swap_lent, heat_min_gain_x100, "
                         "heat_hyst_x100, ds41_rfuse, ds41_mix_fin, route_copy_ov, ds41_wmk, ds41_moe1, sched_tail_grid, draft_dcap, draft_dcap_n, exl3_dng, ds41_f32dec, exl3_xr, sched_tail_inner, stage_lone, draft_cost_age, draft_short_blk, ds41_prefetch, ds41_attn_dec, ds41_sphc, ds41_sphc_attn, ds41_sphc_seg, pp_bg_room, pp_bg_join_ms, ds41_twin, ds41_tsk, draft_head_cut, pp_fol_reserve, pp_lead_seg, pp_seg_set, exl3_x3d_pf, pp_tband, pp_merge, pp_merge_ms, pp_rband, sched_srf, aql_hdp, epoch_bump) and the Qwen line's ("
-                        "no_route, gather_inv, hc_fusedown, hc_normwave, hc_writevec, hc_readv, ar_lanethreads, hc_upmix, ar_laneblocks, exl3_pfprep, exl3_mapshare, exl3_gd, moe_pair, exl3_dz, exl3_bi, exl3_dual, hc_bi, bi_seg, att_bi, arw_rows, hc_spprobe, hc_sp, mtp_flat, ar_sdma, bi_wide, sp_serial, hc_pinpf2, resume_cold, preempt_keep, kvs_bi, kvs_vic, qsa_split, sp_ple, ar_fence, sp_route, rg_tail, gnq8, draft_dmask, aql_chi, exl3_drz, draft_uni, ar_lanethreads_s, ar_laneblocks_s, f8_pp, hc_x_lb, hc_b3x_e, hc_b3x_p, hc_b3x_d, gdn_epd, hc_rf, mtp_dec, kvs_flat, kvs_fix, sched_bi_srpt, sched_ahead_all, sched_bi_ride, aql_waitk, moe_sdf, pc_walk, pf_hide, role_split, sched_bi_kpiece, draft_vba, vba_forms, chain_rows, draft_dcap2, draft_vconf, hc_plane, mem_form, sched_form, dec_form, struct_form, core_form, fus_form, step_cls, sched_bi_rwc, sched_bi_rwf, sched_lone_span)";
+                        "no_route, gather_inv, hc_fusedown, hc_normwave, hc_writevec, hc_readv, ar_lanethreads, hc_upmix, ar_laneblocks, exl3_pfprep, exl3_mapshare, exl3_gd, moe_pair, exl3_dz, exl3_bi, exl3_dual, hc_bi, bi_seg, att_bi, arw_rows, hc_spprobe, hc_sp, mtp_flat, ar_sdma, bi_wide, sp_serial, hc_pinpf2, resume_cold, preempt_keep, kvs_bi, kvs_vic, qsa_split, sp_ple, ar_fence, sp_route, rg_tail, gnq8, draft_dmask, aql_chi, exl3_drz, draft_uni, ar_lanethreads_s, ar_laneblocks_s, f8_pp, hc_x_lb, hc_b3x_e, hc_b3x_p, hc_b3x_d, gdn_epd, hc_rf, mtp_dec, kvs_flat, kvs_fix, sched_bi_srpt, sched_ahead_all, sched_bi_ride, aql_waitk, moe_sdf, pc_walk, pf_hide, role_split, sched_bi_kpiece, draft_vba, vba_forms, chain_rows, draft_dcap2, draft_vconf, hc_plane, mem_form, sched_form, dec_form, struct_form, core_form, fus_form, step_cls, sched_bi_rwc, sched_bi_rwf, sched_lone_span, pc_keep)";
         return false;
     }
     State& s = st();

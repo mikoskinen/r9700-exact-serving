@@ -5243,3 +5243,117 @@ TEST(agx_clean_1203_step_classes_count_every_step_and_change_no_token) {
     CHECK_EQ(off.stop(), 0);
     CHECK_EQ(on.stop(), 0);
 }
+
+/* qwen4-pck lever PCK (fn4 pc_keep % 4 = P, the DS line's tp8 loop P82 retention part; the Qwen 4 1M work list item 3): RULE A END TO
+ * END on the tiny hybrid. A keep-all start (the Qwen 4 forms' --checkpoint-policy keep-all) with an 8-slot store and a snapshot every
+ * 64 tokens (--prefix-resume exact, span 1: the grid is the interval); in ONE server, A-B-A at run time (POST pc_keep 0 / 1 / 0, a
+ * tiny request applies it, the GET reads it back), each arm on a reset cache: X (1,500 tokens: 23 snapshots overflow the store), Y =
+ * X's first 1,100 + 80 others, Z = X's first 600 + 80 others, X again. Under A a full store evicts the least recently used (the deepest
+ * 8 stay: Z finds nothing at or below 600 and resumes at 0); under B the store runs geometric-backoff, the conversation keeps its
+ * ladder (Z resumes at a ladder rung > 0). WHERE a hit resumes moves (Z deeper under B, A1 = A2 everywhere); EVERY reply and every
+ * probability in it equals a cold run's of the same prompt (a server without a prefix cache): rule A. The lever's lines appear only
+ * under B (retention runs > 0), and /metrics' retention evictions grow only under B, store-full ones only under A. */
+TEST(pck_geometric_retention_at_a_full_store_moves_only_where_a_hit_resumes) {
+    REQUIRE(world().ok);
+    std::vector<int32_t> x = prompt_ids(91, 1500);
+    REQUIRE(x.size() >= 1500);
+    x.resize(1500);
+    std::vector<int32_t> y(x.begin(), x.begin() + 1100), z(x.begin(), x.begin() + 600);
+    for (int32_t t : prompt_ids(92, 80)) y.push_back(t);
+    for (int32_t t : prompt_ids(93, 80)) z.push_back(t);
+    REQUIRE(y.size() >= 1180 && z.size() >= 680);
+    y.resize(1180);
+    z.resize(680);
+    REQUIRE(y[1100] != x[1100] && z[600] != x[600]);
+    const std::vector<std::string> geo = { "--num-speculative-tokens", "0", "--checkpoint-interval", "64", "--max-num-seqs", "2" };
+    const std::vector<const std::vector<int32_t>*> prompts = { &x, &y, &z, &x };
+    std::vector<json> cold;
+    for (int i = 0; i < 3; ++i) {
+        Server s;
+        std::vector<std::string> args = geo;
+        args.push_back("--no-prefix-cache");
+        REQUIRE(s.start(world().qwen35, args));
+        cold.push_back(post(s.port, "/completion", completion(*prompts[(size_t)i], 24, 0.0, 0, 3)));
+        CHECK_EQ(s.stop(), 0);
+        REQUIRE(cold.back().contains("completion_probabilities"));
+        CHECK_EQ(tokens_of(cold.back()).size(), (size_t)24);
+    }
+    cold.push_back(cold[0]);
+    auto by_reason = [](int port, const char* reason) {
+        Call c;
+        std::string out;
+        if (!c.send(port, "GET", "/metrics", "") || c.read(&out) != 200) return -1.0;
+        const std::string key = std::string("reason=\"") + reason + "\"";
+        for (size_t at = 0; (at = out.find("radiance:prefix_cache_ckpt_evictions_by_reason_total{", at)) != std::string::npos; ++at) {
+            const size_t eol = out.find('\n', at);
+            const std::string ln = out.substr(at, eol == std::string::npos ? std::string::npos : eol - at);
+            if (ln.find(key) == std::string::npos) continue;
+            return std::atof(ln.c_str() + ln.rfind(' ') + 1);
+        }
+        return -1.0;
+    };
+    auto runs_said = [](const std::string& log) {
+        size_t n = 0;
+        for (size_t at = 0; (at = log.find("lever PCK retention run", at)) != std::string::npos; ++at) ++n;
+        return n;
+    };
+    std::vector<std::string> args = geo;
+    for (const char* a : { "--checkpoint-policy", "keep-all", "--checkpoint-slots", "8" }) args.push_back(a);
+    Server s;
+    REQUIRE(s.start(world().qwen35, args));
+    const int arms[3] = { 0, 1, 0 };
+    int64_t cache[3][4] = {};
+    double ret[3] = {}, full[3] = {};
+    size_t said[3] = {};
+    bool same = true;
+    for (int a = 0; a < 3; ++a) {
+        int st = 0;
+        (void)post(s.port, "/admin/fn4", json{ { "pc_keep", arms[a] }, { "epoch_bump", 1 } }, &st);
+        CHECK_EQ(st, 200);
+        (void)post(s.port, "/completion", completion(prompt_ids(94 + a, 30), 2));   /* the step that applies it */
+        {
+            Call c;
+            std::string out;
+            REQUIRE(c.send(s.port, "GET", "/admin/fn4", "") && c.read(&out) == 200);
+            const json g = json::parse(out, nullptr, false);
+            CHECK_EQ(g["switches"].value("pc_keep", -9), arms[a]);
+        }
+        (void)post(s.port, "/reset_prefix_cache", json::object(), &st);
+        CHECK_EQ(st, 200);
+        const double r0 = by_reason(s.port, "retention"), f0 = by_reason(s.port, "store_full");
+        const size_t l0 = runs_said(s.output());
+        for (int i = 0; i < 4; ++i) {
+            const json r = post(s.port, "/completion", completion(*prompts[(size_t)i], 24, 0.0, 0, 3));
+            cache[a][i] = timing(r, "cache_n");
+            const bool eq = tokens_of(r) == tokens_of(cold[(size_t)i]) &&
+                            r["completion_probabilities"] == cold[(size_t)i]["completion_probabilities"];
+            if (!eq) fprintf(stderr, "    PCK arm %d prompt %d: NOT a cold run's reply\n", a, i);
+            same = same && eq;
+        }
+        ret[a] = by_reason(s.port, "retention") - r0;
+        full[a] = by_reason(s.port, "store_full") - f0;
+        said[a] = runs_said(s.output()) - l0;
+    }
+    fprintf(stderr, "    PCK A-B-A (pc_keep 0 / 1 / 0, 8 slots, a snapshot every 64): resumed X / Y / X-again / Z at A1 %lld / %lld / %lld / %lld, "
+                    "B %lld / %lld / %lld / %lld, A2 %lld / %lld / %lld / %lld; evictions retention %.0f / %.0f / %.0f, store-full %.0f / %.0f / "
+                    "%.0f; retention-run lines %zu / %zu / %zu; replies %s a cold run's\n",
+            (long long)cache[0][0], (long long)cache[0][1], (long long)cache[0][3], (long long)cache[0][2],
+            (long long)cache[1][0], (long long)cache[1][1], (long long)cache[1][3], (long long)cache[1][2],
+            (long long)cache[2][0], (long long)cache[2][1], (long long)cache[2][3], (long long)cache[2][2],
+            ret[0], ret[1], ret[2], full[0], full[1], full[2], said[0], said[1], said[2], same ? "ALL equal to" : "NOT all equal to");
+    CHECK(same);                                             /* rule A: every reply = the cold run's, under A and B */
+    for (int i = 0; i < 4; ++i) CHECK_EQ(cache[0][i], cache[2][i]);   /* A-B-A: A2 resumes where A1 did */
+    CHECK(cache[0][2] <= 0);                                 /* A: Z's head snapshots were the least recently used */
+    CHECK(cache[1][2] > 0);                                  /* B: Z resumes at a rung of X's ladder */
+    CHECK(cache[1][1] > 0 && cache[1][1] <= 1100);           /* Y resumes inside the shared head under both */
+    CHECK(cache[0][1] > 0 && cache[0][1] <= 1100);
+    CHECK_EQ(ret[0], 0.0);
+    CHECK_EQ(ret[2], 0.0);
+    CHECK(ret[1] > 0.0);
+    CHECK(full[0] > 0.0);
+    CHECK_EQ(said[0], (size_t)0);
+    CHECK_EQ(said[2], (size_t)0);
+    CHECK(said[1] > 0);
+    CHECK(s.output().find("prefix cache: lever PCK (fn4 pc_keep % 4 = 1") != std::string::npos);
+    CHECK_EQ(s.stop(), 0);
+}

@@ -17,6 +17,8 @@
 #include "device/aql.h"
 #include "mem/prefix.h"
 
+#include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <string>
@@ -418,6 +420,51 @@ TEST(pc_walk_is_the_cores_and_the_prefix_cache_reads_it_at_every_call) {
     CHECK(fn4::request("pc_walk", 0, &why));
     (void)fn4::apply_pending(51, sw);
     CHECK(!pc.walk_on());
+}
+
+/* qwen4-pck lever PCK (fn4 pc_keep = the DS line's tp8 loop P82 switch, P + 4 x R): the core's (no plugin hook takes it, the follower
+ * never asks for it), the last of the Qwen switches; its start value is RADIANCE_PC_KEEP by the scheduler's parse (unset here: 0);
+ * POST 9 / 8 / 1 / 19 / 0 reach every PrefixCache's retention part at its next run (pck_retention reads the switch at every call), 20
+ * and -1 are refused and change nothing (negative control), and a cache's test value wins over the switch and hands back. */
+TEST(pc_keep_is_the_cores_and_the_prefix_cache_reads_its_retention_part_at_every_run) {
+    const int i = fn4::switch_index("pc_keep");
+    REQUIRE(i == fn4::kPcKeep);
+    CHECK_EQ(i, fn4::kSwitches - 1);
+    CHECK(fn4::qwen_switch(i));
+    CHECK(!fn4::follower_switch(i));
+    CHECK(!fn4::sched_switch(i));
+    PrefixCache pc;
+    const char* env = std::getenv("RADIANCE_PC_KEEP");
+    const int start = env && *env ? std::max(0, std::atoi(env)) : 0;
+    CHECK_EQ(fn4::pc_keep(), start > 19 ? 16 : start);
+    std::string why;
+    int sw[fn4::kSwitches];
+    for (int v : { 9, 8, 1, 19, 0 }) {
+        why.clear();
+        CHECK(fn4::request("pc_keep", v, &why));
+        CHECK(why.empty());
+        (void)fn4::apply_pending(60 + v, sw);
+        CHECK_EQ(fn4::pc_keep(), v);
+        CHECK_EQ(fn4::value(i), v);
+        CHECK_EQ(pc.pck_retention(), v % 4);
+    }
+    why.clear();
+    CHECK(!fn4::request("pc_keep", 20, &why));
+    CHECK(why == "pc_keep takes 0..19");
+    CHECK(!fn4::request("pc_keep", -1, &why));
+    CHECK(fn4::request("pc_keep", 9, &why));
+    (void)fn4::apply_pending(90, sw);
+    CHECK_EQ(pc.pck_retention(), 1);            /* the refused values changed nothing; 9 = R 2 + P 1 */
+    pc.set_pck_for_test(3);                     /* the test value still wins over the switch */
+    CHECK_EQ(pc.pck_retention(), 3);
+    pc.set_pck_for_test(-1);
+    CHECK_EQ(pc.pck_retention(), 1);
+    CHECK(fn4::request("pc_keep", 0, &why));
+    (void)fn4::apply_pending(91, sw);
+    CHECK_EQ(pc.pck_retention(), 0);
+    why.clear();
+    CHECK(!fn4::request("no_such_switch", 1, &why));
+    CHECK(why.find("sched_lone_span, pc_keep)") != std::string::npos);   /* the refusal names it among the Qwen line's */
 }
 
 }  /* namespace */
