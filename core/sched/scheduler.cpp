@@ -36,6 +36,19 @@ static uint64_t hn_ns() {
 /* Reclaiming KV from the prefix cache for a request: at most kEvictRounds rounds of
  * kEvictBlocks blocks each. Bounded, because an unbounded loop on the scheduler thread stalls the
  * server silently; batched, so a large shortfall does not walk the LRU list block by block. */
+/* lever DF2 (qwen4-df2, 05.12.2026; RADIANCE_FN4_DF2=1 at start -- the Qwen 4 plugin's word that declares RadixArk's DFlash2 block
+ * drafter in place of the MTP head): a hybrid trunk (linear state) carries no drafter window in its snapshots (Engine::
+ * drafter_window_snap), so a prefix hit recomputes the prompt's last `window` tokens (draft refill) from the deepest checkpoint at or
+ * below prompt - window. Today's give-back limit, 2 x window, keeps the WHOLE hit -- and with it the drafter's hole, no drafting for a
+ * whole window of tokens -- wherever that checkpoint lies further down, as one cold chunk (up to the step's max_tok rows) can:
+ * q4df2b-1205-a's D3 long set (prompts of 15,337 tokens hitting 15,104, checkpoints at 10,240 / 15,104) would give back 4,864 > 4,096,
+ * so 766 of 857 decode steps went undrafted (1.166 tokens a step). Under the word the limit is 2 x window + max_tok (the widest step a
+ * checkpoint grid has between two points), so the deepest checkpoint below the window serves. Unset: 2 x window, today's. */
+static int64_t df2_give_back(int64_t window, int64_t max_tok) {
+    const char* e = std::getenv("RADIANCE_FN4_DF2");   /* read where called (init, an admission's lookup): a test sets it per case */
+    return e && *e && *e != '0' ? 2 * window + std::max<int64_t>(0, max_tok) : 2 * window;
+}
+
 static constexpr int kEvictRounds = 256;
 static constexpr int kEvictBlocks = 256;
 
@@ -501,6 +514,10 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
         draft_refill_ = prog.drafter.window;
         RAD_INFO("draft refill: a prefix hit ends %lld tokens before the prompt's end, so the "
                  "drafter's window is recomputed", (long long)draft_refill_);
+        if (df2_give_back(draft_refill_, cfg.max_tok) != 2 * draft_refill_)
+            RAD_INFO("lever DF2 (RADIANCE_FN4_DF2=1): draft refill gives back up to %lld tokens (2 x the drafter's window + one "
+                     "%lld-row step), so a hit resumes at the deepest checkpoint below the window instead of keeping a hole",
+                     (long long)df2_give_back(draft_refill_, cfg.max_tok), (long long)cfg.max_tok);
     }
     if (pc) pc->set_drafter_floor(draft_refill_);
 
@@ -3529,7 +3546,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve, int64_t w
         HitCap cap;
         if (draft_refill_ > 0) {
             cap.tokens = std::max<int64_t>(0, (int64_t)r.prompt.size() - draft_refill_);
-            cap.max_give_back = 2 * draft_refill_;
+            cap.max_give_back = df2_give_back(draft_refill_, cfg_.max_tok);   /* lever DF2: 2 x window + max_tok under the word */
         }
         /* fn4 resume_cold (the Qwen line): a snapshot only where this prompt's cold prefill starts a chunk (cold_starts) */
         const bool rcold = fn4::resume_cold() > 0 && geo_.checkpoints() && has_linear_state_;

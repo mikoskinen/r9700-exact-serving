@@ -5970,7 +5970,7 @@ struct RefillRun {
     int rows = -1;                 /* drafting rows block_begin offers at the first decode step */
     SchedMetrics m;
 };
-RefillRun refill_run(int n_prompt, int32_t seeded, int64_t ckpt_lo = 0) {
+RefillRun refill_run(int n_prompt, int32_t seeded, int64_t ckpt_lo = 0, int64_t interval = 256) {
     Fixture f;
     f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/8192);
     f.cfg.n_spec = 7;
@@ -5988,6 +5988,7 @@ RefillRun refill_run(int n_prompt, int32_t seeded, int64_t ckpt_lo = 0) {
     f.kv.setup(f.prog.kv_groups, f.cfg.max_ctx, 4096, 64);
     f.pc.groups = { 0 };
     f.pc.ckpt_lo = ckpt_lo;
+    f.pc.interval = interval;   /* lever DF2's case: a coarser checkpoint grid (256 = the fake's default) */
     CHECK_OK(f.start());
     if (seeded > 0) { f.pc.seed(seeded); f.pc.lin = seeded; f.pc.src = 3; }
     RefillRun r;
@@ -6053,6 +6054,32 @@ TEST(a_prefix_hit_with_no_checkpoint_near_the_cap_is_kept_whole) {
     CHECK_EQ(r.m.draft_refills, (int64_t)0);
     CHECK_EQ(r.m.linear_cached_tokens, (int64_t)2048);
     CHECK_EQ(r.rows, 0);
+}
+
+TEST(lever_df2_a_hit_gives_back_two_windows_and_one_step_so_the_drafter_drafts_at_once) {
+    /* lever DF2 (qwen4-df2, 05.12.2026; RADIANCE_FN4_DF2=1 at start): checkpoints every 1024 tokens and at the 2304-token
+     * snapshot; the cap 2400 - 512 = 1888 leaves the deepest checkpoint under it at 1024, 1280 tokens below the snapshot -- more
+     * than today's 2 x 512, within the word's 2 x 512 + max_tok 512 (q4df2b-1205-a D3's long set: 4,864 > 4,096 kept the hole). */
+    unsetenv("RADIANCE_FN4_DF2");
+    const RefillRun off = refill_run(2400, 2304, 0, 1024);
+    CHECK_EQ(off.m.draft_refills, (int64_t)0);                /* unset: the whole hit stands and the drafter waits (today's) */
+    CHECK_EQ(off.m.linear_cached_tokens, (int64_t)2304);
+    CHECK_EQ(off.rows, 0);
+    setenv("RADIANCE_FN4_DF2", "1", 1);
+    const RefillRun on = refill_run(2400, 2304, 0, 1024);
+    unsetenv("RADIANCE_FN4_DF2");
+    CHECK_EQ(on.n_after_first, 1024);                         /* resumed at the checkpoint under the window */
+    CHECK_EQ(on.m.draft_refills, (int64_t)1);
+    CHECK_EQ(on.m.draft_refill_tokens, (int64_t)1280);
+    CHECK_EQ(on.m.linear_cached_tokens, (int64_t)1024);
+    CHECK_EQ(on.rows, 1);                                     /* and drafts at the first decode step */
+    /* past the word's limit the whole hit stands with the word too: no checkpoint below 2048 (1688's cap gives back 2048 > 1536) */
+    setenv("RADIANCE_FN4_DF2", "1", 1);
+    const RefillRun far = refill_run(2200, 2048, /*ckpt_lo=*/2048);
+    unsetenv("RADIANCE_FN4_DF2");
+    CHECK_EQ(far.m.draft_refills, (int64_t)0);
+    CHECK_EQ(far.m.linear_cached_tokens, (int64_t)2048);
+    CHECK_EQ(far.rows, 0);
 }
 
 /* A Gemma-like model: a full-attention trunk with a sliding window and no linear state, so a hit
