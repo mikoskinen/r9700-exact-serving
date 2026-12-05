@@ -309,7 +309,10 @@ TEST(qwen_switch_ranges_take_b3r_and_the_round_3_bi_forms) {
                       /* the decode lane's dec_form (bit 1 lever MXC; 01.12.2026) */
                       R{ "dec_form", 255 },
                       /* the CORUN-STRUCT lane's struct_form (bit 1 lever PR, 2 lever TBO; 01.12.2026) */
-                      R{ "struct_form", 255 } }) {
+                      R{ "struct_form", 255 },
+                      /* qwen4-mtph (05.12.2026): mtp_flat 0..127 -- bit 64 = the Qwen plugin's lever MTPH (a drafting MTP history pass
+                       * scores and selects one row a sequence); 0..63 until qwen4-mtph-core */
+                      R{ "mtp_flat", 127 } }) {
         const int i = fn4::switch_index(r.name);
         REQUIRE(i >= 0);
         fn4::requests(n0.data(), v0.data());
