@@ -1088,6 +1088,21 @@
  *                   tail snapshot row (TIF / TIP / lever G) and the pieces (2,048 rows, the interval) are today's; a lone chunk ends on
  *                   a grid point and snapshots there (one snapshot an entry: the grid point inside it, every other one, is not taken).
  *                   Needs --max-num-batched-tokens >= S x the interval (else inert, said once). 0 today          RADIANCE_SCHED_LONE_SPAN
+ *   pc_keep         prefix cache + scheduler (qwen4-pck lever PCK, 05.12.2026; the Qwen 4 1M work list item 3, next/1M-AUDIT-1204.md
+ *                   row 4 = the DS line's tp8 loop P82 switch of the same name and values, its retention part P now read in this tree):
+ *                   P + 4 x R (0 .. 19). P = the snapshot retention a FULL store runs (PrefixCache::retain, called when a reservation
+ *                   finds every slot taken, before the retain order's victim): 0 the start's --checkpoint-policy (today), 1
+ *                   geometric-backoff, 2 tip-only, 3 keep-all, each made at configure at the resolved interval with the drafter floor.
+ *                   R = the publish trim's free reserve (Scheduler::trim_prefix_cache; lever PCR, which read RADIANCE_PC_KEEP / 4 at
+ *                   start): 0 a quarter, 1 an eighth, 2 a sixteenth, 3 a thirty-second, 4 none. Why (1M-AUDIT-1204 row 4, checked
+ *                   05.12.): the Qwen 4 forms start --checkpoint-policy keep-all with 1,024 slots of 63.73 MiB (63.7 GiB pinned host);
+ *                   under --prefix-resume exact a cold 1,040,025-token prompt leaves 128 snapshots (every lone 8,192-row chunk end on
+ *                   the grid + its fine tail: q4qsr2-1205-a / q4mtph-1205-a, 216 written of which the long identity cells 88), a
+ *                   span-2 prefill up to 256, and every turn of a conversation adds its tail, all kept: 1,024 slots hold ~4-8 full 1M
+ *                   ladders; geometric-backoff keeps ~log2(tip / interval) + 2 a conversation (9 at that 1M tip). Which snapshot a hit
+ *                   resumes from moves, never a byte of an answer (--prefix-resume exact: a hit resumes only where a cold prefill
+ *                   starts a chunk, and retention frees only snapshots no one holds this step): rule A. Start value RADIANCE_PC_KEEP
+ *                   as the scheduler parsed it (every Qwen form: 8 = R 2, P 0). 0 .. 19                            RADIANCE_PC_KEEP
  *   aql_waitk       core/device (Qwen loop round 64, lever WAITK in process = the DS line's tp8 loop W1s form of switch 106 in the
  *                   Qwen range): 0 an event / ride wait is its barrier-AND alone; 1 an event wait still pending at enqueue gets the
  *                   one-wave wait kernel (aql_blit.hip aql_wait_signal, an aside packet) ahead of its UNCHANGED barrier-AND; 2 = 1
@@ -1238,6 +1253,9 @@ enum Switch { kDraftAdaptive = 0, kGgGemv, kAqlAcq, kDs41Argather, kDs41ShexpLan
               kSchedLoneSpan, /* qamd lever L84 (04.12.2026, GO-Z84's read): the scheduler, a prompt running ALONE takes S intervals a step
                                * (8,192 rows at S 4) where everything else keeps the start's span (4,096 / 2); start env
                                * RADIANCE_SCHED_LONE_SPAN */
+              kPcKeep,        /* qwen4-pck lever PCK (05.12.2026, the Qwen 4 1M work list item 3 = the DS line's tp8 loop P82 pc_keep, same
+                               * name and values P + 4 x R): the prefix cache, the snapshot retention a FULL store runs (P) and the publish
+                               * trim's free reserve (R); start env RADIANCE_PC_KEEP (by the scheduler's own atoi parse) */
               kSwitches };
 static constexpr int kQwenFirst = kNoRoute;
 /* The switches the scheduler owns: apply_pending hands their new values over, and the scheduler reports what it
@@ -1274,6 +1292,17 @@ int  aql_waitk();                             /* lever WAITK in process (round 6
 int  core_form();                             /* qwen-amd decode-fusion lane: the core's decode-step forms (bit 1 fix TC-a); 0 = today */
 int  step_cls();                              /* AGX-CLEAN-1203: the scheduler's step-class counters, 0 off (today) / 1 on */
 int  pc_walk();                               /* lever PCW (round 65): 1 = the prefix cache finds a chain entry once an insert / lookup */
+/* qwen4-pck lever PCK (the DS line's tp8 loop P82 pc_keep, same name and values; 0 .. 19): P = v % 4 the snapshot retention a full
+ * store runs (0 the start's --checkpoint-policy, 1 geometric-backoff, 2 tip-only, 3 keep-all), R = v / 4 the publish trim's free
+ * reserve (0 a quarter = today, 1 an eighth, 2 a sixteenth, 3 a thirty-second, 4 none). The switch once set, else RADIANCE_PC_KEEP
+ * at start as the scheduler read it before (atoi; unset / not a number / <= 0 -> 0; above 19 -> 16 = R 4, P 0, what the scheduler made
+ * of it before). Read at every retention run
+ * (PrefixCache::retain) and every publish trim (Scheduler::trim_prefix_cache). */
+int  pc_keep();
+/* qwen4-pck: pc_keep's start value (env_pc_keep at the registry's first use). The publish trim keeps its own start parse of
+ * RADIANCE_PC_KEEP (Scheduler::pcr_sel_, read at each scheduler's init) while pc_keep is at this value, and takes R = pc_keep / 4 once a
+ * POST moved it: a start without a POST trims exactly as before the switch existed, whatever a test sets between schedulers. */
+int  pc_keep_start();
 int  sched_bi_kpiece();                       /* IDEAS lever KPC: k >= 2 = up to k lone pieces in a row before BI5's decode turn (0 / 1 = today) */
 int  draft_vba();                             /* IDEAS lever VBA: P > 0 = P verify rows a step allocated by joint draft survival (0 = today) */
 int  vba_forms();                             /* IDEAS lever VBA: 1 = the plugins serve a step at two depths in each sequence's alone forms */

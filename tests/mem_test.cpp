@@ -3753,6 +3753,145 @@ TEST(a_sessions_standing_share_is_what_retention_keeps) {
     CHECK_EQ((int64_t)most, 9ll);
 }
 
+/* qwen4-pck lever PCK (fn4 pc_keep % 4 = P; set_pck_for_test here): the retention a FULL store runs. A keep-all start (the Qwen 4
+ * forms: --checkpoint-policy keep-all), an 8-slot store, one conversation's snapshots on a span-2 resume grid (interval 64: 64 + 128 k,
+ * the scaled Qwen 4 grid 2,048 + 4,096 k) filling it; the 9th reservation finds it full. P 0 (today) and P 3 (keep-all named) run
+ * keep-all -- nothing retired -- and the retain order's victim goes (LRU: the oldest); P 1 runs geometric-backoff over the
+ * conversation: exactly what GeometricBackoff(64) selects stays, no LRU victim; P 2 tip-only keeps the tip. Then A-B-A on ONE store:
+ * P 0 -> 1 -> 0 at run time, each full-store reservation under the P in force at that moment, and P 0 again evicts by LRU only
+ * (the switch reverts the behaviour, nothing latched). The lever's counters count only runs under P > 0. */
+TEST(pck_a_full_store_runs_the_retention_fn4_pc_keep_names) {
+    const std::vector<int64_t> grid = { 64, 192, 320, 448, 576, 704, 832, 960 };
+    std::vector<int64_t> geo;
+    GeometricBackoff(64).select(grid, &geo);
+    REQUIRE(geo.size() < grid.size());
+    for (int p = 0; p <= 3; ++p) {
+        Fixture f;
+        CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+        f.pc.set_policy(std::make_unique<KeepAll>());   /* the start's --checkpoint-policy keep-all */
+        f.pc.set_pck_for_test(p);
+        CHECK(std::string(f.pc.active_policy().name()) ==
+              (p == 1 ? "geometric-backoff" : p == 2 ? "tip-only" : "keep-all"));
+        const auto s = tok_run(1, 1200);
+        const std::vector<BlockHash> hs = chain_of(s);
+        for (int64_t pos : grid) ckpt_at(f, 1, hs, pos);
+        f.pc.begin_step();
+        CHECK_EQ(f.kv.free_checkpoint_slots(), 0ll);
+        ckpt_at(f, 1, hs, 1088);                         /* the store is full: retention under P, then the retain order */
+        std::vector<int64_t> want;
+        if (p == 0 || p == 3) want = { 192, 320, 448, 576, 704, 832, 960 };   /* keep-all, then LRU: 64 goes */
+        else if (p == 1) want = geo;
+        else want = { 960 };
+        want.push_back(1088);
+        CHECK(f.pc.checkpoints(1) == want);
+        const auto& st = f.pc.stats();
+        CHECK_EQ(st.ckpt_lru, (p == 0 || p == 3) ? 1ll : 0ll);
+        CHECK_EQ(st.ckpt_retired, p == 1 ? (int64_t)(grid.size() - geo.size()) : p == 2 ? 7ll : 0ll);
+        const auto& k = f.pc.pck_stats();
+        CHECK_EQ(k.runs, p > 0 ? 1ll : 0ll);
+        CHECK_EQ(k.examined, p > 0 ? 8ll : 0ll);
+        CHECK_EQ(k.freed, p == 1 ? (int64_t)(grid.size() - geo.size()) : p == 2 ? 7ll : 0ll);
+        CHECK_EQ(k.last_held, p == 0 ? 0ll : p == 1 ? (int64_t)geo.size() : p == 2 ? 1ll : 8ll);
+        CHECK_EQ(k.last_tip, p == 0 ? 0ll : 960ll);
+    }
+    /* A-B-A on one store */
+    Fixture f;
+    CHECK_OK(f.build(/*with_linear=*/true, /*ckpt_slots=*/8));
+    f.pc.set_policy(std::make_unique<KeepAll>());
+    const auto s = tok_run(1, 4000);
+    const std::vector<BlockHash> hs = chain_of(s);
+    f.pc.set_pck_for_test(0);
+    for (int64_t pos = 64; pos <= 1088; pos += 128) ckpt_at(f, 1, hs, pos);      /* 9: the 9th evicts 64 by LRU */
+    f.pc.begin_step();
+    CHECK_EQ(f.pc.stats().ckpt_lru, 1ll);
+    CHECK_EQ(f.pc.stats().ckpt_retired, 0ll);
+    f.pc.set_pck_for_test(1);                                                 /* B: geometric at the next full store */
+    ckpt_at(f, 1, hs, 1216);
+    f.pc.begin_step();
+    std::vector<int64_t> held_b = f.pc.checkpoints(1);
+    std::vector<int64_t> before_b = { 192, 320, 448, 576, 704, 832, 960, 1088 }, keep_b;
+    GeometricBackoff(64).select(before_b, &keep_b);
+    keep_b.push_back(1216);
+    CHECK(held_b == keep_b);
+    CHECK_EQ(f.pc.stats().ckpt_lru, 1ll);                                     /* no LRU victim under B */
+    CHECK_EQ(f.pc.stats().ckpt_retired, (int64_t)(before_b.size() + 1 - keep_b.size()));
+    f.pc.set_pck_for_test(0);                                                 /* A again: keep-all + LRU */
+    int64_t pos = 1344;
+    while (f.kv.free_checkpoint_slots() > 0) { ckpt_at(f, 1, hs, pos); pos += 128; }
+    f.pc.begin_step();
+    const int64_t retired = f.pc.stats().ckpt_retired, lru = f.pc.stats().ckpt_lru;
+    const std::vector<int64_t> full = f.pc.checkpoints(1);
+    ckpt_at(f, 1, hs, pos);
+    std::vector<int64_t> want(full.begin() + 1, full.end());                  /* the oldest goes, nothing retired */
+    want.push_back(pos);
+    CHECK(f.pc.checkpoints(1) == want);
+    CHECK_EQ(f.pc.stats().ckpt_retired, retired);
+    CHECK_EQ(f.pc.stats().ckpt_lru, lru + 1);
+    CHECK_EQ(f.pc.pck_stats().runs, 1ll);                                     /* only B's run counted */
+}
+
+/* qwen4-pck lever PCK, its own quantity at Qwen 4's real geometry (1M-AUDIT-1204 row 4; zero card): interval 2,048, --prefix-resume
+ * exact grid every 4,096 from 2,048 (start span 2), a lone prompt's chunk 8,192 (fn4 sched_lone_span 4), lever G's fine tail at a
+ * multiple of 256 >= 129 rows before the end. A cold 1,040,025-token prompt (the xeon kits' 1M cell) leaves 128 snapshots (127 lone
+ * chunk ends + the fine tail at 1,039,872 -- q4qsr2-1205-a / q4mtph-1205-a measured 216 = the long identity cells' 88 + 128), 255 at
+ * span 2; geometric-backoff keeps 9 / 10 of them. A conversation of 63 turns to 1,037,192 tokens keeps every turn's tail and its grid
+ * chunk ends under keep-all: 316 (span 2) / 190 (lone), geometric 9 / 8. The policies' own figures for a 1,048,576-token session:
+ * keep-all 512 (a checkpoint every interval -- the audit's number), geometric 11 (+ 1 for the running turn: 32 x 12 = 384 slots for
+ * 32 sessions). Printed for the record; the same numbers as the kit's reader model (geo.py). */
+TEST(pck_the_qwen4_1m_ladder_is_9_of_128_snapshots_under_geometric_backoff) {
+    const int64_t I = 2048, G = 4096, O = 2048, F = 256, TM = 129;
+    auto gfloor = [&](int64_t p) { return p < O ? (int64_t)0 : O + (p - O) / G * G; };
+    auto tail = [&](int64_t L) {
+        const int64_t g = gfloor(L - 1), f = L > TM ? (L - TM) / F * F : 0;
+        return (f > g && f > I) ? f : (g > I ? g : (int64_t)-1);
+    };
+    /* one conversation's snapshot rows: every turn's grid chunk ends from its resume (the previous turn's tail) and its own tail */
+    auto conv = [&](const std::vector<int64_t>& Ls, bool lone) {
+        std::vector<int64_t> held;
+        int64_t r = 0;
+        for (int64_t L : Ls) {
+            for (int64_t p = r >= O ? gfloor(r) + G : O; p < L; p += lone ? 2 * G : G) held.push_back(p);
+            const int64_t t = tail(L);
+            if (t > 0) held.push_back(t);
+            r = t > 0 ? t : 0;
+        }
+        std::sort(held.begin(), held.end());
+        held.erase(std::unique(held.begin(), held.end()), held.end());
+        return held;
+    };
+    GeometricBackoff geo(I);
+    std::vector<int64_t> k;
+    const std::vector<int64_t> lone = conv({ 1040025 }, true), span2 = conv({ 1040025 }, false);
+    CHECK_EQ(tail(1040025), 1039872ll);
+    CHECK_EQ((int64_t)lone.size(), 128ll);
+    CHECK_EQ((int64_t)span2.size(), 255ll);
+    geo.select(lone, &k);
+    CHECK(k == (std::vector<int64_t>{ 2048, 526336, 788480, 919552, 985088, 1017856, 1026048, 1034240, 1039872 }));
+    const int64_t k_lone = (int64_t)k.size();
+    geo.select(span2, &k);
+    CHECK_EQ((int64_t)k.size(), 10ll);
+    std::vector<int64_t> turns;
+    for (int t = 1; t < 64; ++t) turns.push_back(16384ll * t + 5000);
+    const std::vector<int64_t> c2 = conv(turns, false), cl = conv(turns, true);
+    std::vector<int64_t> k2, kl;
+    geo.select(c2, &k2);
+    geo.select(cl, &kl);
+    CHECK_EQ((int64_t)c2.size(), 316ll);
+    CHECK_EQ((int64_t)cl.size(), 190ll);
+    CHECK_EQ((int64_t)k2.size(), 9ll);
+    CHECK_EQ((int64_t)kl.size(), 8ll);
+    CHECK_EQ(KeepAll().held(1048576, I), 512ll);
+    CHECK_EQ(GeometricBackoff(I).held(1048576, I), 11ll);
+    CHECK_EQ(checkpoint_slots_want(GeometricBackoff(I), 32, 1048576, I), 384ll);
+    CHECK_EQ(checkpoint_slots_want(KeepAll(), 32, 1048576, I), 16416ll);
+    fprintf(stderr, "    PCK 1M ladder: cold 1,040,025 lone %zu -> geometric %lld, span 2 %zu -> %zu; 63 turns to %lld: span 2 %zu -> %zu, "
+                    "lone %zu -> %zu; nominal 1M session keep-all %lld / geometric %lld; 1,024 slots hold %lld cold-1M ladders "
+                    "keep-all / %lld geometric\n",
+            lone.size(), (long long)k_lone, span2.size(), k.size(), (long long)turns.back(), c2.size(), k2.size(), cl.size(),
+            kl.size(), (long long)KeepAll().held(1048576, I), (long long)GeometricBackoff(I).held(1048576, I),
+            (long long)(1024 / (lone.size() + 1)), (long long)(1024 / (k_lone + 1)));
+}
+
 /* The reserve --host-headroom-mib charges a store's floor: it gives back exactly what the floor is
  * short, never below a gigabyte, never above what was asked for, and stays put when the floor
  * already fits. A byte rule, so a wider slot (any hybrid model's linear state) or a wider mirror

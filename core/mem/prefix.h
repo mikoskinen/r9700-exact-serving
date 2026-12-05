@@ -361,6 +361,18 @@ public:
      * rule would retire snapshots. Empty: mode 2 retires as mode 1 does. */
     std::function<int64_t(const std::vector<int32_t>& a, const std::vector<int32_t>& b, int64_t n)> same_bytes_fn;
     const CheckpointPolicy& policy() const { return *policy_; }
+    /* qwen4-pck lever PCK (fn4 pc_keep % 4 = the DS line's tp8 loop P82 retention part): the retention retain() runs, chosen at run
+     * time -- 0 the policy configure() / set_policy() installed (today), 1 geometric-backoff, 2 tip-only, 3 keep-all (made at
+     * configure at the resolved interval, with the drafter floor). Read at every retention run, i.e. when a reservation finds the
+     * store full (evict_one_slot), before the retain order's victim. Tests force it: 0..3, -1 = the switch. */
+    void set_pck_for_test(int p) { pck_test_ = p < 0 ? -1 : p & 3; }
+    int  pck_retention() const;                        /* the P in force (0..3) */
+    const CheckpointPolicy& active_policy() const;     /* the policy retain() runs under it */
+    /* lever PCK's counters: retention runs at a full store under P > 0, snapshots those runs examined / freed, and the most one
+     * conversation (session) held after a run with the deepest tip it held them for -- the item's own quantity (snapshots a
+     * session holds at a full store). Zero while P is 0. */
+    struct PckStats { int64_t runs = 0, examined = 0, freed = 0, most_held = 0, most_tip = 0, last_held = 0, last_tip = 0; };
+    const PckStats& pck_stats() const { return pck_; }
 
     /* ---------------- full attention ---------------- */
     /* Longest cached prefix, in whole entries, plus the checkpoint that covers the linear state
@@ -746,6 +758,7 @@ private:
     bool sdt_spill(const BlockHash& key);          /* a victim with its disk copy: the slot goes, the record stays */
     bool sdt_fetch(Ckpt& c, const BlockHash& key); /* a disk-resident snapshot into a slot */
     bool evict_one_slot();                          /* reserve_checkpoint's full-store eviction, for a fetch too */
+    void pck_note_run(int p, int64_t sessions, int64_t before);   /* qwen4-pck lever PCK: a run's counters and lines */
     /* The full store's victim by the retain order among the snapshots `ok` admits (nullptr: none) */
     template <class Ok> const Ckpt* pick_victim(Ok ok) const;
     /* Q156 write-back: landed copies give up their slots, new copies start while free + in flight < wb_lwm_ */
@@ -825,6 +838,12 @@ private:
     int64_t retire_unrested(uint64_t owner, const std::vector<BlockHash>& hs, int64_t kept_b);
     mutable uint64_t clock_ = 0;
     std::unique_ptr<CheckpointPolicy> policy_;
+    /* qwen4-pck lever PCK: the three named policies at the resolved interval (index = P; [0] unused), the forced P (-1 = fn4
+     * pc_keep % 4), the P the last retention run saw (its engagement line once a change) and the counters */
+    std::unique_ptr<CheckpointPolicy> over_[4];
+    int pck_test_ = -1;
+    int pck_last_ = 0;
+    PckStats pck_;
     int64_t drafter_floor_ = 0;
     mutable Stats stats_;
     std::string report_;

@@ -314,17 +314,23 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                               "resumes below its attention match (log only)");
     }
     {   /* qfn-on-ds lever PCR (Qwen loop round 58): the publish trim's free reserve, the DS line's RADIANCE_PC_KEEP reserve part
-         * (tp8 loop P82 lever PCK, value / 4: 0 a quarter = today, 1 an eighth, 2 a sixteenth, 3 a thirty-second, 4 none); its
-         * retention part (value % 4) is the DS line's switch and not read here (--checkpoint-policy sets retention) */
+         * (tp8 loop P82 lever PCK, value / 4: 0 a quarter = today, 1 an eighth, 2 a sixteenth, 3 a thirty-second, 4 none).
+         * qwen4-pck lever PCK: the same value is fn4 pc_keep's start (fn4_switch.cpp env_pc_keep: this atoi parse); the trim reads
+         * this pcr_sel_ while pc_keep stays at it and pc_keep / 4 once a POST moved it, and the retention part (value % 4) is read
+         * now too, by the prefix cache at every retention run (0 = the start's --checkpoint-policy, 1 geometric-backoff, 2 tip-only,
+         * 3 keep-all) */
         const char* e = std::getenv("RADIANCE_PC_KEEP");
         const int v = e && *e ? std::atoi(e) : 0;
         pcr_sel_ = v > 0 ? std::min(v / 4, 4) : 0;
         if (v > 0 && lane_ <= 0) {
             static const char* const kName[5] = { "a quarter (today)", "an eighth", "a sixteenth", "a thirty-second",
                                                   "none (entries leave only where an admission or a growth evicts)" };
+            static const char* const kRet[4] = { "", "; the retention part (value % 4 = 1, qwen4-pck lever PCK): a full snapshot store "
+                                                     "runs geometric-backoff", "; the retention part (value % 4 = 2, qwen4-pck lever "
+                                                     "PCK): a full snapshot store runs tip-only", "; the retention part (value % 4 = 3, "
+                                                     "qwen4-pck lever PCK): a full snapshot store runs keep-all" };
             RAD_INFO("scheduler: RADIANCE_PC_KEEP=%d (qfn-on-ds lever PCR, the DS line's P82 reserve part): the prefix cache's publish "
-                     "trim keeps %s of the KV pool free%s", v, kName[pcr_sel_],
-                     v % 4 ? "; the retention part (value % 4) is not read in this tree: --checkpoint-policy sets it" : "");
+                     "trim keeps %s of the KV pool free%s", v, kName[pcr_sel_], v <= 19 ? kRet[v % 4] : "");
         }
     }
     {   /* Qwen loop round 59 (Q118, FINDINGS TEST note 08:20): the admission walk's reclaim for an overdue kept request
@@ -1109,14 +1115,18 @@ void Scheduler::trim_prefix_cache() {
     }
     if (pc_ && pc_->entry_tokens() > 0) entry = pc_->entry_tokens();   /* qwen-amd lever PCE (tp8 loop D110's 9747ad69): the cache's own entry */
     /* qfn-on-ds lever PCR (RADIANCE_PC_KEEP / 4, the DS line's P82 R): the reserve as a share of the pool -- a quarter (0, today),
-     * an eighth, a sixteenth, a thirty-second, or none (4: entries go only when an admission or a growth needs the room) */
+     * an eighth, a sixteenth, a thirty-second, or none (4: entries go only when an admission or a growth needs the room).
+     * qwen4-pck lever PCK: fn4 pc_keep / 4 once a POST moved pc_keep off its start value, read at every trim; at the start value the
+     * scheduler's own start parse above (pcr_sel_), so a start without a POST trims exactly as before the switch existed */
     static const int kPcrDiv[5] = { 4, 8, 16, 32, 0 };
-    if (kPcrDiv[pcr_sel_] == 0) return;
+    const int pck = fn4::pc_keep();
+    const int pcr_sel = pck != fn4::pc_keep_start() ? std::min(pck / 4, 4) : pcr_sel_;
+    if (kPcrDiv[pcr_sel] == 0) return;
     int64_t short_by = 0;
     for (int32_t g : cg) {
         const int64_t total = kv_->total_blocks(g), bs = kvgeom_.g[(size_t)g].block_size;
         if (total <= 0 || bs <= 0) continue;
-        const int64_t reserve = total / kPcrDiv[pcr_sel_];   /* a quarter of the pool stays free (lever PCR 0 = today) */
+        const int64_t reserve = total / kPcrDiv[pcr_sel];   /* a quarter of the pool stays free (lever PCR 0 = today) */
         /* Free against the carve, not free_blocks(): on an elastic pool free_blocks() is bounded
          * by the live mark, so a pool that returned its unused top would read as nearly full and
          * the trim would drain the cache for room the pool can grow back into. */

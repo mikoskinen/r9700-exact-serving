@@ -177,6 +177,14 @@ int PrefixCache::configure(const Config& cfg, KVManager* kv, int64_t checkpoint_
     /* set_policy() may override this afterwards. */
     policy_ = make_checkpoint_policy(cfg.checkpoint_policy, checkpoint_interval);
     policy_->set_floor(drafter_floor_);
+    /* qwen4-pck lever PCK (fn4 pc_keep % 4, the DS line's tp8 loop P82 form): the three named policies at the same interval, for
+     * a run-time choice; P 0 keeps the one above */
+    over_[1] = make_checkpoint_policy("geometric-backoff", checkpoint_interval);
+    over_[2] = make_checkpoint_policy("tip-only", checkpoint_interval);
+    over_[3] = make_checkpoint_policy("keep-all", checkpoint_interval);
+    for (int k = 1; k <= 3; ++k) over_[k]->set_floor(drafter_floor_);
+    pck_last_ = 0;
+    pck_ = PckStats{};
     report_.clear();
 
     if (!kv) return RAD_E_INVAL;
@@ -317,6 +325,8 @@ void PrefixCache::set_policy(std::unique_ptr<CheckpointPolicy> p) {
 void PrefixCache::set_drafter_floor(int64_t tokens) {
     drafter_floor_ = tokens > 0 ? tokens : 0;
     if (policy_) policy_->set_floor(drafter_floor_);
+    for (int k = 1; k <= 3; ++k)
+        if (over_[k]) over_[k]->set_floor(drafter_floor_);   /* qwen4-pck lever PCK: its policies hold the same floor */
 }
 
 std::string PrefixCache::report() const { return report_; }
@@ -456,6 +466,13 @@ void PrefixCache::touch(const BlockHash& h, uint64_t now_ns) const {
 
 /* ------------------------------------------------------------------ round 65 lever PCW (fn4 pc_walk) */
 bool PrefixCache::walk_on() const { return walk_test_ >= 0 ? walk_test_ > 0 : fn4::pc_walk() > 0; }
+
+/* ------------------------------------------------------------------ qwen4-pck lever PCK (fn4 pc_keep % 4) */
+int PrefixCache::pck_retention() const { return pck_test_ >= 0 ? pck_test_ : fn4::pc_keep() % 4; }
+const CheckpointPolicy& PrefixCache::active_policy() const {
+    const int p = pck_retention();
+    return p > 0 && over_[p] ? *over_[p] : *policy_;
+}
 
 void PrefixCache::touch_kept(Entry* e, uint64_t now_ns) const {
     if (!e || !e->in_lru) return;
@@ -1427,7 +1444,8 @@ int64_t PrefixCache::retain(uint64_t session) {
     std::vector<int64_t> pos;
     for (const auto& a : all) pos.push_back(a.first);
     std::vector<int64_t> keep;
-    policy_->select(pos, &keep);
+    const CheckpointPolicy& pol = active_policy();   /* qwen4-pck lever PCK: fn4 pc_keep % 4, 0 = the start's (policy_) */
+    pol.select(pos, &keep);
     /* A policy may return its keep set in any order; the lookup below needs it sorted. */
     std::sort(keep.begin(), keep.end());
     const uint64_t tip_made = all.empty() ? 0 : ck_by_prefix_.find(all.back().second)->second.made;
@@ -1447,7 +1465,7 @@ int64_t PrefixCache::retain(uint64_t session) {
         if (e->second.resumed > tip_made) { kept.push_back(a.second); continue; }
         RAD_DEBUG("prefix cache: snapshot at %lld of session %llu released by retention '%s' "
                   "(unused for %.1f s)", (long long)e->second.pos,
-                  (unsigned long long)e->second.session, policy_->name(),
+                  (unsigned long long)e->second.session, pol.name(),
                   idle_s(e->second.used_ns));
         retire_ckpt(e);
         ++freed;
@@ -1576,6 +1594,40 @@ const PrefixCache::Ckpt* PrefixCache::pick_victim(Ok may_go) const {
     return victim;
 }
 
+/* qwen4-pck lever PCK: one retention run at a full store under P > 0 -- its counters, the line that says the lever engaged (once a
+ * change of P), and the run's line (the first 16 runs, then every 64th): sessions, snapshots before -> after, and the most one
+ * session holds with its deepest tip. Host time: a walk of the sessions' lists (the run itself already sorted each). */
+void PrefixCache::pck_note_run(int p, int64_t sessions, int64_t before) {
+    const int64_t after = (int64_t)ck_by_prefix_.size();
+    int64_t most = 0, tip = 0;
+    for (const auto& s : ck_by_session_) {
+        int64_t deepest = 0;
+        for (const BlockHash& h : s.second) {
+            auto e = ck_by_prefix_.find(h);
+            if (e != ck_by_prefix_.end()) deepest = std::max(deepest, e->second.pos);
+        }
+        const int64_t n = (int64_t)s.second.size();
+        if (n > most || (n == most && deepest > tip)) { most = n; tip = deepest; }
+    }
+    ++pck_.runs;
+    pck_.examined += before;
+    pck_.freed += std::max<int64_t>(0, before - after);
+    pck_.last_held = most;
+    pck_.last_tip = tip;
+    if (most > pck_.most_held || (most == pck_.most_held && tip > pck_.most_tip)) { pck_.most_held = most; pck_.most_tip = tip; }
+    if (p != pck_last_)
+        RAD_INFO("prefix cache: lever PCK (fn4 pc_keep %% 4 = %d, the DS line's P82 retention part): a full store's retention is "
+                 "'%s' (the start's '%s'); under --prefix-resume exact it moves which snapshot a hit resumes from, never an "
+                 "answer's byte", p, active_policy().name(), policy_->name());
+    pck_last_ = p;
+    if (pck_.runs <= 16 || pck_.runs % 64 == 0)
+        RAD_INFO("prefix cache: lever PCK retention run %lld ('%s' at a full store of %lld slots): %lld sessions, snapshots %lld -> "
+                 "%lld; the most one session holds: %lld (tip at %lld); runs so far freed %lld of %lld examined",
+                 (long long)pck_.runs, active_policy().name(), (long long)kv_->checkpoint_slots(),
+                 (long long)sessions, (long long)before, (long long)after, (long long)most, (long long)tip,
+                 (long long)pck_.freed, (long long)pck_.examined);
+}
+
 /* The full store's eviction (reserve_checkpoint; lever SDT's fetch too): retention over every session, then, if that freed no
  * slot, one victim by the retain order. A snapshot holding no slot (disk-resident) or whose slot is being written (lever SDT)
  * is no victim. A victim with its disk copy gives up its slot and keeps its record (lever SDT). True when a slot is free. */
@@ -1586,7 +1638,13 @@ bool PrefixCache::evict_one_slot() {
         std::vector<uint64_t> sessions;
         sessions.reserve(ck_by_session_.size());
         for (const auto& s : ck_by_session_) sessions.push_back(s.first);
+        /* qwen4-pck lever PCK: under P > 0 the run is counted and said (its own quantity: what one conversation holds at a full
+         * store); P 0 counts nothing and says nothing (today's run) */
+        const int pck = pck_retention();
+        const int64_t before = pck > 0 ? (int64_t)ck_by_prefix_.size() : 0;
         for (uint64_t s : sessions) retain(s);
+        if (pck > 0) pck_note_run(pck, (int64_t)sessions.size(), before);
+        else pck_last_ = 0;
         if (kv_->free_checkpoint_slots() > 0) return true;
     }
     /* Evict the least recently used snapshot, where a use is its reservation or a lookup
