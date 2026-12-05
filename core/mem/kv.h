@@ -154,6 +154,14 @@ struct KVGroupPlan {
      * device pool backs `n_slots` of its `n_blocks` ids; a held block is resident at a slot the batch's block table names.
      * Not streamed(): no ring, maps, stage or mirror view of the streamed kind. Set by carve() (kvstream_apply). */
     bool        bks = false;
+    /* qwen4-bksh lever BKSH (kvstream/plan.h kvstream_bksh_mode): the bks group's slots sharded over `bksh_parts` ranks -- mode 1 a
+     * layer holds the rank's n_slots / parts compact rows, mode 3 today's n_slots rows and the compact rows after them. 0 = today.
+     * Set by carve() (kvstream_apply), with n_slots a multiple of bksh_parts. */
+    int         bksh_parts = 0;
+    int         bksh_mode = 0;
+    /* lever BKSH: the compact rows' first row a layer (0 under mode 1, n_slots under 3) and their count */
+    int64_t     bksh_first() const { return bksh_parts > 1 && bksh_mode == 3 ? n_slots : 0; }
+    int64_t     bksh_local() const { return bksh_parts > 1 ? n_slots / bksh_parts : 0; }
     /* rad_kv_group_replicated: every rank holds the same bytes, so a tier slot carries this
      * group once, in a window at its front that rank 0 writes and every rank reads
      * (TierExec::slot_layout). The pool is carved as for any group. */
@@ -176,7 +184,11 @@ struct KVGroupPlan {
     /* Blocks of device pool this group owns: `n_slots`, which is `n_blocks` unless the group
      * streams. Every carve and stride goes through here; every allocation and guard uses
      * `n_blocks`. */
-    int64_t     pool_blocks() const { return n_slots > 0 ? n_slots : n_blocks; }
+    int64_t     pool_blocks() const {
+        const int64_t s = n_slots > 0 ? n_slots : n_blocks;
+        if (bksh_parts > 1) return bksh_mode == 1 ? s / bksh_parts : s + s / bksh_parts;   /* lever BKSH: the device rows */
+        return s;
+    }
     /* The pool holds fewer blocks than the group addresses; a residency map says which. */
     bool        streamed() const { return paged() && !bks && n_slots > 0 && n_slots < n_blocks; }
 
@@ -737,6 +749,11 @@ private:
     int64_t bks_unpinned(const std::vector<int32_t>& blocks) const;
     /* adopt / rejoin's references: under the lever, the blocks on the card first */
     void bks_adopt_refs(int32_t g, const std::vector<int32_t>& blocks);
+    /* qwen4-bksh lever BKSH: the table position of the block grab_block hands out next (its class: kvstream/bks.h set_class);
+     * -1 = none named (a sharded group then refuses the grab). Set by ensure() around each of its grabs. */
+    int64_t bks_pos_ = -1;
+    /* lever BKSH: a hit's blocks fit the lever's room (class by class under BKSH; today: the unpinned count <= room) */
+    bool bks_fits(const std::vector<int32_t>& blocks) const;
 private:
     /* Increments a held block's refcount and keeps the cache-only count in step. */
     void add_ref(size_t g, int32_t b);

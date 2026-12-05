@@ -124,6 +124,60 @@ inline int64_t kvstream_bks_blocks(int64_t block_size, int64_t context_blocks) {
     return b < context_blocks ? b : context_blocks;
 }
 
+/* qwen4-bksh lever BKSH (05.12.2026; the 1M audit's row 1 (b); RADIANCE_FN4_BKSH at start, a start-time knob since it sizes the
+ * block-key group's allocation; unset / 0 = today in every pass, byte for byte): the dense-read block keys under lever BKS SHARDED by
+ * rank. Block j of a sequence belongs to rank (j / 16) % W (W = the tensor-parallel ranks; libr4d r4d_qsa_part.h): the group's slots
+ * fall in W classes (slot s is class s % W), a block is pinned only into a slot of its owner's class (the manager names the block's
+ * position when it hands the block out: KVBks::set_class) and rank r keeps only class r's slots, at its COMPACT row s / W. The
+ * architecture reads the compact rows through the group's view RAD_KV cols -2 (core/runtime/issue.cpp) with its shard ops (the
+ * qwen4exp_fp8 plugin: qsa_block_key_shard / qsa_score_shard / qsa_select_shard / qsa_merge_shard), so a rank's device bytes of the
+ * group fall to 1 / W (704 -> 352 B a token a card at TP2, 176 at TP4). Values:
+ *   1 = the compact rows only (the served form): a layer is n_slots / W rows;
+ *   3 = both (the A-B form): today's n_slots rows by slot AND the compact rows after them (n_slots + n_slots / W a layer), every copy
+ *       of lever BKS fills both, so the plugin's qsa_split bit 32 picks today's reads or the shard ones in process.
+ * Needs lever BKS (the slots) and two or more ranks; the start refuses it by name otherwise, and refuses a plugin that does not
+ * declare the shard store (engine_bringup.cpp). The core acknowledges it to the plugin through RADIANCE_FN4_BKSH_ACK (set at declare):
+ * a plugin without that word refuses the lever, so an old core never hands its replicated store to the shard reads. */
+inline std::atomic<int>& kvstream_bksh_test() {   /* tests: 0 / 1 / 3 in place of the environment, -1 = the environment */
+    static std::atomic<int> v{-1};
+    return v;
+}
+inline int kvstream_bksh_mode() {
+    if (const int t = kvstream_bksh_test().load(std::memory_order_relaxed); t >= 0) return t == 1 || t == 3 ? t : 0;
+    static const int v = [] { const char* e = std::getenv("RADIANCE_FN4_BKSH");
+                              const int x = e && *e ? std::atoi(e) : 0; return x == 1 || x == 3 ? x : 0; }();
+    return v;
+}
+/* the ranks the keys are sharded over: set by the engine at declare (Config::tp); tests store it; 1 = no sharding */
+inline std::atomic<int>& kvstream_bksh_parts_v() {
+    static std::atomic<int> v{1};
+    return v;
+}
+inline int kvstream_bksh_parts() {
+    if (kvstream_bksh_mode() == 0 || kvstream_bks_tokens() <= 0) return 1;
+    const int p = kvstream_bksh_parts_v().load(std::memory_order_relaxed);
+    return p >= 2 ? p : 1;
+}
+/* lever BKSH: the group's slots, whole classes (n_slots rounded DOWN to a multiple of W: a slot past them would be a class short) */
+inline int64_t kvstream_bksh_slots(int64_t slots) {
+    const int w = kvstream_bksh_parts();
+    return w > 1 ? slots - slots % w : slots;
+}
+/* lever BKSH: a layer's device rows for `slots` slots (today `slots`; 1: slots / W; 3: slots + slots / W) */
+inline int64_t kvstream_bksh_rows(int64_t slots) {
+    const int w = kvstream_bksh_parts();
+    if (w <= 1) return slots;
+    const int64_t s = slots - slots % w;
+    return kvstream_bksh_mode() == 1 ? s / w : s + s / w;
+}
+
+/* lever BKSH: a dense-read group's device rows a layer for a group of `block_size` tokens a block whose id space is `context_blocks`:
+ * lever BKS's slots (kvstream_bks_blocks) as kvstream_bksh_rows lays them out when BKS engages (slots under the id space), else today's */
+inline int64_t kvstream_bksh_dev_blocks(int64_t block_size, int64_t context_blocks) {
+    const int64_t s = kvstream_bks_blocks(block_size, context_blocks);
+    return s < context_blocks ? kvstream_bksh_rows(s) : s;
+}
+
 /* Qwen KV-capacity step L3c / L3d, lever HSHARE (02.12.2026, qwen-cstruct LOG [KV-L3c]; RADIANCE_FN4_KVS_HSHARE=<bits> at start, a
  * start-time knob since it sizes host allocations; unset / 0 = today in every pass, byte for byte): pinned host copies that hold
  * the SAME BYTES on several ranks are pinned once and shared by those ranks (threads of one process) instead of once a rank.

@@ -46,12 +46,26 @@
  *
  * Capacity: the pinned blocks never exceed n_slots: the manager's room (n_slots - pinned) bounds what ensure() hands out
  * (available_blocks), and adopt() / rejoin() refuse (RAD_E_FULL) a hit whose blocks would not fit, before any reference
- * moves; the scheduler then waits or re-plans as for a full pool. Size <tokens> above the running set's context. */
+ * moves; the scheduler then waits or re-plans as for a full pool. Size <tokens> above the running set's context.
+ *
+ * qwen4-bksh lever BKSH (RADIANCE_FN4_BKSH, kvstream/plan.h; set_shard): the slots fall in `parts` CLASSES (slot s is class s % parts,
+ * held by rank s % parts alone, at its compact row s / parts) and block j of a sequence -- its position in the group's table -- is
+ * class (j / 16) % parts (the architecture's owner rule, libr4d r4d_qsa_part.h). The manager names a block's position when it hands
+ * the block out (set_class: kept while the block lives, so a cached block that comes back pins into its own class again); a pin
+ * takes a free slot of the block's class, else evicts the least recently unpinned slot OF THAT CLASS; each rank's copy lists carry
+ * only its class's (slot, id) pairs at its compact rows (mode 1), or today's lists at today's rows plus its class's loads at the
+ * compact rows (mode 3, both stores: write-backs from today's rows). Rule A: every rank holds the same bytes at the same rows for the
+ * blocks its kernels read -- the shard ops read only the rank's class (a block's slot is its owner's) -- and today's argument holds
+ * class by class (a pinned block never moves; a load is current; write-backs before loads). Room: per class (n_slots / parts less
+ * that class's pins); room() is the smallest class's, times parts, less a margin of kShardSlack blocks a class (a request's new
+ * blocks at consecutive positions put at most n / parts + 33 in one class), and fits() checks a hit's blocks class by class. */
 #pragma once
 #include "device/device.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace rad {
@@ -74,6 +88,20 @@ public:
     void set_ranks(const std::vector<KVBksRank>& r) { ranks_ = r; }
     /* Off (tests). */
     void reset();
+    /* lever BKSH: shard the slots over `parts` classes (n_slots a multiple of parts), `mode` 1 = the compact rows only, 3 = today's rows
+     * and the compact rows after them (kvstream/plan.h). parts 1 = today. Call after configure(), before any note(). */
+    int set_shard(int parts, int mode);
+    int parts() const { return parts_; }
+    int shard_mode() const { return smode_; }
+    /* lever BKSH: the class of block `id`, handed out at position `pos` of its sequence's table (the manager, before the block's
+     * first pin): (pos / 16) % parts; pos < 0 = unknown (its pin then refuses). Ignored at parts 1. */
+    void set_class(int32_t id, int64_t pos);
+    int class_of(int32_t id) const { return parts_ > 1 && id >= 0 && (size_t)id < cls_.size() ? (int)cls_[(size_t)id] : 0; }
+    /* lever BKSH: whether a hit's blocks, those not pinned now, fit their classes' room (today: their count <= room()) */
+    bool fits(const std::vector<int32_t>& blocks) const;
+    /* lever BKSH: a class's room (slots not pinned) */
+    int64_t class_room(int c) const;
+    static constexpr int64_t kShardSlack = 48;
 
     int32_t group() const { return group_; }
     int64_t n_ids() const { return n_ids_; }
@@ -86,8 +114,13 @@ public:
      * the block resident and pinned (held > 0), evictable (rc > 0, held 0) or gone (rc 0). RAD_E_FULL when a block must be
      * pinned and every slot is pinned (the callers check room() first: an engine bug; logged). */
     int note(int32_t id, int32_t rc, int32_t held);
-    /* Slots a new pin may take (n_slots less the pinned). */
-    int64_t room() const { return n_slots_ - pinned_; }
+    /* Slots a new pin may take (n_slots less the pinned; lever BKSH: the smallest class's, times parts, less the margin) */
+    int64_t room() const {
+        if (parts_ <= 1) return n_slots_ - pinned_;
+        int64_t m = INT64_MAX;
+        for (int c = 0; c < parts_; ++c) m = std::min<int64_t>(m, class_room(c));
+        return m > kShardSlack ? (m - kShardSlack) * parts_ : 0;
+    }
     int64_t pinned_count() const { return pinned_; }
     bool pinned(int32_t id) const { return id >= 0 && id < (int32_t)st_.size() && (st_[(size_t)id] & kPinned); }
     /* The block's slot, -1 when it is not on the card. */
@@ -102,8 +135,13 @@ public:
     int32_t translate_flat(int32_t flat) const;
 
     /* The copies queued since the last issue(), as one rank's two lists (write-backs, then the loads still current). Pure:
-     * the queue is kept. */
-    void lists(const KVBksRank& r, std::vector<RadCopySeg>* wb, std::vector<RadCopySeg>* ld) const;
+     * the queue is kept. Lever BKSH: rank `ri`'s (its class's pairs at its compact rows; under mode 3 today's lists and its
+     * class's loads at the compact rows); ri < 0 = today's (every pair at today's rows). */
+    void lists(const KVBksRank& r, std::vector<RadCopySeg>* wb, std::vector<RadCopySeg>* ld, int ri = -1) const;
+    /* lever BKSH: rank ri's lists as ranges of its two bases (as ranges()); *segs the segments its lists() would give, *wsegs those of
+     * its write-backs */
+    void ranges_rank(int ri, std::vector<RadCopyRange>* wb, std::vector<RadCopyRange>* ld, int64_t cut, int64_t* segs = nullptr,
+                     int64_t* wsegs = nullptr) const;
     /* lever BKSR: the queued copies as ranges of a rank's two bases (src / dst offsets from `dev` / `host`), the runs of lists()
      * cut into pieces of at most `cut` bytes; *segs gets the segment count lists() would give a rank (runs x layers). Pure. */
     void ranges(std::vector<RadCopyRange>* wb, std::vector<RadCopyRange>* ld, int64_t cut, int64_t* segs = nullptr) const;
@@ -136,15 +174,27 @@ public:
 
     /* Tests: break one rule (0 none; 1 a load not queued, 2 a write-back not queued, 3 a pinned block put in the evictable
      * list too (a pin taking a held block's slot), 4 the loads issued before the write-backs, 5 a clean block's host copy
-     * trusted after a fresh re-use of its id (the clean mark kept on a free)). A mutation the byte model does not catch is a
-     * missing test. */
+     * trusted after a fresh re-use of its id (the clean mark kept on a free); lever BKSH: 6 a block's position ignored (every
+     * block class 0), 7 a rank's lists carrying every class's pairs). A mutation the byte model does not catch is a missing
+     * test. */
     static std::atomic<int>& test_mutation();
 
 private:
     static constexpr uint8_t kLive = 1, kPinned = 2, kClean = 4;
-    int32_t take_slot();                 /* a free slot, else the least recently unpinned block's (evicted); -1 none */
+    int32_t take_slot(int c = 0);        /* a free slot (of class c), else the least recently unpinned block's (evicted); -1 none */
     void lru_push(int32_t s);
     void lru_drop(int32_t s);
+    /* lever BKSH */
+    int parts_ = 1, smode_ = 0;
+    std::vector<int8_t> cls_;                     /* id -> its class, -1 unknown (parts > 1 only) */
+    std::vector<std::vector<int32_t>> cfree_;     /* a class's free slots, a min-heap (parts > 1; free_ otherwise) */
+    std::vector<int32_t> chead_, ctail_;          /* a class's evictable slots, least recently unpinned first */
+    std::vector<int64_t> cpinned_;
+    int  issue_shard();
+    int  issue_ranged_shard();
+    /* the (pair, rows) runs of a rank: today's rows (ri < 0) or rank ri's compact rows; `wb` the write-backs' pairs */
+    template <class F> void runs_of(const std::vector<std::pair<int32_t, int32_t>>& q, bool wb, int ri, F&& emit) const;
+    void loads_current(std::vector<std::pair<int32_t, int32_t>>* cur) const;
 
     int32_t group_ = -1;
     int64_t n_ids_ = 0, n_slots_ = 0, n_layers_ = 0, lbb_ = 0, bs_ = 0;

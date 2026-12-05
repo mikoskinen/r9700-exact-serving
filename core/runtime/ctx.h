@@ -179,6 +179,10 @@ struct KVStageRun {
 struct KVPoolBinding {
     void*    base = nullptr;
     int64_t  layer_stride = 0;      /* bytes between one layer's cache and the next */
+    /* qwen4-bksh lever BKSH (kvstream/plan.h): the group's compact view, RAD_KV cols -2 -- `shard_off` bytes past a layer's start, its
+     * `shard_rows` rows (the rank's compact rows of a sharded dense-read group); -1 = the group has none */
+    int64_t  shard_off = -1;
+    int64_t  shard_rows = 0;
     int64_t  bytes = 0;             /* the whole group's pool, for the bounds check */
     uint32_t dtype = RAD_DT_INVALID;
     /* Absolute model layer -> cache slot in this group. A lookup, not a subtraction, because a

@@ -22,6 +22,10 @@
  * vs B every BKSR_FULLCMP builds and at the end; the KVBks counters equal A vs B. Plan hash = FNV over every build's lists
  * and the tables its passes read (A and B printed). BKSR_MUT=<m> breaks rule m (KVBks::test_mutation) in B's copies only
  * and BKSR_EXPECT_DIFF=1 then wants a difference (the control: the comparison has teeth).
+ * qwen4-bksh lever BKSH (BKSR_BKSH=1|3, 05.12.2026): both worlds shard the block keys over the ranks (kvstream/plan.h): a pass writes a
+ * completed block j only on its owner rank (slot % ranks) at the compact row (mode 3: also every rank's today's row), every rank's
+ * lists carry its class (KVBks::lists ri), the checks read a block on its owner at the compact row (block j's slot must be of class
+ * (j / 16) % ranks), and the per-class pinned counts are printed (the capacity read: BKSR_BKS x ranks at the same bytes a card).
  * Without BKSR_REPLAY_IN: nothing (passes). */
 #include "rad_test.h"
 
@@ -110,6 +114,8 @@ void gen(uint8_t* p, int64_t n, uint64_t tag, int l) {
     }
 }
 
+int g_bksh = 0;   /* qwen4-bksh: BKSR_BKSH */
+
 struct Rig {
     Config cfg;
     Pools pools;
@@ -117,7 +123,7 @@ struct Rig {
     KVBks bks;
     bool lever = false;
     int ranks = 0;
-    int64_t n_ids = 0, n_slots = 0, lbb = 0;
+    int64_t n_ids = 0, n_slots = 0, lbb = 0, rows = 0, first = 0;   /* lever BKSH: a rank's rows a layer, the compact rows' first */
     std::vector<std::vector<uint8_t>> dev_own;   /* ranks >= 1: their pools (rank 0's is the carve's) */
     std::vector<KVBksRank> io;
     std::vector<RadStream> streams;
@@ -128,6 +134,8 @@ struct Rig {
     int setup(int64_t max_seqs, int64_t max_ctx, int nranks) {
         cfg = cfg_for(max_seqs, max_ctx);
         ranks = nranks;
+        kvstream_bksh_test().store(g_bksh);   /* lever BKSH: the plan and the carve read it */
+        kvstream_bksh_parts_v().store(g_bksh ? nranks : 1);
         RAD_TRY(kv.plan_groups(groups(), cfg));
         kv.cap_resident_tokens(G_ATTN, 64);   /* the sibling streams */
         const int64_t need = kv.pool_mib_for_tokens(cfg.max_ctx, 1 << 20);
@@ -139,8 +147,11 @@ struct Rig {
         const KVGroupPlan* p = kv.plan(G_BKEY);
         if (!p || !p->bks) return RAD_E_STATE;
         n_ids = p->n_blocks;
-        n_slots = p->pool_blocks();
+        n_slots = p->n_slots;
+        rows = p->pool_blocks();
+        first = p->bksh_first();
         lbb = p->layer_bytes_per_block();
+        if (g_bksh && (p->bksh_parts != nranks || p->bksh_mode != g_bksh)) return RAD_E_STATE;
         lever = true;
         const KVBksHost* h = kv.bks_host(G_BKEY);
         if (!h || h->blocks != n_ids) return RAD_E_STATE;
@@ -151,15 +162,15 @@ struct Rig {
         r0.host_layer_stride = h->layer_stride;
         io.push_back(r0);
         for (int r = 1; r < ranks; ++r) {   /* lever HSHARE bit 2: every rank's copies go to and from rank 0's host copy */
-            dev_own.emplace_back((size_t)(NL * n_slots * lbb), (uint8_t)0);
+            dev_own.emplace_back((size_t)(NL * rows * lbb), (uint8_t)0);
             KVBksRank x = r0;
             x.dev = dev_own.back().data();
-            x.dev_layer_stride = n_slots * lbb;
+            x.dev_layer_stride = rows * lbb;
             io.push_back(x);
         }
         for (int r = 0; r < ranks; ++r)   /* stale bytes in every slot */
             for (int64_t l = 0; l < NL; ++l)
-                std::memset(io[(size_t)r].dev + l * io[(size_t)r].dev_layer_stride, 0x70 + r, (size_t)(n_slots * lbb));
+                std::memset(io[(size_t)r].dev + l * io[(size_t)r].dev_layer_stride, 0x70 + r, (size_t)(rows * lbb));
         for (KVBksRank& x : io) {
             RadStream st = nullptr;
             RAD_TRY(rad_stream_create(&st, 0));
@@ -168,10 +179,12 @@ struct Rig {
         }
         RAD_TRY(bks.configure(G_BKEY, n_ids, n_slots, NL, lbb, BS));
         bks.set_ranks(io);
+        if (g_bksh) RAD_TRY(bks.set_shard(nranks, g_bksh));   /* lever BKSH */
         kv.set_bks(&bks, G_BKEY);
         return RAD_OK;
     }
-    uint8_t* dev_at(int r, int64_t slot, int l) { return io[(size_t)r].dev + l * io[(size_t)r].dev_layer_stride + slot * lbb; }
+    uint8_t* dev_at(int r, int64_t row, int l) { return io[(size_t)r].dev + l * io[(size_t)r].dev_layer_stride + row * lbb; }
+    int64_t crow(int64_t slot) const { return first + slot / ranks; }   /* lever BKSH: slot's compact row on its owner */
     uint8_t* host_at(int64_t id, int l) { return io[0].host + l * io[0].host_layer_stride + id * lbb; }
     /* the builder's KVBks::issue() on every rank's stream, then the streams drained */
     int copies() {
@@ -197,7 +210,7 @@ struct Seg { int64_t src, dst, bytes; };
 /* rank r's two lists as offsets from its bases (write-backs: dev -> host; loads: host -> dev) */
 void offsets(const Rig& g, int r, std::vector<Seg>* wb, std::vector<Seg>* ld) {
     std::vector<RadCopySeg> w, l;
-    g.bks.lists(g.io[(size_t)r], &w, &l);
+    g.bks.lists(g.io[(size_t)r], &w, &l, g.bks.parts() > 1 ? r : -1);   /* lever BKSH: rank r's own lists */
     wb->clear();
     ld->clear();
     const KVBksRank& x = g.io[(size_t)r];
@@ -234,6 +247,8 @@ TEST(qwen4_bksr_replay_of_agentx_full_conversations_blits_vs_ranged_at_1m) {
     const bool EXPECT_DIFF = envi("BKSR_EXPECT_DIFF", 0) == 1;
     const uint32_t SEED = (uint32_t)envi("BKSR_SEED", 1);
     const int64_t CHUNK = envi("BKSR_CHUNK", 0);   /* > 0: KVBks::range_chunk() forced (lever BKSR's launch split on the host) */
+    g_bksh = (int)envi("BKSR_BKSH", 0);            /* qwen4-bksh lever BKSH: 1 / 3 (both worlds sharded) */
+    if (g_bksh != 1 && g_bksh != 3) g_bksh = 0;
 
     /* the trace */
     std::vector<User> us;
@@ -276,13 +291,18 @@ TEST(qwen4_bksr_replay_of_agentx_full_conversations_blits_vs_ranged_at_1m) {
     REQUIRE_EQ(A.n_ids, B.n_ids);
     REQUIRE_EQ(A.n_slots, B.n_slots);
     REQUIRE_EQ(A.lbb, (int64_t)256);
-    const int64_t n_ids = A.n_ids, n_slots = A.n_slots, lbb = A.lbb;
+    const int64_t n_ids = A.n_ids, n_slots = A.n_slots, lbb = A.lbb, rows_a = A.rows;
     fprintf(stderr, "  replay %s: %zu users, %lld requests (deepest %lld tokens); Qwen 4 block keys %d layers x %lld B a 4-token "
                     "block, %d ranks on one host copy, max_ctx %lld, ids %lld blocks (KVS_CTX %lld), BKS %lld slots (%lld tokens), "
                     "decode cap %lld, piece %lld%s\n",
             in, us.size(), (long long)n_req, (long long)max_in, NL, (long long)lbb, RANKS, (long long)MAX_CTX,
             (long long)n_ids, (long long)KVS_CTX, (long long)n_slots, (long long)(n_slots * BS), (long long)OUTCAP,
             (long long)PIECE, MUT ? (" -- CONTROL: mutation " + std::to_string(MUT) + " in B's copies").c_str() : "");
+    if (g_bksh)
+        fprintf(stderr, "  lever BKSH %d: the block keys sharded over %d ranks -- a rank's rows a layer %lld (%s), %.1f B a token a card "
+                        "(today %.1f); the %lld slots in %d classes of %lld\n", g_bksh, RANKS, (long long)rows_a,
+                g_bksh == 1 ? "the compact rows" : "today's + the compact rows", (double)(lbb * NL) / BS / RANKS, (double)(lbb * NL) / BS,
+                (long long)n_slots, RANKS, (long long)(n_slots / RANKS));
 
     std::vector<uint64_t> tags((size_t)n_ids, 0);   /* the tag each id's bytes were last written with (0: never) */
     std::mt19937 rng(SEED);
@@ -321,16 +341,25 @@ TEST(qwen4_bksr_replay_of_agentx_full_conversations_blits_vs_ranged_at_1m) {
         ++fullcmps;
         for (int r = 0; r < RANKS; ++r)
             for (int l = 0; l < NL; ++l)
-                if (std::memcmp(A.dev_at(r, 0, l), B.dev_at(r, 0, l), (size_t)(n_slots * lbb)) != 0) ++diff;
+                if (std::memcmp(A.dev_at(r, 0, l), B.dev_at(r, 0, l), (size_t)(rows_a * lbb)) != 0) ++diff;
         for (int l = 0; l < NL; ++l)
             if (std::memcmp(A.host_at(0, l), B.host_at(0, l), (size_t)(n_ids * lbb)) != 0) ++diff;
     };
-    auto check_block = [&](Rig& g, int64_t id, int64_t slot, bool host) {   /* every layer, every rank: its written bytes */
+    /* every layer, every rank: its written bytes (lever BKSH: `slot` is a slot -- the owner's compact row, and under mode 3 every rank's
+     * today's row; `at_rank` >= 0: a load's row on that rank only) */
+    auto check_block = [&](Rig& g, int64_t id, int64_t slot, bool host, int at_rank = -1) {
         if (tags[(size_t)id] == 0) return;   /* never written (a fresh block's slot before its pass) */
         for (int l = 0; l < NL; ++l) {
             gen(want.data(), lbb, tags[(size_t)id], l);
             if (host) {
                 if (std::memcmp(g.host_at(id, l), want.data(), (size_t)lbb) != 0) ++bad;
+            } else if (at_rank >= 0) {
+                if (std::memcmp(g.dev_at(at_rank, slot, l), want.data(), (size_t)lbb) != 0) ++bad;
+            } else if (g_bksh) {
+                if (std::memcmp(g.dev_at((int)(slot % RANKS), g.crow(slot), l), want.data(), (size_t)lbb) != 0) ++bad;
+                if (g_bksh == 3)
+                    for (int r = 0; r < RANKS; ++r)
+                        if (std::memcmp(g.dev_at(r, slot, l), want.data(), (size_t)lbb) != 0) ++bad;
             } else {
                 for (int r = 0; r < RANKS; ++r)
                     if (std::memcmp(g.dev_at(r, slot, l), want.data(), (size_t)lbb) != 0) ++bad;
@@ -445,6 +474,23 @@ TEST(qwen4_bksr_replay_of_agentx_full_conversations_blits_vs_ranged_at_1m) {
             std::vector<Seg> awb, ald, bwb, bld;
             offsets(A, 0, &awb, &ald);
             offsets(B, 0, &bwb, &bld);
+            /* lever BKSH: every other rank's lists too (its class), compared A vs B and checked after the copies */
+            std::vector<std::vector<Seg>> rwb((size_t)RANKS), rld((size_t)RANKS);
+            if (g_bksh)
+                for (int r = 1; r < RANKS; ++r) {
+                    std::vector<Seg> b2w, b2l;
+                    offsets(A, r, &rwb[(size_t)r], &rld[(size_t)r]);
+                    offsets(B, r, &b2w, &b2l);
+                    auto eq = [](const std::vector<Seg>& x, const std::vector<Seg>& y) {
+                        return x.size() == y.size() && std::equal(x.begin(), x.end(), y.begin(), [](const Seg& a, const Seg& b) {
+                            return a.src == b.src && a.dst == b.dst && a.bytes == b.bytes; }); };
+                    if (!eq(rwb[(size_t)r], b2w) || !eq(rld[(size_t)r], b2l)) ++diff;
+                    for (const Seg& sg : rwb[(size_t)r]) { planA.val(sg.src); planA.val(sg.dst); planA.val(sg.bytes); }
+                    for (const Seg& sg : rld[(size_t)r]) { planA.val(sg.src); planA.val(sg.dst); planA.val(sg.bytes); }
+                    for (const Seg& sg : b2w) { planB.val(sg.src); planB.val(sg.dst); planB.val(sg.bytes); }
+                    for (const Seg& sg : b2l) { planB.val(sg.src); planB.val(sg.dst); planB.val(sg.bytes); }
+                }
+            if (g_bksh) { rwb[0] = awb; rld[0] = ald; }
             const bool same_lists = awb.size() == bwb.size() && ald.size() == bld.size() &&
                                     std::equal(awb.begin(), awb.end(), bwb.begin(), [](const Seg& x, const Seg& y) {
                                         return x.src == y.src && x.dst == y.dst && x.bytes == y.bytes; }) &&
@@ -468,7 +514,15 @@ TEST(qwen4_bksr_replay_of_agentx_full_conversations_blits_vs_ranged_at_1m) {
                 ld_blocks_max = std::max(ld_blocks_max, ld_blocks);
             }
             int64_t want_disp = 0;   /* B's launches this build: every rank, each list in pieces of <= cmax ranges */
-            {
+            if (g_bksh) {   /* lever BKSH: every rank its own ranges */
+                for (int r = 0; r < RANKS; ++r) {
+                    std::vector<RadCopyRange> rw, rl;
+                    B.bks.ranges_rank(r, &rw, &rl, 4096);
+                    const int64_t per = ((int64_t)rw.size() + cmax - 1) / cmax + ((int64_t)rl.size() + cmax - 1) / cmax;
+                    want_disp += per;
+                    if (per > 2) ++split_builds;
+                }
+            } else {
                 std::vector<RadCopyRange> rw, rl;
                 B.bks.ranges(&rw, &rl, 4096);
                 const int64_t per = ((int64_t)rw.size() + cmax - 1) / cmax + ((int64_t)rl.size() + cmax - 1) / cmax;
@@ -494,14 +548,19 @@ TEST(qwen4_bksr_replay_of_agentx_full_conversations_blits_vs_ranged_at_1m) {
                 if (d != want_disp) ++disp_bad;
             }
             for (int r = 0; r < RANKS; ++r) {   /* every byte the copies wrote, A vs B (the host copy is shared: rank 0's) */
-                if (r == 0)
-                    for (const Seg& s : awb)
+                const std::vector<Seg>& mw = g_bksh ? rwb[(size_t)r] : awb;
+                const std::vector<Seg>& ml = g_bksh ? rld[(size_t)r] : ald;
+                if (r == 0 || g_bksh)
+                    for (const Seg& s : mw)
                         if (std::memcmp(A.io[0].host + s.dst, B.io[0].host + s.dst, (size_t)s.bytes) != 0) ++diff;
-                for (const Seg& s : ald)
+                for (const Seg& s : ml)
                     if (std::memcmp(A.io[(size_t)r].dev + s.dst, B.io[(size_t)r].dev + s.dst, (size_t)s.bytes) != 0) ++diff;
             }
             /* the written-back host rows and the loaded slots hold the blocks' bytes (both worlds) */
-            for (const Seg& s : awb) {
+            for (int r = 0; r < (g_bksh ? RANKS : 1); ++r) {   /* lever BKSH: every rank's lists (its class) */
+            const std::vector<Seg>& cw = g_bksh ? rwb[(size_t)r] : awb;
+            const std::vector<Seg>& cl = g_bksh ? rld[(size_t)r] : ald;
+            for (const Seg& s : cw) {
                 const int64_t l = s.dst / A.io[0].host_layer_stride;
                 if (l != 0) continue;   /* each run once (layer 0's segment); check_block covers every layer */
                 const int64_t id0 = s.dst % A.io[0].host_layer_stride / lbb;
@@ -511,15 +570,16 @@ TEST(qwen4_bksr_replay_of_agentx_full_conversations_blits_vs_ranged_at_1m) {
                     ++wb_checked;
                 }
             }
-            for (const Seg& s : ald) {
+            for (const Seg& s : cl) {
                 const int64_t l = s.src / A.io[0].host_layer_stride;
                 if (l != 0) continue;
-                const int64_t id0 = s.src % A.io[0].host_layer_stride / lbb, sl0 = s.dst % A.io[0].dev_layer_stride / lbb;
+                const int64_t id0 = s.src % A.io[0].host_layer_stride / lbb, sl0 = s.dst % A.io[(size_t)r].dev_layer_stride / lbb;
                 for (int64_t j = 0; j < s.bytes / lbb; ++j) {
-                    check_block(A, id0 + j, sl0 + j, false);
-                    check_block(B, id0 + j, sl0 + j, false);
+                    check_block(A, id0 + j, sl0 + j, false, g_bksh ? r : -1);
+                    check_block(B, id0 + j, sl0 + j, false, g_bksh ? r : -1);
                     ++ld_checked;
                 }
+            }
             }
             /* ---- the pass: the blocks it completes written at their translated slots, then sampled reads */
             for (const Row& w : rows) {
@@ -539,6 +599,11 @@ TEST(qwen4_bksr_replay_of_agentx_full_conversations_blits_vs_ranged_at_1m) {
                     tags[(size_t)id] = t;
                     for (int l = 0; l < NL; ++l) {
                         gen(want.data(), lbb, t, l);
+                        if (g_bksh) {   /* lever BKSH: qsa_block_key_shard on the owner (slot % ranks) at its compact row */
+                            std::memcpy(A.dev_at((int)(slot % RANKS), A.crow(slot), l), want.data(), (size_t)lbb);
+                            std::memcpy(B.dev_at((int)(slot % RANKS), B.crow(slot), l), want.data(), (size_t)lbb);
+                            if (g_bksh != 3) continue;
+                        }
                         for (int r = 0; r < RANKS; ++r) {
                             std::memcpy(A.dev_at(r, slot, l), want.data(), (size_t)lbb);
                             std::memcpy(B.dev_at(r, slot, l), want.data(), (size_t)lbb);
@@ -561,6 +626,7 @@ TEST(qwen4_bksr_replay_of_agentx_full_conversations_blits_vs_ranged_at_1m) {
                     const int64_t j = k == 0 ? 0 : k == 1 ? nc - 1 : rnd(0, nc - 1);
                     const int32_t id = tb[(size_t)j];
                     if (tags[(size_t)id] == 0) { ++bad; continue; }   /* a complete block nobody wrote */
+                    if (g_bksh && xa[(size_t)j] % RANKS != (int32_t)((j / 16) % RANKS)) { ++bad; continue; }   /* lever BKSH: the owner's class */
                     check_block(A, id, xa[(size_t)j], false);
                     check_block(B, id, xb[(size_t)j], false);
                     ++reads;
@@ -640,6 +706,12 @@ TEST(qwen4_bksr_replay_of_agentx_full_conversations_blits_vs_ranged_at_1m) {
             (double)sb.rng_bytes / 1048576.0, (long long)sa.rng_issues);
     fprintf(stderr, "  host backend (not card time): copies A %.1f s (most %.2f s a build), B %.1f s (most %.2f s)\n", tA, tAmax,
             tB, tBmax);
+    if (g_bksh) {
+        int64_t mn = INT64_MAX, mx = 0;
+        for (int c = 0; c < RANKS; ++c) { const int64_t pc = n_slots / RANKS - A.bks.class_room(c); mn = std::min(mn, pc); mx = std::max(mx, pc); }
+        fprintf(stderr, "  lever BKSH %d: %d classes of %lld slots; at the end pinned %lld..%lld a class; most pinned (all classes) %lld of %lld\n",
+                g_bksh, RANKS, (long long)(n_slots / RANKS), (long long)mn, (long long)mx, (long long)sa.max_pinned, (long long)n_slots);
+    }
     fprintf(stderr, "  rule A: plan hash A %016llx B %016llx; %lld written-back + %lld loaded blocks checked (every layer, every "
                     "rank, both worlds), %lld sampled reads, %lld full compares; %lld differ A vs B, %lld bad bytes; %.0f s\n",
             (unsigned long long)planA.h, (unsigned long long)planB.h, (long long)wb_checked, (long long)ld_checked,
@@ -663,6 +735,8 @@ TEST(qwen4_bksr_replay_of_agentx_full_conversations_blits_vs_ranged_at_1m) {
     }
     kvstream_bks_test().store(-1);
     kvstream_ctx_test().store(-1);
+    kvstream_bksh_test().store(-1);
+    kvstream_bksh_parts_v().store(1);
     KVBks::range_chunk().store(chunk_was);
 }
 

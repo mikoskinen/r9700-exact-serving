@@ -924,6 +924,13 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
              * Only a stage funded apart has a ring to name during a staged pass; otherwise the active view as always. */
             /* Qwen build lane, lever KVSC: on the slot view (the stage's allocation as a slot cache, depth 0) as on the stage */
             const bool ring_view = o.cols == -1 && b.has_stage && b.stage_apart && b.pool_base && (b.depth == 1 || b.slot_on);
+            /* qwen4-bksh lever BKSH: `cols` -2 names the group's COMPACT view (KVPoolBinding::shard_off), the rank's sharded rows; a
+             * group without one refuses the step (a plugin reading shard rows the core never carved) */
+            if (o.cols == -2 && b.shard_off < 0)
+                return abort_step_msg(h, RAD_E_STATE,
+                                      fmt("operand %d names the compact (sharded) view of KV group %u, which this start did not carve "
+                                          "(lever BKSH: RADIANCE_FN4_BKSH unset in the core, or the group is not BKS-sharded)", i, g));
+            const bool shard_view = o.cols == -2;
             void* const   vbase   = ring_view ? static_cast<char*>(b.pool_base) + b.ring.base_off : b.base;
             const int64_t vstride = ring_view ? b.ring.layer_stride : b.layer_stride;
             const int64_t vbytes  = ring_view ? b.ring.bytes : b.bytes;
@@ -939,7 +946,7 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
                                           "outside the %lld bytes it was allocated", i, g,
                                           (long long)o.offset, (long long)b.bytes));
             std::memset(&tt, 0, sizeof tt);
-            tt.data  = static_cast<char*>(vbase) + off;
+            tt.data  = static_cast<char*>(vbase) + off + (shard_view ? b.shard_off : 0);
             tt.dtype = b.dtype;
             /* The operand carries the layer's shape, composed at load (see KVPoolBinding in
              * ctx.h); libr4d shims refuse a flat span. */
@@ -947,6 +954,7 @@ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
                 tt.rank = b.rank;
                 for (uint32_t d = 0; d < b.rank; ++d) tt.shape[d] = b.shape[d];
                 if (ring_view) tt.shape[0] = b.ring.shape0;
+                if (shard_view) tt.shape[0] = b.shard_rows;   /* lever BKSH */
                 rad_tensor_pack(&tt);
             } else {
                 tt.rank      = 1;

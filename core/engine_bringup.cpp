@@ -5048,6 +5048,22 @@ int Engine::start() {
         }
     }
 
+    /* qwen4-bksh lever BKSH (RADIANCE_FN4_BKSH, kvstream/plan.h): the ranks the block keys are sharded over, and the core's
+     * acknowledgement to the plugin (RADIANCE_FN4_BKSH_ACK: the plugin's declare refuses the lever without it, so a core that carves
+     * no compact store never meets the shard reads). Refused here by name where it cannot be served. */
+    if (const int bm = kvstream_bksh_mode(); bm > 0) {
+        const char* why = ranks_.size() < 2 ? "one rank: nothing to shard"
+                        : kvstream_bks_tokens() <= 0 ? "lever BKS (RADIANCE_FN4_KVS_BKS) is unset: the sharded store is BKS's slots"
+                        : pp_on() ? "a two-node pipeline (BKS is refused there)"
+                        : nullptr;
+        if (why) {
+            RAD_ERR("lever BKSH (RADIANCE_FN4_BKSH=%d) refused: %s", bm, why);
+            return RAD_E_INVAL;
+        }
+        kvstream_bksh_parts_v().store((int)ranks_.size(), std::memory_order_relaxed);
+        setenv("RADIANCE_FN4_BKSH_ACK", bm == 1 ? "1" : "3", 1);
+    }
+
     RAD_TRY(declare());
 
     /* --debug-graph stops here: everything it prints is known after declare, and it must work on
@@ -5396,6 +5412,11 @@ int Engine::start() {
         }
         else if (unrest && std::atoi(unrest) == 2)
             why = "RADIANCE_PREFIX_UNREST=2 compares cached blocks' bytes at their ids (Engine::prefix_same_bytes)";
+        if (!why && g < 0 && kvstream_bksh_mode() > 0) {   /* qwen4-bksh lever BKSH: its store is BKS's slots */
+            RAD_ERR("lever BKSH (RADIANCE_FN4_BKSH=%d) refused: lever BKS's %lld tokens cover the whole id space, so the block keys "
+                    "take no slots to shard (size RADIANCE_FN4_KVS_BKS under RADIANCE_FN4_KVS_CTX)", kvstream_bksh_mode(), (long long)bt);
+            return RAD_E_INVAL;
+        }
         if (!why && g < 0) {
             const KVGroupPlan* d = ranks_[0]->kv.plan(dense);
             RAD_INFO("lever BKS (RADIANCE_FN4_KVS_BKS=%lld): group '%s' -- %lld tokens cover its whole %lld-token id space, so "
@@ -5437,6 +5458,51 @@ int Engine::start() {
              * holds around every overlap-1 prefill collective: +210 ms a 4096-row mid step on gpu03 with no copy issued. */
             RAD_TRY(kvbks().configure(g, gp0->n_blocks, gp0->n_slots, gp0->n_layers, gp0->layer_bytes_per_block(), bs));
             kvbks().set_ranks(io);
+            /* qwen4-bksh lever BKSH (kvstream/plan.h): the slots in classes, every rank's copies at its compact rows; refused unless
+             * the carve sharded the group on every rank and every rank's program declares the shard store at its own part (the
+             * architecture then reads the block keys only through the compact view) */
+            if (const int bm = kvstream_bksh_mode(); bm > 0) {
+                const int world = (int)ranks_.size();
+                const char* bwhy = nullptr;
+                static std::string bw;
+                for (auto& r : ranks_) {
+                    const KVGroupPlan* p = r->kv.plan(g);
+                    if (!p || p->bksh_parts != world || p->bksh_mode != bm) { bwhy = "the carve did not shard the group on every rank"; break; }
+                    int decl = 0;
+                    bool wrong = false;
+                    for (const OpInfo& op : r->program.ops) {
+                        if (op.op != "qsa_block_key_shard") continue;
+                        long long parts = 0, part = -1;
+                        if (!op.base.get_i("parts", &parts) || !op.base.get_i("part", &part) || parts != world || part != r->index)
+                            wrong = true;
+                        ++decl;
+                    }
+                    if (!decl || wrong) {
+                        bw = "rank " + std::to_string(r->index) + "'s program declares " +
+                             (decl ? "the shard store at another part" : "no shard store (qsa_block_key_shard)") +
+                             ": the architecture does not read the sharded keys";
+                        bwhy = bw.c_str();
+                        break;
+                    }
+                }
+                if (!bwhy && kvbks().set_shard(world, bm) != RAD_OK) bwhy = "the slots do not split into whole classes";
+                if (bwhy) {
+                    RAD_ERR("lever BKSH (RADIANCE_FN4_BKSH=%d) refused: %s", bm, bwhy);
+                    return RAD_E_INVAL;
+                }
+                const int64_t lb = gp0->layer_bytes_per_block(), nl = gp0->n_layers;
+                const double tok_card_today = (double)(lb * nl) / (double)bs, tok_card = tok_card_today / world;
+                const int64_t today_b = gp0->n_slots * gp0->bytes_per_block, served_b = gp0->n_slots / world * gp0->bytes_per_block;
+                RAD_INFO("lever BKSH (RADIANCE_FN4_BKSH=%d): group '%s' sharded over %d ranks -- block j of a sequence is rank (j / 16) %% "
+                         "%d's, its key only on that card at the compact row slot / %d: %.1f B a token a card (today %.1f); the %lld "
+                         "slots (%lld tokens, %lld 1M sessions) take %s a card sharded (today %s)%s; every class %lld slots",
+                         bm, gp0->name.c_str(), world, world, world, tok_card, tok_card_today, (long long)gp0->n_slots,
+                         (long long)(gp0->n_slots * bs), (long long)(gp0->n_slots * bs / 1048576), humanb(served_b).c_str(),
+                         humanb(today_b).c_str(),
+                         bm == 3 ? (" -- mode 3 carves BOTH (" + humanb(today_b + served_b) + " a card: today's rows for qsa_split bit 32 off, "
+                                    "the compact rows for it on)").c_str() : "",
+                         (long long)(gp0->n_slots / world));
+            }
             ranks_[0]->kv.set_bks(&kvbks(), g);
             const KVBksHost* h0 = ranks_[0]->kv.bks_host(g);
             int borrowed = 0;   /* lever HSHARE L3d: ranks reading rank 0's copy */

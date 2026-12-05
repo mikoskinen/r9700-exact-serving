@@ -42,6 +42,11 @@ void bind_kv_pools(const Program& p, const std::function<const KVGroupPlan*(int3
             b.shape[2] = gp->block_size;
             b.shape[3] = 2 * d.head_dim;
             kv_bind_views(*gp, &b);
+            /* lever BKSH: the compact rows (after today's n_slots under mode 3, the whole layer under mode 1) */
+            if (gp->bksh_parts > 1) {
+                b.shard_off  = gp->bksh_first() * gp->layer_bytes_per_block();
+                b.shard_rows = gp->bksh_local();
+            }
             break;
         case RAD_KV_LINEAR:
             b.rank = 4;

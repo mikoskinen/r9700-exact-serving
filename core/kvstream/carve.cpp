@@ -26,7 +26,8 @@ int64_t kvstream_dense_charged(const std::vector<KVGroupPlan>& plans, const KVSt
     for (const auto& p : plans) {
         if (!kvstream_dense(p, plans, st)) continue;
         /* lever BKS: the device backs the slots, not the id space (kvstream_bks_blocks; the id space today) */
-        bytes += align_up(kvstream_bks_blocks(p.block_size, kv_context_blocks(p.block_size, max_ctx, max_seqs)) *
+        /* lever BKSH: the slots' device rows (kvstream_bksh_dev_blocks; today the slots) */
+        bytes += align_up(kvstream_bksh_dev_blocks(p.block_size, kv_context_blocks(p.block_size, max_ctx, max_seqs)) *
                               p.bytes_per_block,
                           RAD_ALIGN_UNIT);
     }
@@ -49,7 +50,7 @@ void kvstream_split_windows(const std::vector<KVGroupPlan>& plans, const KVStrea
         if (!kvstream_dense(p, plans, st)) continue;
         const int64_t blocks = kv_context_blocks(p.block_size, max_ctx, max_seqs);
         /* lever BKS: the id space is the context's, the bytes are the slots' */
-        *remaining -= align_up(kvstream_bks_blocks(p.block_size, blocks) * p.bytes_per_block, RAD_ALIGN_UNIT);
+        *remaining -= align_up(kvstream_bksh_dev_blocks(p.block_size, blocks) * p.bytes_per_block, RAD_ALIGN_UNIT);   /* lever BKSH */
         (*out)[p.index] = blocks;
     }
 }
@@ -111,6 +112,12 @@ int kvstream_apply(std::vector<KVGroupPlan>& plans, const KVStreamStore& st,
             /* lever BKS: the device pool backs the slots of the id space (kvstream/bks.h) */
             p.n_slots = kvstream_bks_blocks(p.block_size, p.n_blocks);
             p.bks     = p.n_slots < p.n_blocks;
+            /* lever BKSH (kvstream/plan.h): whole slot classes, the rank's compact rows (pool_blocks) */
+            if (p.bks && kvstream_bksh_parts() > 1) {
+                p.n_slots    = kvstream_bksh_slots(p.n_slots);
+                p.bksh_parts = kvstream_bksh_parts();
+                p.bksh_mode  = kvstream_bksh_mode();
+            }
         } else {
             p.n_slots = p.n_blocks;
         }

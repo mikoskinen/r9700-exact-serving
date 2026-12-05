@@ -335,7 +335,8 @@ int64_t KVManager::ceiling(int64_t ctx) const {
             blocks = kvstream_idcap() && kvstream_ctx_budget_tokens() > 0 && idb > blocks ? idb : std::min(blocks, idb);
         }
         /* lever BKS: a dense-read group's device bytes are its slots' (kvstream_bks_blocks; the id space today) */
-        if (kvstream_dense(p, plans_, stream_)) blocks = kvstream_bks_blocks(p.block_size, blocks);
+        /* lever BKSH: the slots' device rows (kvstream_bksh_dev_blocks; today the slots) */
+        if (kvstream_dense(p, plans_, stream_)) blocks = kvstream_bksh_dev_blocks(p.block_size, blocks);
         need += kv_ceiling_bytes(p, blocks, stream_.resident_blocks(p));
     }
     /* The streamed groups' maps come out of this pool too (kvstream/carve.h). */
@@ -727,10 +728,24 @@ int KVManager::grab_block(int32_t g, int32_t* out) {
      * they do not recall per block. */
     if (free_usable_[(size_t)g] <= 0) (void)grow_for(g, 1);
     if (free_usable_[(size_t)g] <= 0) return RAD_E_FULL;
-    /* lever BKS: a new block is pinned into a slot (callers checked the room: available_blocks) */
-    if (bks_group(g) && bks_room() <= 0) {
+    /* lever BKS: a new block is pinned into a slot (callers checked the room: available_blocks; lever BKSH: its class's, below) */
+    if (bks_group(g) && bks_->parts() <= 1 && bks_room() <= 0) {
         RAD_ERR("KV group '%s' (lever BKS): a block was asked for with every slot pinned", plans_[(size_t)g].name.c_str());
         return RAD_E_FULL;
+    }
+    /* qwen4-bksh lever BKSH: a sharded group's block goes to its position's class -- the caller names the position (ensure) */
+    if (bks_group(g) && bks_->parts() > 1) {
+        if (bks_pos_ < 0) {
+            RAD_ERR("KV group '%s' (lever BKSH): a block was asked for without its table position (a path that hands out the "
+                    "sharded block keys' blocks outside ensure(): refused)", plans_[(size_t)g].name.c_str());
+            return RAD_E_STATE;
+        }
+        const int c = (int)((bks_pos_ / 16) % bks_->parts());
+        if (bks_->class_room(c) <= 0) {
+            RAD_ERR("KV group '%s' (lever BKSH): a block of class %d was asked for with every slot of the class pinned",
+                    plans_[(size_t)g].name.c_str(), c);
+            return RAD_E_FULL;
+        }
     }
     while (!fl.empty()) {
         std::pop_heap(fl.begin(), fl.end(), std::greater<int32_t>());
@@ -749,7 +764,10 @@ int KVManager::grab_block(int32_t g, int32_t* out) {
         refcount_[(size_t)g][(size_t)b] = 1;
         --free_usable_[(size_t)g];
         note_held(g, b, +1);
-        if (bks_group(g)) (void)bks_note(g, b);
+        if (bks_group(g)) {
+            bks_->set_class(b, bks_pos_);   /* lever BKSH (a no-op unsharded) */
+            (void)bks_note(g, b);
+        }
         *out = b;
         return RAD_OK;
     }
@@ -806,6 +824,12 @@ void KVManager::bks_adopt_refs(int32_t g, const std::vector<int32_t>& blocks) {
         else off.push_back(b);
     }
     for (int32_t b : off) add_ref((size_t)g, b);
+}
+
+bool KVManager::bks_fits(const std::vector<int32_t>& blocks) const {
+    if (!bks_) return true;
+    if (bks_->parts() > 1) return bks_->fits(blocks);   /* lever BKSH: class by class */
+    return bks_unpinned(blocks) <= bks_room();
 }
 
 int64_t KVManager::bks_unpinned(const std::vector<int32_t>& blocks) const {
@@ -1217,8 +1241,8 @@ int KVManager::rejoin(uint64_t id, int32_t g, const std::vector<int32_t>& whole)
     if (!p || !p->paged()) return RAD_E_INVAL;
     if ((int64_t)whole.size() != s->kept_whole / p->block_size) return RAD_E_INVAL;
     for (int32_t b : whole) if (b < 0 || b >= p->n_blocks) return RAD_E_INVAL;
-    /* lever BKS: as adopt */
-    if (bks_group(g) && bks_unpinned(whole) > bks_room()) {
+    /* lever BKS: as adopt (lever BKSH: class by class) */
+    if (bks_group(g) && !bks_fits(whole)) {
         bks_->note_refused();
         return RAD_E_FULL;
     }
@@ -1381,6 +1405,7 @@ int KVManager::reserve_block(int32_t g, int32_t* out) {
     if (!out) return RAD_E_INVAL;
     *out = -1;
     if (g < 0 || g >= (int32_t)plans_.size()) return RAD_E_INVAL;
+    if (bks_group(g) && bks_->parts() > 1) return RAD_E_UNSUPPORTED;   /* lever BKSH: a restore names no table position */
     if (!plans_[(size_t)g].paged()) return RAD_E_INVAL;
     if (free_usable_[(size_t)g] <= 0) return RAD_E_FULL;
     return grab_block(g, out) == RAD_OK && *out >= 0 ? RAD_OK : RAD_E_FULL;
@@ -1389,6 +1414,7 @@ int KVManager::reserve_block(int32_t g, int32_t* out) {
 int64_t KVManager::reserve_blocks(int32_t g, int64_t n, std::vector<int32_t>* out) {
     if (!out || n <= 0) return 0;
     if (g < 0 || g >= (int32_t)plans_.size() || !plans_[(size_t)g].paged()) return 0;
+    if (bks_group(g) && bks_->parts() > 1) return 0;   /* lever BKSH: a restore names no table position */
     if (free_usable_[(size_t)g] < n) (void)grow_for(g, n);
     int64_t got = 0;
     while (got < n && free_usable_[(size_t)g] > 0) {
@@ -1408,6 +1434,7 @@ int KVManager::reserve_specific_block(int32_t g, int32_t b) {
     if (b >= live_[(size_t)g]) return RAD_E_STATE;
     if (refcount_[(size_t)g][(size_t)b] != 0) return RAD_E_STATE;
     if (bks_group(g) && bks_room() <= 0) return RAD_E_FULL;   /* lever BKS: pinned into a slot */
+    if (bks_group(g) && bks_->parts() > 1) return RAD_E_UNSUPPORTED;   /* lever BKSH: a restore names no table position */
     /* The heap entry is left behind; grab_block skips it. */
     refcount_[(size_t)g][(size_t)b] = 1;
     --free_usable_[(size_t)g];
@@ -1594,7 +1621,9 @@ int KVManager::ensure(uint64_t id, int64_t n_tokens, int64_t keep_from) {
                     int32_t old = s->blocks[g][(size_t)bi];
                     if (refcount_[g][(size_t)old] > 1) {
                         int32_t fresh = -1;
+                        bks_pos_ = first + bi;   /* lever BKSH: the block's table position */
                         grab_block((int32_t)g, &fresh);
+                        bks_pos_ = -1;
                         s->blocks[g][(size_t)bi] = fresh;
                         s->dirty_from[g] = std::min<int64_t>(s->dirty_from[g], bi);
                         drop_block((int32_t)g, old);
@@ -1610,7 +1639,9 @@ int KVManager::ensure(uint64_t id, int64_t n_tokens, int64_t keep_from) {
                                                      (int64_t)s->blocks[g].size());
             while ((int64_t)s->blocks[g].size() < want) {
                 int32_t b = -1;
+                bks_pos_ = first + (int64_t)s->blocks[g].size();   /* lever BKSH: the block's table position */
                 grab_block((int32_t)g, &b);
+                bks_pos_ = -1;
                 s->blocks[g].push_back(b);
             }
         } else if (p.stateful() && s->state[g] < 0) {
@@ -1642,7 +1673,7 @@ int KVManager::adopt(uint64_t id, int32_t g, const std::vector<int32_t>& blocks,
         if (b < 0 || b >= p->n_blocks) return RAD_E_INVAL;
     /* lever BKS: the hit's blocks are pinned (copied back where they left the card); refused before any reference moves when
      * the slots cannot hold them */
-    if (bks_group(g) && bks_unpinned(blocks) > bks_room()) {
+    if (bks_group(g) && !bks_fits(blocks)) {   /* lever BKSH: class by class */
         bks_->note_refused();
         return RAD_E_FULL;
     }
