@@ -903,8 +903,8 @@
  *                   bit 4 = lever QRD (Qwen loop round 71): by ROWS across the ranks -- a rank scores + selects its quarter of
  *                   a decode-height step's rows over whole histories, three all_gathers place the slices (the same table);
  *                   RADIANCE_FN4_QRD=1 at start declares it; bit 64 (qwen4-bkshe) = lever BKSH's wide
- *                   shard select beside bit 32 (one workgroup a row from 256 rows); bit 128 reserved (the QNP-shard audit);
- *                   range 0..255
+ *                   shard select beside bit 32 (one workgroup a row from 256 rows); bits 128 / 256 / 512 reserved (the BKSH follow-ups:
+ *                   the QNP-shard audit, the bound-first exchange, the gather lane); range 0..1023
  *                                                                                                    RADIANCE_FN4_QSA_SPLIT
  *   sp_ple          qwen4exp (16.11.2026, qwen/SP-SERIAL-EXACT.md): a pipelined SP-hc step keeps the layers before the
  *                   PLE's replicated (their all-reduces, whole-row reads and writes), so the PLE reads the whole stream
