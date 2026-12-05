@@ -923,7 +923,19 @@ private:
      * takes no snapshot for a drafter's window alone. */
     bool drafter_window_snap(const Program& p) const {
         return cfg_.n_spec > 0 && p.drafter.kind == RAD_DRAFT_BLOCK && p.drafter.depth > 0 &&
-               window_snapshots(p, cfg_);
+               (window_snapshots(p, cfg_) || df2_hybrid_snap(p));
+    }
+    /* lever DF2S (qwen4-df2s, 05.12.2026): under RADIANCE_FN4_DF2=1 (the Qwen 4 plugin's DFlash2 word, read by lever DF2's
+     * core too) a windowed block drafter's window rides in the snapshot on a model WITH linear state as well -- beside the
+     * state (KVManager::set_drafter_window_snapshot(on, true)), saved behind the drafter's context pass as above -- so a
+     * prefix hit resumes the drafter at the snapshot instead of recomputing its window (draft refill and lever DF2's
+     * give-back, which stay the fallback for a slot without it). RADIANCE_FN4_DF2_SNAP=0 at start keeps the refill form.
+     * Only where the prefix cache takes snapshots (an interval). */
+    bool df2_hybrid_snap(const Program& p) const {
+        const char* e = std::getenv("RADIANCE_FN4_DF2");
+        const char* x = std::getenv("RADIANCE_FN4_DF2_SNAP");
+        return e && *e && *e != '0' && !(x && *x == '0') && cfg_.prefix_cache && cfg_.checkpoint_interval > 0 &&
+               p.drafter.window > 0 && program_linear_state(p);
     }
     /* The drafter's window rides in the window snapshot (KVManager::drafter_window_snapshot), so
      * the checkpoint save waits for its context pass (save_checkpoints). */

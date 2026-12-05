@@ -542,6 +542,14 @@ struct FakeKV : IKVManager {
     }
     bool has_window_snapshot() const override { return !snap.empty(); }
     int  seed_window(uint64_t, int64_t) override { return snap.empty() ? -1 : 0; }
+    /* lever DF2S: slots a test says carry no real drafter window (KVManager::ckpt_drafter_window), and the drafter-cache
+     * floors the scheduler set (set_drafter_floor) */
+    std::vector<int32_t> no_dwin;
+    std::vector<int64_t> floors;
+    bool ckpt_drafter_window(int32_t slot) const override {
+        return std::find(no_dwin.begin(), no_dwin.end(), slot) == no_dwin.end();
+    }
+    void set_drafter_floor(uint64_t, int64_t pos) override { floors.push_back(pos); }
 };
 
 struct FakePC : IPrefixCache {

@@ -70,6 +70,10 @@ struct IKVManager {
      * defaults mean no hit on a windowed trunk is ever resumed. */
     virtual bool has_window_snapshot() const { return false; }
     virtual int  seed_window(uint64_t seq, int64_t pos) { (void)seq; (void)pos; return -1; }
+    /* lever DF2S (KVManager::ckpt_drafter_window / set_drafter_floor): whether checkpoint slot `slot`'s drafter window is
+     * real, and a sequence's drafter-cache floor after a hit resumed from a slot without one. Defaults: real; no floor. */
+    virtual bool ckpt_drafter_window(int32_t slot) const { (void)slot; return true; }
+    virtual void set_drafter_floor(uint64_t seq, int64_t pos) { (void)seq; (void)pos; }
 
     /* Adopt blocks a prefix-cache hit found. `n_tokens` must be a multiple of the group's block
      * size; a shared partial block would be corrupted by the next token written into it. */
@@ -372,6 +376,8 @@ struct KVBinding final : IKVManager {
     bool has_runtime_window(uint64_t s) const override { return m->has_runtime_window(s); }
     bool has_window_snapshot() const override { return m->has_window_snapshot(); }
     int  seed_window(uint64_t s, int64_t p) override { return m->seed_window(s, p); }
+    bool ckpt_drafter_window(int32_t slot) const override { return m->ckpt_drafter_window(slot); }
+    void set_drafter_floor(uint64_t s, int64_t p) override { m->set_drafter_floor(s, p); }
     int  adopt(uint64_t s, int32_t g, const std::vector<int32_t>& b, int64_t n) override {
         return m->adopt(s, g, b, n);
     }

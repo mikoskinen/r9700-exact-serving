@@ -44,6 +44,10 @@ static uint64_t hn_ns() {
  * q4df2b-1205-a's D3 long set (prompts of 15,337 tokens hitting 15,104, checkpoints at 10,240 / 15,104) would give back 4,864 > 4,096,
  * so 766 of 857 decode steps went undrafted (1.166 tokens a step). Under the word the limit is 2 x window + max_tok (the widest step a
  * checkpoint grid has between two points), so the deepest checkpoint below the window serves. Unset: 2 x window, today's. */
+static bool df2_word() {
+    const char* e = std::getenv("RADIANCE_FN4_DF2");
+    return e && *e && *e != '0';
+}
 static int64_t df2_give_back(int64_t window, int64_t max_tok) {
     const char* e = std::getenv("RADIANCE_FN4_DF2");   /* read where called (init, an admission's lookup): a test sets it per case */
     return e && *e && *e != '0' ? 2 * window + std::max<int64_t>(0, max_tok) : 2 * window;
@@ -520,6 +524,23 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                      (long long)df2_give_back(draft_refill_, cfg.max_tok), (long long)cfg.max_tok);
     }
     if (pc) pc->set_drafter_floor(draft_refill_);
+    /* lever DF2S (qwen4-df2s, 05.12.2026): the drafter's window rides in the snapshot beside the linear state (the engine's
+     * KVManager::set_drafter_window_snapshot(on, true) under RADIANCE_FN4_DF2=1), so no hit leaves a hole and nothing above
+     * refills; a hit whose slot lacks a real window (ckpt_drafter_window: its saver's own drafter cache had a hole there)
+     * takes draft refill for that hit only (admit_one). */
+    df2s_window_ = 0;
+    df2s_n_[0] = df2s_n_[1] = 0;
+    bool dsnap = draft_group_ >= 0 && kv->window_snapshot(draft_group_);
+    for (size_t i = 0; i < prog.kv_groups.size() && !dsnap; ++i)   /* a drafter's group by its flag (KVGroupInfo::drafter) */
+        dsnap = prog.kv_groups[i].drafter && kv->window_snapshot((int32_t)i);
+    if (cfg.n_spec > 0 && prog.drafter.kind == RAD_DRAFT_BLOCK && prog.drafter.window > 0 && !hit_holes_draft_ && dsnap &&
+        df2_word()) {
+        df2s_window_ = prog.drafter.window;
+        RAD_INFO("lever DF2S (RADIANCE_FN4_DF2=1): the drafter's window rides in the snapshot beside the linear state -- a "
+                 "prefix hit resumes the drafter at the snapshot, no draft refill; a slot without a real window takes draft "
+                 "refill for that hit (window %lld, give-back up to %lld tokens)", (long long)df2s_window_,
+                 (long long)df2_give_back(df2s_window_, cfg.max_tok));
+    }
 
     /* Lever G (fn4 sched_tail_grid; RADIANCE_SCHED_TAIL_GRID at start): said once where it starts on. */
     if (const int tg = fn4::sched_tail_grid(); tg > 0) {
@@ -3556,6 +3577,25 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve, int64_t w
             if (draft_refill_ <= 0) cap.tokens = -1;   /* no token cap: the resume rule only */
         }
         CacheHit h = pc_->lookup(r, &hit_blocks_, draft_refill_ > 0 || rcold ? &cap : nullptr);
+        /* lever DF2S: a hit resuming at a slot whose drafter window is not real (its saver's drafter cache had a hole under
+         * it): draft refill for this hit -- the lookup again under lever DF2's cap (the window before the prompt's end, the
+         * give-back 2 x window + max_tok) -- and the request's drafter cache floored at its resume point (draft_floor) */
+        s.dwin_hole = false;
+        if (df2s_window_ > 0 && h.checkpoint_slot >= 0 && h.n_linear_tokens > 0) {
+            if (!kv_->ckpt_drafter_window(h.checkpoint_slot)) {
+                HitCap c2 = cap;
+                c2.tokens = std::max<int64_t>(0, (int64_t)r.prompt.size() - df2s_window_);
+                c2.max_give_back = df2_give_back(df2s_window_, cfg_.max_tok);
+                h = pc_->lookup(r, &hit_blocks_, &c2);
+                s.dwin_hole = true;
+                ++df2s_n_[0];
+                RAD_DEBUG("admit %llu: lever DF2S: the hit's slot carries no real drafter window -- draft refill: resumes at "
+                          "%lld (%lld given back)", (unsigned long long)r.id, (long long)h.n_linear_tokens,
+                          (long long)h.given_back);
+            } else {
+                ++df2s_n_[1];
+            }
+        }
         if (rcold && h.n_attn_tokens > 0) {
             ++rc_n_[0];
             /* what the unfiltered rule would have resumed at is not known here; the rows between the hit and the
@@ -3731,6 +3771,9 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve, int64_t w
                 reuse = 0;
                 s.hit_cut = SchedReq::HitCut::Adopt;
             }
+            /* lever DF2S: the drafter cache's floor of a hit resumed without a real drafter window (none for a cold start) */
+            if (s.dwin_hole && reuse <= 0) s.dwin_hole = false;
+            if (s.dwin_hole) kv_->set_drafter_floor(r.id, reuse);
         }
 
         /* A head other prompts share (CacheHit::branch_at) that no snapshot lets this request

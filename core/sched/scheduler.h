@@ -111,6 +111,9 @@ struct SchedReq {
      * (hit_holes_draft_); drafting then waits until the window has slid past it. */
     int64_t  draft_lo = 0;
     int64_t  draft_hi = 0;
+    /* lever DF2S: this request's hit resumed at a slot whose drafter window is not real (KVManager::ckpt_drafter_window), so
+     * its drafter cache has a hole below the resume point, as under hit_holes_draft_ (draft_floor) */
+    bool     dwin_hole = false;
 
     /* The depth-0 context skip (fn4 draft_ctxskip; Scheduler::ctx_keep): positions
      * [ctx_lo, ctx_lo + ctx_kept.size()) whose context rows were kept instead of passed, each as the
@@ -1312,6 +1315,11 @@ private:
      * A hit whose nearest checkpoint below that point gives back more than two windows is kept
      * whole. */
     int64_t       draft_refill_ = 0;
+    /* lever DF2S (qwen4-df2s, 05.12.2026; RADIANCE_FN4_DF2=1 with the drafter's window in the snapshot beside linear state):
+     * the drafter's window, for a hit whose slot lacks a real one (draft refill for that hit only, lever DF2's give-back); 0
+     * otherwise. df2s_n_: [0] such hits, [1] hits that resumed with the drafter's window. */
+    int64_t       df2s_window_ = 0;
+    int64_t       df2s_n_[2] = {0, 0};
     /* A serial head with no cache of its own (rad_drafter_shared_kv). It owes no history, so
      * serial_begin gives it one row per drafting sequence and none otherwise, and its rounds stay
      * at the committed position (advance.h). False and 0 for every other drafter. */
@@ -1326,7 +1334,7 @@ private:
      * block_end records it. */
     int64_t draft_floor(const SchedReq& s, int64_t ctx_len) const {
         if (s.draft_hi != 0 || s.draft_lo != 0) return s.draft_lo;
-        return hit_holes_draft_ ? ctx_len : 0;
+        return hit_holes_draft_ || s.dwin_hole ? ctx_len : 0;
     }
 
     /* The window a sequence may draft into: the configured depth, or under the adaptive window

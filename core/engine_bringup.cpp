@@ -2418,7 +2418,7 @@ int Engine::plan() {
              * memory, and the real pool does not exist yet. */
             KVManager probe;
             host_arenas += arena_host_bytes(r->program);
-            probe.set_drafter_window_snapshot(drafter_window_snap(r->program));
+            probe.set_drafter_window_snapshot(drafter_window_snap(r->program), df2_hybrid_snap(r->program));
             if (declare_ring_windows(probe, r->program) == RAD_OK &&
                 probe.plan_groups(r->program.kv_groups, cfg_) == RAD_OK) {
                 ck_slot += probe.checkpoint_bytes();
@@ -2643,7 +2643,7 @@ int Engine::plan() {
              * its carve). */
             for (size_t i = 0; i < ranks_.size(); ++i) {
                 probes[i] = std::make_unique<KVManager>();
-                probes[i]->set_drafter_window_snapshot(drafter_window_snap(ranks_[i]->program));
+                probes[i]->set_drafter_window_snapshot(drafter_window_snap(ranks_[i]->program), df2_hybrid_snap(ranks_[i]->program));
                 if (declare_ring_windows(*probes[i], ranks_[i]->program) != RAD_OK ||
                     probes[i]->plan_groups(ranks_[i]->program.kv_groups, cfg_) != RAD_OK) {
                     kept = fmt("rank %d's KV groups did not plan", ranks_[i]->index);
@@ -4480,7 +4480,7 @@ int Engine::configure_kv() {
         auto& r = ranks_[i];
         LogRank lr(r->index);
         RAD_TRY(declare_ring_windows(r->kv, r->program));
-        r->kv.set_drafter_window_snapshot(drafter_window_snap(r->program));
+        r->kv.set_drafter_window_snapshot(drafter_window_snap(r->program), df2_hybrid_snap(r->program));
         RAD_TRY(r->kv.plan_groups(r->program.kv_groups, cfg_));
         if (i == 0) drafter_snap_ = r->kv.drafter_window_snapshot();
         const int64_t t = r->kv.paged_tokens(r->pools.kv().avail());
