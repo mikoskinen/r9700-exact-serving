@@ -281,14 +281,15 @@ int KVManager::plan_groups(const std::vector<KVGroupInfo>& groups, const Config&
     /* Then the window behind a checkpoint, after the linear state (see has_window_snapshot). A
      * trunk's window rides in the slot whether or not linear state is beside it: a hit resumes at
      * a snapshot either way, and without the window there it could not resume at all. A drafter's
-     * window rides there only on a model without linear state (set_drafter_window_snapshot). */
+     * window rides there only on a model without linear state (set_drafter_window_snapshot) -- or,
+     * lever DF2S (set_drafter_window_snapshot(on, beside_state), RADIANCE_FN4_DF2=1), beside it. */
     bool has_state = false;
     for (const auto& p : plans_) has_state = has_state || p.stateful();
     for (size_t i = 1; i < plans_.size(); ++i) {
         KVGroupPlan& p = plans_[i];
         p.drafter = groups[i].drafter;
         p.win_snap = p.kind == RAD_KV_WINDOW && p.window_blocks > 0 && !p.runtime_win &&
-                     (!groups[i].drafter || (snap_drafter_ && !has_state));
+                     (!groups[i].drafter || (snap_drafter_ && (!has_state || snap_drafter_state_)));
         if (p.win_snap && !p.zero && p.n_layers > 0)
             window_ck_bytes_ += p.window_blocks * p.bytes_per_block;
     }
@@ -440,6 +441,7 @@ void KVManager::forget() {
     seqs_.clear(); pending_.clear();
     configured_ = false;
     report_.clear();
+    ck_dwin_.clear();   /* lever DF2S: no slot's flag outlives the plan */
 }
 
 int64_t KVManager::paged_split(int64_t budget_bytes, std::vector<int64_t>* blocks) const {

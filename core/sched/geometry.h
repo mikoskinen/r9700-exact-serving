@@ -95,6 +95,8 @@ int64_t prefill_shared_tok(const Config& cfg);
  * reporting the geometry: a trunk's sliding window, no linear state, a prefix cache and an
  * interval. Bring-up asks it before the geometry is resolved (Engine::drafter_window_snap). */
 bool window_snapshots(const Program& prog, const Config& cfg);
+/* lever DF2S: the program restores linear state at a prefix hit (a recurrent / conv group) */
+bool program_linear_state(const Program& prog);
 
 /* Resolve the geometry from the declared program and the operator's budgets.
  *

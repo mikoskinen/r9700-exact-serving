@@ -5969,8 +5969,9 @@ struct RefillRun {
     int64_t n_after_first = 0;     /* n_computed after the admitting step */
     int rows = -1;                 /* drafting rows block_begin offers at the first decode step */
     SchedMetrics m;
+    std::vector<int64_t> floors;   /* lever DF2S: the drafter-cache floors the scheduler set */
 };
-RefillRun refill_run(int n_prompt, int32_t seeded, int64_t ckpt_lo = 0) {
+RefillRun refill_run(int n_prompt, int32_t seeded, int64_t ckpt_lo = 0, int64_t interval = 256) {
     Fixture f;
     f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/8192);
     f.cfg.n_spec = 7;
@@ -5988,6 +5989,7 @@ RefillRun refill_run(int n_prompt, int32_t seeded, int64_t ckpt_lo = 0) {
     f.kv.setup(f.prog.kv_groups, f.cfg.max_ctx, 4096, 64);
     f.pc.groups = { 0 };
     f.pc.ckpt_lo = ckpt_lo;
+    f.pc.interval = interval;   /* lever DF2's case: a coarser checkpoint grid (256 = the fake's default) */
     CHECK_OK(f.start());
     if (seeded > 0) { f.pc.seed(seeded); f.pc.lin = seeded; f.pc.src = 3; }
     RefillRun r;
@@ -6053,6 +6055,98 @@ TEST(a_prefix_hit_with_no_checkpoint_near_the_cap_is_kept_whole) {
     CHECK_EQ(r.m.draft_refills, (int64_t)0);
     CHECK_EQ(r.m.linear_cached_tokens, (int64_t)2048);
     CHECK_EQ(r.rows, 0);
+}
+
+TEST(lever_df2_a_hit_gives_back_two_windows_and_one_step_so_the_drafter_drafts_at_once) {
+    /* lever DF2 (qwen4-df2, 05.12.2026; RADIANCE_FN4_DF2=1 at start): checkpoints every 1024 tokens and at the 2304-token
+     * snapshot; the cap 2400 - 512 = 1888 leaves the deepest checkpoint under it at 1024, 1280 tokens below the snapshot -- more
+     * than today's 2 x 512, within the word's 2 x 512 + max_tok 512 (q4df2b-1205-a D3's long set: 4,864 > 4,096 kept the hole). */
+    unsetenv("RADIANCE_FN4_DF2");
+    const RefillRun off = refill_run(2400, 2304, 0, 1024);
+    CHECK_EQ(off.m.draft_refills, (int64_t)0);                /* unset: the whole hit stands and the drafter waits (today's) */
+    CHECK_EQ(off.m.linear_cached_tokens, (int64_t)2304);
+    CHECK_EQ(off.rows, 0);
+    setenv("RADIANCE_FN4_DF2", "1", 1);
+    const RefillRun on = refill_run(2400, 2304, 0, 1024);
+    unsetenv("RADIANCE_FN4_DF2");
+    CHECK_EQ(on.n_after_first, 1024);                         /* resumed at the checkpoint under the window */
+    CHECK_EQ(on.m.draft_refills, (int64_t)1);
+    CHECK_EQ(on.m.draft_refill_tokens, (int64_t)1280);
+    CHECK_EQ(on.m.linear_cached_tokens, (int64_t)1024);
+    CHECK_EQ(on.rows, 1);                                     /* and drafts at the first decode step */
+    /* past the word's limit the whole hit stands with the word too: no checkpoint below 2048 (1688's cap gives back 2048 > 1536) */
+    setenv("RADIANCE_FN4_DF2", "1", 1);
+    const RefillRun far = refill_run(2200, 2048, /*ckpt_lo=*/2048);
+    unsetenv("RADIANCE_FN4_DF2");
+    CHECK_EQ(far.m.draft_refills, (int64_t)0);
+    CHECK_EQ(far.m.linear_cached_tokens, (int64_t)2048);
+    CHECK_EQ(far.rows, 0);
+}
+
+/* lever DF2S (qwen4-df2s, 05.12.2026; RADIANCE_FN4_DF2=1): on a HYBRID model (linear state) the drafter's window rides in the
+ * snapshot beside the state (the engine's KVManager::set_drafter_window_snapshot(on, true)): no hit leaves a hole, nothing
+ * refills, a hit resumes whole at its snapshot and the drafter drafts at once; a hit whose slot carries no real drafter window
+ * (KVManager::ckpt_drafter_window: its saver's drafter cache had a hole there) takes draft refill for that hit -- lever DF2's
+ * give-back -- with the request's drafter cache floored at its resume point (IKVManager::set_drafter_floor). */
+static RefillRun df2s_run(int n_prompt, int32_t seeded, int64_t interval, bool slot_real) {
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/8192);
+    f.cfg.n_spec = 7;
+    f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    f.prog.drafter.window = 512;
+    KVGroupInfo w;
+    w.name = "draft";
+    w.decl.kind = RAD_KV_WINDOW;
+    w.decl.window = 512;
+    w.block_size = 16;
+    w.drafter = true;                                         /* the drafter's own group (KVGroupInfo::drafter) */
+    f.prog.kv_groups.push_back(w);
+    f.kv.setup(f.prog.kv_groups, f.cfg.max_ctx, 4096, 64);
+    f.kv.snap = { (int32_t)f.prog.kv_groups.size() - 1 };   /* the drafter's group rides in the snapshot */
+    if (!slot_real) f.kv.no_dwin = { 3 };                     /* the hit's slot (src 3) carries no real drafter window */
+    f.pc.groups = { 0 };
+    f.pc.interval = interval;
+    CHECK_OK(f.start());
+    f.pc.seed(seeded); f.pc.lin = seeded; f.pc.src = 3;
+    RefillRun r;
+    const uint64_t a = f.submit(n_prompt, 64);
+    Scheduler::BlockRow rows[4];
+    for (int st = 0; st < 40; ++st) {
+        CHECK(f.sch.step() != nullptr);
+        if (st == 0) r.n_after_first = f.sch.find(a)->n_computed;
+        f.commit_plain(11);
+        const int n = f.sch.block_begin(8, 7, 512, 99, rows, 4);
+        f.sch.block_end();
+        if (!f.sch.find(a)->output.empty()) { r.rows = n; break; }
+    }
+    r.m = f.sch.metrics();
+    r.floors = f.kv.floors;
+    return r;
+}
+
+TEST(lever_df2s_a_hybrid_hit_resumes_the_drafter_at_its_snapshot_and_a_slot_without_one_refills) {
+    setenv("RADIANCE_FN4_DF2", "1", 1);
+    const RefillRun s = df2s_run(2400, 2304, 1024, /*slot_real=*/true);
+    CHECK_EQ(s.n_after_first, 2304);                          /* whole: resumed at the snapshot, the drafter's window with it */
+    CHECK_EQ(s.m.draft_refills, (int64_t)0);
+    CHECK_EQ(s.m.linear_cached_tokens, (int64_t)2304);
+    CHECK_EQ(s.rows, 1);                                      /* drafts at the first decode step */
+    CHECK(s.floors.empty());
+    const RefillRun h = df2s_run(2400, 2304, 1024, /*slot_real=*/false);
+    CHECK_EQ(h.n_after_first, 1024);                          /* draft refill for this hit: the checkpoint under the window */
+    CHECK_EQ(h.m.draft_refills, (int64_t)1);
+    CHECK_EQ(h.m.draft_refill_tokens, (int64_t)1280);
+    CHECK_EQ(h.m.linear_cached_tokens, (int64_t)1024);
+    CHECK_EQ(h.rows, 1);                                      /* the recompute covered the window: drafts at once */
+    REQUIRE_EQ(h.floors.size(), (size_t)1);
+    CHECK_EQ(h.floors[0], (int64_t)1024);                     /* its drafter cache floored at the resume point */
+    unsetenv("RADIANCE_FN4_DF2");
+    /* the word unset: no slot flag is read (a model whose snapshot carries the drafter's window resumes whole, as today) */
+    const RefillRun u = df2s_run(2400, 2304, 1024, /*slot_real=*/false);
+    CHECK_EQ(u.n_after_first, 2304);
+    CHECK_EQ(u.m.draft_refills, (int64_t)0);
+    CHECK_EQ(u.rows, 1);
+    CHECK(u.floors.empty());
 }
 
 /* A Gemma-like model: a full-attention trunk with a sliding window and no linear state, so a hit

@@ -2324,6 +2324,11 @@ int Engine::save_checkpoints() {
                             (unsigned long long)e.seq, (int)(e.ctx_len + e.ckpt_tok + 1));
                     return RAD_E_STATE;
                 }
+                /* lever DF2S: whether the drafter's window this slot carries is real -- its saver's drafter cache holds the
+                 * whole window behind the position (a sequence resumed from a slot without one has a floor above it) */
+                if (ranks_[0]->kv.drafter_window_ck_bytes() > 0)
+                    ranks_[0]->kv.set_ckpt_drafter_window(
+                        e.ckpt_slot, ranks_[0]->kv.drafter_window_valid(e.seq, e.ctx_len + e.ckpt_tok + 1));
                 /* Lever TI (ds41-pf2, fn4 sched_tail_inner): a snapshot at a row inside the entry (lever G's fine tail
                  * taken inside the prompt's last chunk). Its window rows are held through the chunk (above); a CONV
                  * window is the chunk end's after the save, so it is patched with the plugin's mapped ids of the rows

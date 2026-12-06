@@ -256,7 +256,12 @@ public:
      * the trunk step and the snapshot is saved after that (a block drafter on the card's driver);
      * a snapshot taken before would hold the window without the step's rows. Kept across
      * forget(). */
-    void    set_drafter_window_snapshot(bool on) { snap_drafter_ = on; }
+    void    set_drafter_window_snapshot(bool on) { snap_drafter_ = on; snap_drafter_state_ = false; }
+    /* lever DF2S (qwen4-df2s, 05.12.2026; the engine sets it under RADIANCE_FN4_DF2=1 on a model WITH linear state, a block
+     * drafter with a window): the drafter's WINDOW group rides in the snapshot BESIDE the linear state (the slot: the state,
+     * then the window section), saved behind the drafter's context pass as on a model without linear state. A prefix hit then
+     * resumes the drafter at the snapshot with no draft refill. `beside_state` false = set_drafter_window_snapshot(on). */
+    void    set_drafter_window_snapshot(bool on, bool beside_state) { snap_drafter_ = on; snap_drafter_state_ = on && beside_state; }
     /* Some drafter group rides in the window snapshot (after plan_groups). */
     bool    drafter_window_snapshot() const {
         for (const auto& p : plans_) if (p.win_snap && p.drafter) return true;
@@ -610,6 +615,35 @@ public:
      * layers from zero. `checkpoint_bytes()` is this rank's shard. */
     void    set_checkpoint_store(HostArena* store, int64_t rank_off);
     int64_t checkpoint_bytes() const { return checkpoint_bytes_; }
+    /* lever DF2S: the drafter's window bytes in every slot (0 where no drafter group rides in the snapshot) */
+    int64_t drafter_window_ck_bytes() const {
+        int64_t b = 0;
+        for (const auto& p : plans_) if (p.win_snap && p.drafter && !p.zero && p.n_layers > 0) b += p.window_blocks * p.bytes_per_block;
+        return b;
+    }
+    /* lever DF2S: whether checkpoint slot `slot`'s drafter window is the drafter's real K and V behind the snapshot's position
+     * (set by the engine at each save: its saver's drafter cache held the whole window there). A slot saved by a sequence whose
+     * drafter cache had a hole under the window (its own hit resumed from a slot without one) is not: a hit resuming there takes
+     * draft refill instead. True where no drafter window rides in the snapshot (nothing to say) and for a slot never saved here. */
+    void set_ckpt_drafter_window(int32_t slot, bool ok) {
+        if (slot < 0) return;
+        if ((size_t)slot >= ck_dwin_.size()) ck_dwin_.resize((size_t)slot + 1, 1);
+        ck_dwin_[(size_t)slot] = ok ? 1 : 0;
+    }
+    bool ckpt_drafter_window(int32_t slot) const {
+        return slot < 0 || (size_t)slot >= ck_dwin_.size() || ck_dwin_[(size_t)slot] != 0;
+    }
+    /* lever DF2S: a sequence's drafter-cache floor -- the position from which its drafter group holds real K and V (0: from the
+     * start; a hit resumed from a slot without the drafter's window sets its resume point). drafter_window_valid: the window
+     * a snapshot at `pos` carries lies wholly at or above it. */
+    void set_drafter_floor(uint64_t seq, int64_t pos) { if (Seq* x = find(seq)) x->dwin_floor = pos > 0 ? pos : 0; }
+    bool drafter_window_valid(uint64_t seq, int64_t pos) const {
+        const Seq* x = find(seq);
+        if (!x || x->dwin_floor <= 0) return true;
+        for (const auto& p : plans_)
+            if (p.win_snap && p.drafter && p.block_size > 0 && window_lo(p, pos) * p.block_size < x->dwin_floor) return false;
+        return true;
+    }
     int64_t checkpoint_slots() const { return ck_store_ ? ck_store_->capacity() : 0; }
     int64_t free_checkpoint_slots() const { return ck_store_ ? ck_store_->free_slots() : 0; }
     /* IDEAS lever SDT: the whole store (every rank's shard a slot), for the disk tier's copies */
@@ -723,6 +757,8 @@ private:
          * kept_whole the tokens they covered */
         bool     kept = false;
         int64_t  kept_whole = 0;
+        /* lever DF2S: the drafter-cache floor (set_drafter_floor) */
+        int64_t  dwin_floor = 0;
     };
 
     int  grab_block(int32_t g, int32_t* out);
@@ -792,6 +828,8 @@ private:
     int64_t   max_tok_ = 0;      /* --max-num-batched-tokens; the buffer floor is one of these */
     int64_t   win_steps_ = 1;    /* tp8 prefill P0: window_steps(cfg) */
     bool    snap_drafter_ = false;   /* set_drafter_window_snapshot */
+    bool    snap_drafter_state_ = false;   /* lever DF2S: the drafter's window beside linear state */
+    std::vector<uint8_t> ck_dwin_;   /* lever DF2S: per checkpoint slot, its drafter window is real (ckpt_drafter_window) */
     /* plan_groups() computes these; carve() spends against them and ceiling() reports on them. */
     int64_t   fixed_ = 0;      /* the non-negotiable floor: states, conv slots, padding */
     int64_t   ckpts_ = 0;      /* --checkpoint-slots, kept for the warning on a model with none */

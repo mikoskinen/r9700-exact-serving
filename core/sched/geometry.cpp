@@ -70,6 +70,12 @@ static void restored_state(const Program& prog, bool* linear, bool* window) {
     }
 }
 
+bool program_linear_state(const Program& prog) {
+    bool linear = false, window = false;
+    restored_state(prog, &linear, &window);
+    return linear;
+}
+
 bool window_snapshots(const Program& prog, const Config& cfg) {
     bool linear = false, window = false;
     restored_state(prog, &linear, &window);

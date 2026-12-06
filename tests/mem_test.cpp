@@ -2136,8 +2136,27 @@ TEST(kv_window_snapshot_only_where_a_hit_resumes_from_it) {
         CHECK_OK(kv.configure(g, cfg, p.kv()));
         CHECK(!kv.has_window_snapshot());
         CHECK(!kv.drafter_window_snapshot());
+        CHECK_EQ(kv.drafter_window_ck_bytes(), 0ll);
+    }
+    {   /* lever DF2S (set_drafter_window_snapshot(on, beside_state), the engine's under RADIANCE_FN4_DF2=1): beside linear
+         * state the drafter's window rides in the slot after the state */
+        std::vector<KVGroupInfo> g = hybrid_groups();
+        w.drafter = true;
+        g.push_back(w);
+        Pools p;
+        CHECK_OK(configure_pools(p, cfg));
+        KVManager kv;
+        kv.set_drafter_window_snapshot(true, true);
+        CHECK_OK(kv.configure(g, cfg, p.kv()));
+        CHECK(kv.has_window_snapshot());
+        CHECK(kv.drafter_window_snapshot());
+        const KVGroupPlan* d = kv.plan((int32_t)g.size() - 1);
+        REQUIRE(d && d->win_snap && d->drafter);
+        CHECK_EQ(kv.checkpoint_bytes(), 16384ll + d->window_blocks * d->bytes_per_block);
+        CHECK_EQ(kv.drafter_window_ck_bytes(), d->window_blocks * d->bytes_per_block);
     }
 }
+
 
 TEST(window_prefix_tail_edit_resumes_at_an_earlier_interval_snapshot) {
     Fixture f;
@@ -10604,4 +10623,81 @@ TEST(qwen_pce_pcm_host_cost_at_agentx_depth) {
                         "%lld entries\n", (long long)F.pc.block_size(), memo ? "on" : "off", lk / n, pub / n,
                         (long long)F.pc.size());
         }
+}
+
+/* lever DF2S (qwen4-df2s, 05.12.2026): a hybrid model's slot carries the linear state, then the drafter's window, and a hit's
+ * restore puts both back byte for byte into a fresh sequence whose drafter group is seeded at the window's floor -- the
+ * resumed drafter cache is the saver's at the snapshot's position (a cold run of the same prefix leaves those bytes).
+ * CONTROL: a slot saved one block lower (another position's window) restores other bytes. And the slot flag / drafter floor:
+ * a saver whose drafter cache has a hole under the window carries no real one. */
+TEST(lever_df2s_a_hybrid_slot_carries_the_drafters_window_beside_the_state_byte_for_byte) {
+    if (!host_backend_or_skip("the drafter window round trip")) return;
+    Fixture f;
+    f.cfg.n_spec = 3;
+    f.cfg.checkpoint_slots = 4;
+    std::vector<KVGroupInfo> g = hybrid_groups();
+    KVGroupInfo w = paged_group("draft", RAD_KV_WINDOW, 1, 16, { 6, 7 }, 64);
+    w.drafter = true;
+    g.push_back(w);
+    const int32_t GD = (int32_t)g.size() - 1;
+    f.kv.set_drafter_window_snapshot(true, true);
+    REQUIRE_EQ(f.build_groups(g), RAD_OK);
+    const KVGroupPlan* d = f.kv.plan(GD);
+    REQUIRE(d && d->win_snap && d->drafter && d->base);
+    const int64_t lb = d->layer_bytes_per_block();
+    auto page = [&](int32_t b, int64_t l) { return (unsigned char*)d->base + l * d->layer_stride() + (int64_t)b * lb; };
+    CHECK_OK(f.kv.add_sequence(1));
+    CHECK_OK(f.kv.ensure(1, 256));                            /* a prompt of 256 in one chunk */
+    fill_states(f.kv, 0);
+    for (int32_t b : f.kv.block_table(1, GD))                 /* the drafter's K / V: a pattern a (block, layer, byte) */
+        for (int64_t l = 0; l < d->n_layers; ++l)
+            for (int64_t i = 0; i < lb; ++i) page(b, l)[i] = (unsigned char)(b * 31 + l * 7 + i * 3 + 1);
+    const std::vector<int32_t> a = slots_of(f.kv, 1);
+    std::vector<int32_t> w1, w0;
+    REQUIRE(f.kv.window_rows(1, 192, &w1));                   /* the window behind 192: blocks 8..11 */
+    REQUIRE(f.kv.window_rows(1, 176, &w0));                   /* the control's: one block lower */
+    int32_t ck = -1, ck0 = -1;
+    REQUIRE_EQ(f.kv.alloc_checkpoint(&ck), RAD_OK);
+    REQUIRE_EQ(f.kv.alloc_checkpoint(&ck0), RAD_OK);
+    RadStream st = nullptr;
+    REQUIRE_EQ(rad_stream_create(&st, 0), RAD_OK);
+    CHECK_OK(f.kv.checkpoint_save(a.data(), (int)a.size(), ck, st, &w1));
+    CHECK_OK(f.kv.checkpoint_save(a.data(), (int)a.size(), ck0, st, &w0));
+    CHECK_OK(rad_stream_sync(st));
+    /* the resumed sequence: seeded at the floor behind 192, its state slot, then the restore */
+    auto resumed = [&](int32_t slot, uint64_t id) -> int64_t {
+        CHECK_OK(f.kv.add_sequence(id));
+        CHECK_OK(f.kv.seed_window(id, 192));
+        CHECK_OK(f.kv.ensure(id, 208, 192));
+        const std::vector<int32_t> b = slots_of(f.kv, id);
+        fill_states(f.kv, 0);                                 /* every slot its own pattern (copy 1 stays the restored one's) */
+        std::vector<int32_t> w2;
+        if (!f.kv.window_rows(id, 192, &w2)) { CHECK(false); return (int64_t)-1; }
+        for (int32_t x : w2)                                  /* the seeded pages hold other bytes first */
+            if (x >= 0) for (int64_t l = 0; l < d->n_layers; ++l) std::memset(page(x, l), 0xA5, (size_t)lb);
+        CHECK_OK(f.kv.checkpoint_restore(b.data(), (int)b.size(), slot, st, &w2));
+        CHECK_OK(rad_stream_sync(st));
+        CHECK_EQ(states_wrong(f.kv, 0, b, a), 0ll);           /* the linear state: the saver's copy 0 */
+        int64_t wrong = 0;
+        for (size_t j = 0; j < w1.size(); ++j) {
+            if (w1[j] < 0) continue;
+            for (int64_t l = 0; l < d->n_layers; ++l)
+                wrong += std::memcmp(page(w2[j], l), page(w1[j], l), (size_t)lb) != 0;
+        }
+        return wrong;
+    };
+    CHECK_EQ(resumed(ck, 2), 0ll);                            /* every page of the drafter's window: the saver's bytes */
+    CHECK(resumed(ck0, 3) > 0);                               /* CONTROL: another position's window differs */
+    /* the slot flag and the drafter floor */
+    CHECK(f.kv.drafter_window_valid(1, 192));                 /* a cold sequence's window is real */
+    f.kv.set_drafter_floor(2, 192);                           /* resumed from a slot without a real window at 192 */
+    CHECK(!f.kv.drafter_window_valid(2, 240));                /* its window at 240 reaches back to 176 < 192 */
+    CHECK(f.kv.drafter_window_valid(2, 256));                 /* at 256 it starts at 192 */
+    f.kv.set_ckpt_drafter_window(ck, f.kv.drafter_window_valid(2, 240));
+    CHECK(!f.kv.ckpt_drafter_window(ck));
+    f.kv.set_ckpt_drafter_window(ck, true);
+    CHECK(f.kv.ckpt_drafter_window(ck));
+    CHECK(f.kv.ckpt_drafter_window(99));                      /* a slot never saved here: nothing to say */
+    rad_stream_destroy(st);
+    for (uint64_t id : { 1, 2, 3 }) f.kv.free_sequence(id);
 }
