@@ -83,7 +83,7 @@ DeepSeek V4.1 Flash MXFP4 AgentX, 32 sessions:
 | Time between output tokens p50 | 53.3 ms |
 | Prompt tokens read from the prefix cache | 95.08 % |
 | Prompt / output tokens a request, mean | 103,935 / 651 |
-| KV cache | 12,582,912 tokens |
+| KV cache | 15,309,824 tokens |
 
 The AgentX runs use forced acceptance: the server sets the draft acceptance to the AgentX curve. The served
 form and the decode rows use the drafter's own acceptance.
