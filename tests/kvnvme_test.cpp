@@ -79,10 +79,12 @@ struct Aligned {
 };
 
 /* Source buffers for write_async, in flight at once. The store requires a source to stay unchanged
- * until done(); a buffer goes back into the rotation only after the writes that read it completed. */
+ * until done(); a buffer goes back into the rotation only after the writes that read it completed.
+ * A drain here consumes completions exactly as the case's own drain does, so it counts them too. */
 struct SrcPool {
     std::vector<Aligned*> bufs;
     size_t next = 0;
+    int64_t drained = 0;
     SrcPool(int64_t block, size_t depth) {
         for (size_t i = 0; i < depth; ++i) {
             Aligned* a = new Aligned(block);
@@ -100,7 +102,7 @@ struct SrcPool {
         if (++next == bufs.size()) {
             next = 0;
             s.flush();
-            for (const KVNvmeStore::Done& d : s.done()) CHECK(d.ok);
+            for (const KVNvmeStore::Done& d : s.done()) { CHECK(d.ok); ++drained; }
         }
         return a->p;
     }
@@ -150,7 +152,7 @@ TEST(open_refuses_an_impossible_geometry) {
     note_transport(s, path);
 
     /* The ring is handed out in order from a fresh store. */
-    uint64_t ev = 0;
+    uint64_t ev = KVNvmeStore::kNoneTag;
     CHECK_EQ(s.claim(3, &ev), int32_t{0});
     CHECK_EQ(ev, KVNvmeStore::kNoneTag);
     CHECK_EQ(s.claim(4, &ev), int32_t{1});
@@ -172,20 +174,20 @@ TEST(a_4096_block_ring_reads_every_tag_back_byte_exact) {
     REQUIRE(row && want);
     std::vector<int32_t> ext((size_t)n, -1);
 
-    int64_t completed = 0;
     for (int64_t t = 0; t < n; ++t) {
         uint8_t* p = src.take(s);
         REQUIRE(p != nullptr);
         fill_block(p, kBlock, (uint64_t)t);
-        uint64_t ev = 0;
+        uint64_t ev = KVNvmeStore::kNoneTag;
         ext[(size_t)t] = s.claim((uint64_t)t, &ev);
         REQUIRE(ext[(size_t)t] >= 0);
         CHECK_EQ(ev, KVNvmeStore::kNoneTag);   /* a ring as deep as the id space never evicts */
         s.write_async(ext[(size_t)t], (uint64_t)t, p);
     }
+    int64_t completed = src.drained;
     s.flush();
     for (const KVNvmeStore::Done& d : s.done()) { CHECK(d.ok); ++completed; }
-    /* 15 drains inside the pool plus this one: every write, exactly once. */
+    /* Every write is reported exactly once: the pool's drains and this one together. */
     CHECK_EQ(completed, n);
     CHECK_EQ(s.writes.load(), n);
     CHECK_EQ(s.stale_write.load(), int64_t{0});
@@ -223,10 +225,11 @@ TEST(eviction_overwrites_the_oldest_claim) {
         uint8_t* p = src.take(s);
         REQUIRE(p != nullptr);
         fill_block(p, 4096, (uint64_t)t);
-        uint64_t ev = 0;
+        uint64_t ev = KVNvmeStore::kNoneTag;
         const int32_t ext = s.claim((uint64_t)t, &ev);
         REQUIRE(ext >= 0);
-        /* Claim order is the ring's order: once the ring is full, tag t evicts tag t - ring. */
+        /* The ring's order is the order writes completed, which here is claim order: once the ring
+         * is full, tag t evicts tag t - ring. */
         if (t >= ring) CHECK_EQ(ev, (uint64_t)(t - ring));
         else           CHECK_EQ(ev, KVNvmeStore::kNoneTag);
         s.write_async(ext, (uint64_t)t, p);
@@ -258,8 +261,8 @@ TEST(eviction_overwrites_the_oldest_claim) {
     /* release() returns extents, and the free list serves the next claim. */
     for (int64_t t = tags - ring; t < tags; ++t) s.release(s.extent_of((uint64_t)t), (uint64_t)t);
     CHECK_EQ(s.free_extents(), ring);
-    uint64_t ev = 0;
-    CHECK(s.claim(1000, &ev) >= 0);
+    uint64_t ev = KVNvmeStore::kNoneTag;
+    CHECK(s.claim(100, &ev) >= 0);   /* a tag inside the 256-id space */
     CHECK_EQ(ev, KVNvmeStore::kNoneTag);
 }
 
@@ -276,7 +279,7 @@ TEST(crc_rejects_a_poisoned_extent) {
         uint8_t* p = src.take(s);
         REQUIRE(p != nullptr);
         fill_block(p, 4096, (uint64_t)t);
-        uint64_t ev = 0;
+        uint64_t ev = KVNvmeStore::kNoneTag;
         const int32_t ext = s.claim((uint64_t)t, &ev);
         REQUIRE(ext == (int32_t)t);
         s.write_async(ext, (uint64_t)t, p);
@@ -327,7 +330,7 @@ TEST(a_foreign_generation_is_refused) {
             uint8_t* p = src.take(s);
             REQUIRE(p != nullptr);
             fill_block(p, 4096, (uint64_t)t);
-            uint64_t ev = 0;
+            uint64_t ev = KVNvmeStore::kNoneTag;
             old_ext[(size_t)t] = s.claim((uint64_t)t, &ev);
             REQUIRE(old_ext[(size_t)t] == (int32_t)t);
             s.write_async(old_ext[(size_t)t], (uint64_t)t, p);
@@ -352,7 +355,7 @@ TEST(a_foreign_generation_is_refused) {
         uint8_t* p = src.take(s);
         REQUIRE(p != nullptr);
         fill_block(p, 4096, (uint64_t)t);
-        uint64_t ev = 0;
+        uint64_t ev = KVNvmeStore::kNoneTag;
         const int32_t ext = s.claim((uint64_t)t, &ev);
         REQUIRE(ext >= 0);
         CHECK_EQ(ext, (int32_t)(t - 100));   /* extent 0 again: the old run's first block's slot */
@@ -391,7 +394,7 @@ TEST(generation_plus_one_truncates) {
             uint8_t* p = src.take(s);
             REQUIRE(p != nullptr);
             fill_block(p, 4096, (uint64_t)t);
-            uint64_t ev = 0;
+            uint64_t ev = KVNvmeStore::kNoneTag;
             const int32_t ext = s.claim((uint64_t)t, &ev);
             REQUIRE(ext == (int32_t)t);
             s.write_async(ext, (uint64_t)t, p);
@@ -418,7 +421,7 @@ TEST(generation_plus_one_truncates) {
     }
     CHECK_EQ(s.free_extents(), int64_t{16});
     /* The ring is usable again from the same geometry. */
-    uint64_t ev = 0;
+    uint64_t ev = KVNvmeStore::kNoneTag;
     const int32_t ext = s.claim(5, &ev);
     REQUIRE(ext == 0);
     fill_block(want.p, 4096, 5);
@@ -435,15 +438,17 @@ TEST(unaligned_transfers_stay_zero) {
     KVNvmeStore s;
     const std::string path = radtest::tmp_path("align");
     REQUIRE_EQ(open_store(s, path, 16 * 4096, 4096, 16, 1), RAD_OK);
-    SrcPool src(4096, 8);
-    Aligned row(4096 + 64), want(4096);   /* +64: the misaligned read starts one byte in */
+    /* The sources and the model hold one extra page: a write from offset 3 of a block reads the
+     * payload that starts there, so the model is the bytes at the same offset. */
+    SrcPool src(4096 + 16, 8);
+    Aligned row(4096 + 64), want(4096 + 16);
     REQUIRE(!src.bufs.empty());
     REQUIRE(row && want);
     for (int64_t t = 0; t < 16; ++t) {
         uint8_t* p = src.take(s);
         REQUIRE(p != nullptr);
-        fill_block(p, 4096, (uint64_t)t);
-        uint64_t ev = 0;
+        fill_block(p, 4096 + 16, (uint64_t)t);
+        uint64_t ev = KVNvmeStore::kNoneTag;
         const int32_t ext = s.claim((uint64_t)t, &ev);
         REQUIRE(ext == (int32_t)t);
         /* A misaligned source: the store copies the payload into its aligned staging buffer, so the
@@ -456,11 +461,11 @@ TEST(unaligned_transfers_stay_zero) {
     /* A misaligned destination: the read stages and copies out (the bounce path) ... */
     int64_t bounced_ok = 0;
     for (int64_t t = 0; t < 16; ++t) {
-        fill_block(want.p, 4096, (uint64_t)t);
+        fill_block(want.p, 4096 + 16, (uint64_t)t);   /* the same bytes the write took from p + 3 */
         int64_t bytes = 4096;
         const int rc = s.read((int32_t)t, (uint64_t)t, row.p + 1, &bytes);
         CHECK_EQ(bytes, rc == RAD_OK ? int64_t{4096} : int64_t{0});
-        if (rc == RAD_OK && std::memcmp(row.p + 1, want.p, 4096) == 0) ++bounced_ok;
+        if (rc == RAD_OK && std::memcmp(row.p + 1, want.p + 3, 4096) == 0) ++bounced_ok;
     }
     CHECK_EQ(bounced_ok, 16);
     CHECK_EQ(s.bounced.load(), int64_t{16});
@@ -504,6 +509,14 @@ TEST(twin_model_differential_1e5_ops) {
     std::thread writer([&] {
         uint64_t rng = 0x5EEDF00Dull;
         int64_t turn = 0;
+        /* The owner's drain: a completion is what makes an extent resident, and only a resident
+         * extent can be evicted -- so the engine drains at every step, and this writer every eighth
+         * op and after a claim that came back with nothing to evict. */
+        auto drain = [&] {
+            s.flush();
+            for (const KVNvmeStore::Done& d : s.done())
+                if (d.ok) where[(size_t)d.tag].store(d.ext);
+        };
         for (int64_t op = 0; op < kWriterOps; ++op) {
             rng = mix(rng);
             if ((op & 15) == 15) {   /* a release now and then */
@@ -515,12 +528,13 @@ TEST(twin_model_differential_1e5_ops) {
                 }
                 releases.fetch_add(1);
                 ops.fetch_add(1);
+                if ((op & 7) == 7) drain();
                 continue;
             }
             /* A rotation, so nearly every claim takes a free or an evicted extent (the ring is far
              * smaller than the id space). */
             const uint64_t tag = (uint64_t)(turn++ % kIds);
-            uint64_t ev = 0;
+            uint64_t ev = KVNvmeStore::kNoneTag;
             const int32_t ext = s.claim(tag, &ev);
             ops.fetch_add(1);
             claims.fetch_add(1);
@@ -528,15 +542,10 @@ TEST(twin_model_differential_1e5_ops) {
                 evictions.fetch_add(1);
                 where[(size_t)ev].store(-1);
             }
-            if (ext < 0) { s.flush(); continue; }   /* every extent writing: let the writer catch up */
-            s.write_async(ext, tag, model.data() + (size_t)tag * kSmall);
-            if ((op & 7) == 7)
-                for (const KVNvmeStore::Done& d : s.done())
-                    if (d.ok) where[(size_t)d.tag].store(d.ext);
+            if (ext >= 0) s.write_async(ext, tag, model.data() + (size_t)tag * kSmall);
+            if ((op & 7) == 7 || ext < 0) drain();
         }
-        s.flush();
-        for (const KVNvmeStore::Done& d : s.done())
-            if (d.ok) where[(size_t)d.tag].store(d.ext);
+        drain();
     });
 
     std::vector<std::thread> readers;
@@ -636,7 +645,7 @@ TEST(perf_read_bandwidth_and_latency) {
         uint8_t* p = src.take(s);
         REQUIRE(p != nullptr);
         fill_block(p, kBlock, (uint64_t)t);
-        uint64_t ev = 0;
+        uint64_t ev = KVNvmeStore::kNoneTag;
         const int32_t ext = s.claim((uint64_t)t, &ev);
         REQUIRE(ext == (int32_t)t);
         s.write_async(ext, (uint64_t)t, p);

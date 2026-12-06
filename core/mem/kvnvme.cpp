@@ -66,7 +66,7 @@ int KVNvmeStore::open(const std::string& path, int64_t cap_bytes, int64_t block_
     free_.clear();
     free_.reserve((size_t)n_ext);
     for (int64_t i = n_ext - 1; i >= 0; --i) free_.push_back((int32_t)i);
-    claimed_.clear();
+    ready_.clear();
     {
         std::lock_guard<std::mutex> lk(mu_);
         q_.clear();
@@ -102,7 +102,7 @@ void KVNvmeStore::close() {
         ext_.clear();
         index_.clear();
         free_.clear();
-        claimed_.clear();
+        ready_.clear();
         q_.clear();
         done_.clear();
         busy_ = 0;
@@ -162,11 +162,12 @@ int32_t KVNvmeStore::claim(uint64_t tag, uint64_t* evicted_tag) {
         pick = free_.back();
         free_.pop_back();
     } else {
-        /* The ring's oldest claim that is still resident. Entries whose extent was freed or re-claimed
-         * since are skipped by the seq test. */
-        while (!claimed_.empty()) {
-            const std::pair<int32_t, uint64_t> front = claimed_.front();
-            claimed_.pop_front();
+        /* The ring's oldest RESIDENT extent: the front of the completion log. An entry whose extent has
+         * been released or re-claimed since (its seq moved) is dropped here; the extent's new claim
+         * puts it back in the log when that write completes. */
+        while (!ready_.empty()) {
+            const std::pair<int32_t, uint64_t> front = ready_.front();
+            ready_.pop_front();
             Ext& x = ext_[(size_t)front.first];
             if (x.state != 2 || x.seq != front.second) continue;
             if (evicted_tag) *evicted_tag = x.tag;
@@ -177,7 +178,7 @@ int32_t KVNvmeStore::claim(uint64_t tag, uint64_t* evicted_tag) {
             pick = front.first;
             break;
         }
-        if (pick < 0) return -1;   /* every extent is being written */
+        if (pick < 0) return -1;   /* nothing resident and nothing in flight: every extent is being written */
     }
 
     Ext& e = ext_[(size_t)pick];
@@ -189,17 +190,16 @@ int32_t KVNvmeStore::claim(uint64_t tag, uint64_t* evicted_tag) {
     ie.generation = generation_;
     ie.incarnation = ++incarnation_;
     ie.crc = 0;
-    claimed_.push_back({pick, e.seq});
-    /* The claim log only ever needs the ring's live positions; a rewritten block's stale entry is
-     * dropped here rather than kept until an eviction walks past it, so a long-lived store cannot
-     * grow it without bound. Order is claim order either way. */
-    if (claimed_.size() > (size_t)(2 * extents_)) {
+    /* The completion log only ever needs the ring's resident positions; a released or rewritten
+     * extent's stale entry is dropped here rather than kept until an eviction walks past it, so a
+     * long-lived store cannot grow it without bound. Order is completion order either way. */
+    if (ready_.size() > (size_t)(2 * extents_)) {
         std::deque<std::pair<int32_t, uint64_t>> keep;
-        for (const std::pair<int32_t, uint64_t>& p : claimed_) {
+        for (const std::pair<int32_t, uint64_t>& p : ready_) {
             const Ext& x = ext_[(size_t)p.first];
-            if (x.state != 0 && x.seq == p.second) keep.push_back(p);
+            if (x.state == 2 && x.seq == p.second) keep.push_back(p);
         }
-        claimed_.swap(keep);
+        ready_.swap(keep);
     }
     return pick;
 }
@@ -278,6 +278,9 @@ std::vector<KVNvmeStore::Done> KVNvmeStore::done() {
                 e.state = 2;
                 ie->state = 2;
                 ie->crc = c.crc;
+                /* Resident from now on: it joins the ring's eviction order (completion order, which
+                 * for the one writer thread is claim order). */
+                ready_.push_back({c.ext, c.seq});
                 writes.fetch_add(1, std::memory_order_relaxed);
             } else {
                 e = Ext{};

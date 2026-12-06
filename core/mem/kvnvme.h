@@ -109,11 +109,13 @@ public:
     /* Whether the open actually got O_DIRECT (false only under allow_buffered). */
     bool     direct() const;
 
-    /* The extent the next write of `tag` takes: a free one, else the oldest claimed resident one
-     * (its tag is returned in *evicted_tag so the owner drops that block's index and row; kNoneTag =
-     * none -- not 0, which is a valid block id). -1 when every extent is being written, or `tag` is
-     * outside the id space. A tag that already has an extent gives the old one up: a resident one
-     * returns to the free list, a writing one keeps its claim and its completion is dropped. */
+    /* The extent the next write of `tag` takes: a free one, else the oldest RESIDENT one -- the ring's
+     * order is the order writes completed, which for the one writer thread is claim order (its tag is
+     * returned in *evicted_tag so the owner drops that block's index and row; kNoneTag = none -- not
+     * 0, which is a valid block id). -1 when nothing is free and nothing resident yet (every extent is
+     * being written: only done() makes one evictable), or `tag` is outside the id space. A tag that
+     * already has an extent gives the old one up: a resident one returns to the free list, a writing
+     * one keeps its claim and its completion is dropped. */
     static constexpr uint64_t kNoneTag = UINT64_MAX;
     int32_t claim(uint64_t tag, uint64_t* evicted_tag);
     /* Queue the copy of `src` (block_bytes, readable until done() reports it) into extent `ext` for
@@ -192,7 +194,7 @@ private:
     std::vector<Ext>   ext_;
     std::vector<Entry> index_;
     std::vector<int32_t> free_;     /* a stack: the next free extent */
-    std::deque<std::pair<int32_t, uint64_t>> claimed_;  /* (extent, seq) in claim order */
+    std::deque<std::pair<int32_t, uint64_t>> ready_;   /* (extent, seq) resident, in completion order: the eviction ring */
 
     mutable std::mutex      mu_;
     std::condition_variable cv_, cv_idle_;
