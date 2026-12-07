@@ -156,6 +156,14 @@ word). The tail keeps the pipe's ride/arm/event protocol; unsplit fills byte for
 CHAIN 7 IN FLIGHT (22:08): g7-mir (must stay 7/7) -> g7-nm32 (NOMIRROR 5x1M identity + 1M cold,
 stage trace). Out: runs/g7-mir.out, runs/g7-nm32.out; log logs/gatec-chain7.log.
 
+## CHAIN 7: THE 1M COLD RUNS (07.12. 22:28, core 11d3c003)
+g7-mir: SMOKE 7/7 rc 0. g7-nm32: THE 1M COLD COMPLETED (no wedge): `COLDGATE ttft 640.471 s /
+COLDSERVED ttft 241.114 s (decode 159.78 / 131.06 tok/s)`, gate text served True (first differing
+char -1), c1 served True (ttft 3.865 s, cached 1,038,336), QNP-shard audit 4 ranks 17,713 launches
+0 rows differ, ENGAGE U green. The ride was the last circularity: split batches now start with no
+mark and complete on their own DMA word. Remaining: the cell's c4 phase and then the chain's D
+(64 GiB + AgentX c32), C (32 GiB + AgentX c32), E (pool) on core 11d3c003, for the full table.
+
 ## ONE open item
 Fix e3601863's host-spin wait in `arm_and_submit` (mechanism above), rerun the mirror fast cell, the
 NOMIRROR d1 cell, then the gate C chain (cells i–vi); F1/F2/F3 only after.
