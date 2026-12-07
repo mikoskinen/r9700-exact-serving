@@ -36,6 +36,14 @@
   its pipe handover/timed path could still wedge), 7a6afd4f's row merge (rows mode), 1de8a2af's
   deferred frees (NOMIRROR-gated), 42330eb1's is_final hook (rows mode), 70c392ad/4f097f07 (BLKDBG).
 
+## IN FLIGHT (07.12. 17:5x)
+Bisect arm 1 (midpoint): core built from /tmp/s5-4f09 (worktree at **4f097f07**) in container b4f09
+(`ninja bin/radiance` -> strip -> `bld-core-qnvme/radiance.stripped`, md5 printed in /tmp/b4f09.out).
+Cell: `bash gatec-bisect.sh <core> <md5> b-4f097f07` (mirror fast cell). PASS -> wedge in
+{798f90de, 42330eb1}; WEDGE -> in {1de8a2af, 70c392ad, 7a6afd4f, e3601863}. Then the next midpoint.
+Prime suspect if the later half: e3601863's mark/event protocol vs the AR kernel's signalling
+(read arm_and_submit's wait order against the AR launch); earlier half: 7a6afd4f, then 70c392ad/1de8a2af.
+
 ## ONE open item
 The AR wedge's code cause: bisect 430806f3 (PASS) .. 78d00e08 (WEDGE) by commit at the mirror fast
 cell. The fn4 lead is dead (corrected above). Build a core per commit, run one arm each; the
