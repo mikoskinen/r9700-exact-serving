@@ -393,3 +393,5 @@ TEST(pinned_rows_are_never_evicted) {
     CHECK_EQ(f.tier.row_map()[0], -1);
     CHECK_EQ(f.tier.row_map()[2], 0);
 }
+
+RAD_TEST_MAIN()
