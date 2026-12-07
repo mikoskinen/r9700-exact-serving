@@ -120,6 +120,7 @@ struct KVNvmeRow {
     uint8_t pinned = 0;        /* the caller's: never evicted by choose_victim() */
     uint64_t lru = 0;          /* the last use, for the victim choice */
     uint8_t kind = 0;          /* KVRowKind: the policy's class (S3); Free when no block */
+    uint64_t res_epoch = 0;    /* S6: the reservation that last named this row (a re-reservation re-arms) */
 };
 
 class KVNvmeTier {
@@ -516,6 +517,11 @@ private:
     std::vector<uint32_t> hot_mark_;   /* by block: the epoch that last named it (a step dedupes) */
     std::vector<int32_t>  hot_ids_;    /* the step's hot set, in pin order (sink, local, selection) */
     std::vector<int32_t>  retiring_;   /* rows lowered since the last per-commit call: free at this one */
+    /* S6: frees that landed on a RESERVED row (an ahead-issued step's plan, whose store has not run
+     * yet). Applied one commit later, after the recorded step has read the row (this file's
+     * forget_block); a re-reservation in between (res_epoch) cancels the free. */
+    std::vector<std::pair<int32_t, uint64_t>> defer_apply_, defer_next_;
+    uint64_t              reserve_epoch_ = 0;
 
     mutable std::mutex mu_;
     std::vector<KVNvmeRow> row_;      /* by row */

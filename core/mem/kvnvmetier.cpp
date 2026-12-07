@@ -346,17 +346,25 @@ int KVNvmeTier::reserve_rows(const int32_t* blocks, int64_t n, int64_t* reserved
     if (reserved) *reserved = 0;
     if (!open_ || n <= 0 || !blocks) return RAD_OK;
     std::lock_guard<std::mutex> lk(mu_);
+    const uint64_t epoch = ++reserve_epoch_;
     int64_t got = 0;
     for (int64_t i = 0; i < n; ++i) {
         const int32_t b = blocks[i];
         if (b < 0 || (int64_t)b >= blocks_) continue;
-        if (row_map_[(size_t)b] >= 0) continue;   /* already rowed: a tail keeps its row across steps */
+        if (row_map_[(size_t)b] >= 0) {
+            /* already rowed: a tail keeps its row across steps. A re-reservation RE-ARMS it: the
+             * epoch is what tells a deferred free of the id's earlier incarnation apart from this
+             * one (see forget_block). */
+            row_[(size_t)row_map_[(size_t)b]].res_epoch = epoch;
+            continue;
+        }
         const int32_t r = choose_row(b);
         if (r < 0) return RAD_E_NOMEM;            /* the plane is full: the step must fail by name */
         KVNvmeRow& x = row_[(size_t)r];
         x.block  = b;
         x.pinned = 1;
-        x.kind   = (uint8_t)KVRowKind::Pinned;
+        x.kind   = (uint8_t)KVRowKind::Reserved;
+        x.res_epoch = epoch;
         x.lru    = ++clock_;
         /* The presence word is published now, before the step is released; the row's CONTENT is
          * written by the device store of that same step, whose work is ordered before the resolve
@@ -507,16 +515,21 @@ int KVNvmeTier::forget_block(int32_t block) {
     ext_inc_[(size_t)block] = 0;
     const int32_t row = row_map_[(size_t)block];
     if (std::getenv("RADIANCE_KV_NVME_BLKDBG"))
-        std::fprintf(stderr, "radiance: kv tier blkdbg: forget block %d (row %d, final %d)\n", block, row,
-                     (int)final_[(size_t)block]);
-    /* S6, the ahead-issued step (07.12 gate C): the NEXT step's rows are reserved at its plan, which
-     * is built before this step's commit; a commit that rolls a draft back frees those ids again.
-     * A row still PINNED by that reservation belongs to the in-flight write, not to the id's earlier
-     * incarnation -- the device store overwrites it before the resolve reads it -- so it is kept.
-     * Without rows nothing is pinned (reserve_rows is the only pinning path), so the mirror mode's
-     * rule stands unchanged. */
-    const bool live_pin = row >= 0 && row_[(size_t)row].pinned;
-    if (row >= 0 && !live_pin) forget_row(row);
+        std::fprintf(stderr, "radiance: kv tier blkdbg: forget block %d (row %d, final %d, pinned %d kind %d)\n",
+                     block, row, (int)final_[(size_t)block],
+                     row >= 0 ? (int)row_[(size_t)row].pinned : -1,
+                     row >= 0 ? (int)row_[(size_t)row].kind : -1);
+    /* S6, the ahead-issued step (07.12 gate C): the NEXT step's plan reserves its rows before this
+     * step's commit, and a commit that rolls a draft back frees those ids again. A row the plan
+     * RESERVED belongs to the in-flight write (its device store has not run yet), so the free is
+     * DEFERRED one commit: it is applied after the recorded step has read the row, and a later
+     * re-reservation of the id (a newer res_epoch) cancels it. Without rows nothing is ever
+     * Reserved (reserve_rows is the only site), so the mirror mode's rule stands unchanged. */
+    if (row >= 0 && row_[(size_t)row].kind == (uint8_t)KVRowKind::Reserved) {
+        defer_next_.emplace_back(block, row_[(size_t)row].res_epoch);
+        return RAD_OK;
+    }
+    if (row >= 0) forget_row(row);
     /* An extent that is still being written cannot be released here (the store's release only takes a
      * resident one); it is released by the first completion of this id's NEXT incarnation, below,
      * before that block is marked final. An id never reused keeps it until the ring reclaims it. */
@@ -534,6 +547,9 @@ int KVNvmeTier::note_complete(const int32_t* blocks, int64_t n) {
         if (b < 0 || (int64_t)b >= blocks_ || final_[(size_t)b]) continue;
         final_[(size_t)b] = 1;
         const int32_t row = row_map_[(size_t)b];
+        if (std::getenv("RADIANCE_KV_NVME_BLKDBG"))
+            std::fprintf(stderr, "radiance: kv tier blkdbg: complete block %d (row %d, kind %d)\n", b, row,
+                         row >= 0 ? (int)row_[(size_t)row].kind : -1);
         if (row >= 0 && row_[(size_t)row].pinned) {
             row_[(size_t)row].pinned = 0;
             row_[(size_t)row].kind   = (uint8_t)KVRowKind::Selected;
@@ -557,6 +573,25 @@ int KVNvmeTier::complete_blocks(const int32_t* blocks, int64_t n, int64_t* queue
     {
         std::lock_guard<std::mutex> lk(mu_);
         release_parked();
+        /* The deferred frees of the commits before this one: the step recorded then has run, so a
+         * row it held is no longer read. Skipped when the id was re-reserved since (a newer epoch):
+         * that row is the next incarnation's. */
+        defer_apply_.swap(defer_next_);
+        defer_next_.clear();
+        for (const auto& d : defer_apply_) {
+            const int32_t b = d.first;
+            if (b < 0 || (int64_t)b >= blocks_) continue;
+            const int32_t r = row_map_[(size_t)b];
+            if (r >= 0 && row_[(size_t)r].res_epoch > d.second) continue;   /* re-reserved since */
+            final_[(size_t)b] = 0;
+            bad_[(size_t)b]   = 0;
+            ext_inc_[(size_t)b] = 0;
+            if (r >= 0) forget_row(r);
+            const int32_t ext = store_.extent_of((uint64_t)b);
+            if (ext >= 0) store_.release(ext, (uint64_t)b);
+            ++forgotten;
+        }
+        defer_apply_.clear();
         if (blocks)
             for (int64_t i = 0; i < n; ++i) {
                 const int32_t b = blocks[i];

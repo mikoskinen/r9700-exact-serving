@@ -227,6 +227,9 @@ enum class KVRowKind : uint8_t {
     Pinned     = 1,   /* the incomplete tail of every sequence and its sink blocks: never evicted */
     Selected   = 2,   /* the last union a decoded step read: LRU */
     Prefetched = 3,   /* the previous step's union: promoted on use */
+    Reserved   = 4,   /* S6: a row an ahead-issued step's plan reserved and its device store will
+                       * write; the hot policy never takes it back (only the commit's completion,
+                       * or a free deferred one commit, does) */
 };
 
 /* host_row[i32 blocks] = row or -1 (design §2). Sized to the id space, like the index. */

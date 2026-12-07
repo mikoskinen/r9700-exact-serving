@@ -581,7 +581,9 @@ TEST(the_device_writes_the_row_and_the_extent_comes_from_the_row) {
     REQUIRE(row >= 0);
     CHECK_EQ(f.tier.row_map()[5], row);          /* THE PRESENCE WORD, before the step is released */
     CHECK(!f.tier.is_final(5));
-    CHECK(f.tier.kind_of(5) == (uint8_t)KVRowKind::Pinned);
+    /* S6 (07.12 gate C): a plan reservation is its own class -- the hot policy leaves it alone,
+     * and a free of the id is deferred one commit while the recorded step still reads it. */
+    CHECK(f.tier.kind_of(5) == (uint8_t)KVRowKind::Reserved);
     for (int64_t l = 0; l < kLayers; ++l)
         fill(f.tier.plane_layer(l) + (int64_t)row * kBbytes, kBbytes, uint64_t{2222});
 
