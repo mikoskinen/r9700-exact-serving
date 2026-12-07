@@ -61,6 +61,40 @@ static void kvstage_begin_pass() {
     g_pass = PassStage();
 }
 
+/* S6 (NOMIRROR): the stage's runs name blocks the fill reads from their ROWS, and the step's own
+ * selection need not cover them (the MTP head's history pass stages every sequence's whole
+ * history). Feed those ids through the S2 fetch driver BEFORE the pass -- the one mechanism that
+ * makes a store-only block resident in a row -- so the fill can never find a block the build
+ * named and nobody reserved: the ring fills rows for the blocks it has, a resident block is a
+ * no-op, and a block with neither a row nor a store extent fails the step by name here, where the
+ * cause is. Rows the fetch fills get the free hook's one-commit deferral like any other. */
+static bool stage_fetch_runs(Ctx* c, const RadKVStream* sv, const std::vector<KVStageRun>& runs) {
+    if (!sv || sv->block_bytes <= 0 || runs.empty() || !nvmetier_rows_mode()) return true;
+    thread_local std::vector<int32_t> ids;
+    ids.clear();
+    const int64_t bb = sv->block_bytes;
+    for (const KVStageRun& r : runs) {
+        if (r.off < 0 || r.bytes <= 0) continue;
+        const int64_t b0 = r.off / bb, b1 = (r.off + r.bytes - 1) / bb;
+        for (int64_t k = b0; k <= b1; ++k) ids.push_back((int32_t)k);
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    if (ids.empty()) return true;
+    int64_t f = 0, m = 0;
+    if (nvmetier_fetch(sv, ids.data(), (int64_t)ids.size(), &f, &m) != RAD_OK) {
+        /* the fetch's own report names the block; the step fails where the cause is */
+        static std::atomic<int> said{0};
+        if (!(said.fetch_or(1) & 1))
+            RAD_ERR("kv streaming: the stage's runs name a block the NVMe store does not hold "
+                    "(NOMIRROR): the stage cannot be filled from it, so the step fails by name");
+        rad_step_fail(c, "kv streaming: the stage's runs name a block with neither a resident row "
+                         "nor a store extent (NOMIRROR): the step fails by name");
+        return false;
+    }
+    return true;
+}
+
 void kvstream_enter(Ctx* c, const RadBatch* b) {
     kvstage_begin_pass();
     if (!c || !b) return;
@@ -101,6 +135,7 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
                 kb->cst_on = true;
                 kb->ride = kb->depth == 1 && kb->stage_apart && kvstream_ride_step(b);
                 kb->stage_runs = kvcst().runs;
+                if (!stage_fetch_runs(c, b->kv[i].stream, kb->stage_runs)) continue;
                 /* the build kept the decode rows' ids exactly when it rode: a pass riding otherwise would resolve slots as
                  * ids, or read ids as slots */
                 if (kb->ride != kvcst().ride) {
@@ -132,6 +167,7 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
         if (kb->has_ride_runs) {
             kb->ride = kb->depth == 1 && kb->stage_apart && kvstream_ride_step(b);
             kb->stage_runs = kb->ride ? kb->stage_runs_ride : kb->stage_runs_full;
+            if (!stage_fetch_runs(c, b->kv[i].stream, kb->stage_runs)) continue;
         }
         /* Back on the ring after a staged pass, the residency maps describe bytes the stage has
          * overwritten. A staged pass copies whole layers to the pool at block-id identity (block b
