@@ -209,22 +209,27 @@ TEST(the_fit_is_priced_from_the_store_not_the_mirror) {
     CHECK_EQ(f.tokens_host, host / ((int64_t)1 << 30) * 1000000);
     CHECK_EQ(f.tokens, f.tokens_host < f.tokens_store ? f.tokens_host : f.tokens_store);
 
-    /* Mirror on (today): no cache term, the host term is the mirror's, and the store does not
-     * bound the start (the line still reports its capacity for information). */
+    /* Mirror on: the host term keeps the mirror's per-token cost AND loses the row cache. The row
+     * plane is the tier's read cache and exists with the mirror on too (the 07.12 card gate
+     * measured 16.5 GiB of row planes a start this line used to call 0.000), so TIER_CACHE is priced
+     * in BOTH modes; the store's id-space bound stays informational (the mirror still addresses the
+     * whole id space), and the store's own facts are still reported. */
     KVTierFitIn m = in;
     m.mirror = true;
     m.mirror_bytes_per_1m = (int64_t)14 << 30;   /* 14 GiB a 1M, in the served range */
     m.heap_bytes_per_1m = 0;
     const KVTierFitOut mo = kv_tier_fit(m);
-    CHECK_EQ(mo.cache_bytes, int64_t{0});
-    CHECK_EQ(mo.tokens_host, (((int64_t)64 << 30) - ((int64_t)2 << 30)) / ((int64_t)14 << 30) * 1000000);
+    CHECK_EQ(mo.cache_bytes, int64_t{64} * 6144 + 32 * mo.blocks);   /* rows x row bytes + index */
+    CHECK(mo.cache_bytes > 0);
+    CHECK_EQ(mo.tokens_host, ((((int64_t)64 << 30) - ((int64_t)2 << 30)) - mo.cache_bytes) /
+                                 ((int64_t)14 << 30) * 1000000);
     CHECK_EQ(mo.tokens, mo.tokens_host);
     CHECK_EQ(mo.blocks, f.blocks);                    /* reported, not binding */
-    /* The mirror term is a token's cost: more memory buys more sessions. */
+    /* The mirror term is a token's cost: more memory buys more sessions (the cache is fixed). */
     KVTierFitIn m2 = m;
     m2.mem_bytes = (int64_t)128 << 30;
     CHECK_EQ(kv_tier_fit(m2).tokens,
-             (((int64_t)128 << 30) - ((int64_t)2 << 30)) / ((int64_t)14 << 30) * 1000000);
+             ((((int64_t)128 << 30) - ((int64_t)2 << 30)) - mo.cache_bytes) / ((int64_t)14 << 30) * 1000000);
 }
 
 /* ------------------------------------------------- (c) NOMIRROR: absent fails loudly, no stale bytes */
