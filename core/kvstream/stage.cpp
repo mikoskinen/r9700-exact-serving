@@ -572,14 +572,18 @@ bool arm_and_submit(Ctx* c, int group, int layer, const StageSrc& s, void* mark)
     static const int64_t kMaxBatches = 4096;
     const int64_t ring = rad_xp_depth(c->device());
     const int64_t nseg = (int64_t)s.len.size();
-    if (nseg > 0 && ring <= 0) return false;
+    /* An UNKNOWN ring depth (the DMA queue not opened yet on the first fill, or a backend with no
+     * xp_depth) must NOT refuse the fill: it is then issued as today's single list, and only a
+     * KNOWN ring that cannot hold it is split. Returning false here failed the first pass with no
+     * named error and wedged the step -- the 07.12 mirror regression, bisected to e3601863. */
+    const bool ring_known = ring > 0;
     /* The batches are sized in DWORDS (07.12. review, M2): a gated piece emits a 6-dword POLL plus
      * its 7-dword COPY and a long range several COPYs, so one packet a segment under-counted the
      * ring and a "fits" batch overran it -- dma_put then blocked this thread in its room wait while
      * the ring waited for this list's own mark (the mirror-mode stage wedge; mirror stage ranges are
      * multi-MiB). A lone range whose own packets exceed the ring's room fails the step by name. */
     for (size_t k = 0; k < s.len.size(); ++k)
-        if (kvx::xp_range_dwords(s.len[k], kvt) > ring - kvx::kXpListSlack) {
+        if (ring_known && kvx::xp_range_dwords(s.len[k], kvt) > ring - kvx::kXpListSlack) {
             rad_step_fail(c, "kv streaming: a stage range needs more DMA ring room than the ring "
                              "has; the fill cannot be issued (the step fails by name, it never waits)");
             return false;
@@ -589,7 +593,7 @@ bool arm_and_submit(Ctx* c, int group, int layer, const StageSrc& s, void* mark)
      * its pipe protocol) byte for byte, and the small first passes never split at all. */
     int64_t total_dw = 0;
     for (size_t k = 0; k < s.len.size(); ++k) total_dw += kvx::xp_range_dwords(s.len[k], kvt);
-    const int64_t batches = total_dw <= ring - kvx::kXpListSlack
+    const int64_t batches = (!ring_known || total_dw <= ring - kvx::kXpListSlack)
                                 ? 1 : kvx::xp_batches_for(s.len.data(), nseg, kvt, ring);
     if (batches > kMaxBatches) {
         rad_step_fail(c, "kv streaming: the stage fill needs more DMA batches than the ceiling "
