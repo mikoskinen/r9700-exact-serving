@@ -401,7 +401,7 @@ TEST(the_hot_set_moves_as_specified) {
     /* Step 2: the prediction was not read. The prefetch's row carries the earlier stamp of the two
      * (the prediction is filled before the selection in a step), so the LRU's first candidate is
      * exactly the prefetched block: dropping an unused prediction is cheaper than a selection row. */
-    const int32_t four_ = { 4 };
+    const int32_t four_[1] = { 4 };
     u.sel = four_; u.n_sel = 1;
     u.next = nullptr; u.n_next = 0;
     REQUIRE_EQ(h.tier.hot_step(u), RAD_OK);
