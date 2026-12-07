@@ -632,14 +632,14 @@ bool arm_and_submit(Ctx* c, int group, int layer, const StageSrc& s, void* mark)
             return false;
         }
         *batch_word = 1u;   /* host store before the submit; the list writes 0 at its end */
-        void* mk = nullptr;
-        const int rc_ride = rad_ride(c->stream(), &mk);
-        const int rc = rc_ride == RAD_OK
-            ? rad_xp_list(c->device(), mk, (int)take, s.src.data() + done, s.dst.data() + done,
-                          s.len.data() + done, batch_word, 0,
-                          RAD_XP_NO_YIELD | (kvx ? RAD_XP_ENGINE0 : 0u) | (kvt ? RAD_XP_GATE_AR : 0u))
-            : RAD_E_STATE;
-        if (mk) rad_ride_release(mk, nullptr, 0);
+        /* NO RIDE EITHER (07.12., the 1M cell's named timeout): a ride is released by the compute
+         * stream, so a batch whose mark is a ride cannot start while that stream is parked behind
+         * the AR kernel -- the same circularity one step earlier. A split batch starts at once;
+         * the ring's own room check (DMA progress) is its backpressure, and the per-batch
+         * completion wait above means at most one batch is outstanding at a time. */
+        const int rc = rad_xp_list(c->device(), nullptr, (int)take, s.src.data() + done,
+                                   s.dst.data() + done, s.len.data() + done, batch_word, 0,
+                                   RAD_XP_NO_YIELD | (kvx ? RAD_XP_ENGINE0 : 0u) | (kvt ? RAD_XP_GATE_AR : 0u));
         if (rc != RAD_OK) {
             rad_step_fail(c, "kv streaming: a bounded DMA batch of the stage fill could not be "
                              "issued; the step fails by name");
