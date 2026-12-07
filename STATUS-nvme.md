@@ -21,8 +21,10 @@
   `qwen-base-q4g1kvc3` carries core+libref+libavx in lib/ and the scripts mount them
   (`run-base-q4g1kvc3mirY.sh`, `-3aY.sh`; `gatec-fixed.sh` runs the two fast cells).
 - BRACKET TABLE (one lib ca5dae5a, one kit, mirror fast cell, KVS_CTX 5,592,404):
-  b41c5a13 PASS | 430806f3 PASS | **4f097f07 (6af9bfd8) WEDGE** | 78d00e08 WEDGE | 84b2ff3c WEDGE |
-  053f5948 (all fixes) WEDGE. Midpoint result: the wedge is in {1de8a2af, 70c392ad, 7a6afd4f, e3601863}.
+  b41c5a13 PASS | 430806f3 PASS | **7a6afd4f (9dc37dce) PASS** | **4f097f07 (6af9bfd8) WEDGE** |
+  78d00e08 WEDGE | 84b2ff3c WEDGE | 053f5948 (all fixes) WEDGE.
+  **THE WEDGE COMMIT IS e3601863** ("bound the stage fill's DMA lists by the ring's depth, with a wait
+  between batches"): the only commit between the passing 7a6afd4f and the wedging 4f097f07.
   The AR wedge is `r4dchain_ar_hc_write_wide` (053f5948, 29-set arm) and
   `r4d_ar_twoshot_hcw2_kernel` (84b2ff3c), devices 1-3, `device: nothing has advanced in the 5 s`.
 - CORRECTION (07.12. 17:4x): the fn4-lead was a misattribution -- the PASSING arm c-b41c5a13's own
@@ -37,21 +39,23 @@
   its pipe handover/timed path could still wedge), 7a6afd4f's row merge (rows mode), 1de8a2af's
   deferred frees (NOMIRROR-gated), 42330eb1's is_final hook (rows mode), 70c392ad/4f097f07 (BLKDBG).
 
-## IN FLIGHT (07.12. 17:5x)
-Bisect arm 1 DONE: core 6af9bfd8 (the worktree at **4f097f07**) WEDGES: SMOKE rc 124, 'a synchronisation
-has seen no queue advance for 5 s' -> the wedge is in {1de8a2af, 70c392ad, 7a6afd4f, e3601863}.
-Bisect arm 2 IN FLIGHT: /tmp/s5-4f09 checked out at **7a6afd4f**, building in container b7a6
-(md5 in /tmp/b7a6.out); then
-`bash gatec-bisect.sh bld-core-qnvme/radiance.stripped <md5> b-7a6afd4f`. PASS -> wedge = e3601863
-(the DMA split; read its mark/event protocol against the AR signalling); WEDGE -> next 70c392ad.
-Prime suspect if the later half: e3601863's mark/event protocol vs the AR kernel's signalling
-(read arm_and_submit's wait order against the AR launch); earlier half: 7a6afd4f, then 70c392ad/1de8a2af.
+## THE NAMED COMMIT AND THE MECHANISM (07.12. 17:5x)
+e3601863, core/kvstream/stage.cpp `arm_and_submit`'s bounded-batch loop: for each batch it patches an
+arm word on the COMPUTE stream (`WtabPatch a2` -> w2), takes a ride, launches the DMA list with
+`rad_xp_list`, then the RANK THREAD SPINS ON THE HOST on w2 (1, then 0, 20-s bound) before the next
+batch, and destroys the event. Mechanism in one sentence: the host spin orders this rank's NEXT batch
+(and next issue) after a DMA list whose arm it just placed on the compute stream, but the compute
+stream can be behind an AR kernel that is itself waiting on the peers' host-issued packets -- so the
+rank that must issue them spins in w2 and the peers spin in kfd: the AR kernel wedge (the mirror
+stage runs are multi-MiB, so they split into batches; the small NOMIRROR/d1 fills rarely do). The M2
+dword sizing fixes only the batch COUNT; the wait protocol is the defect. Fix direction: do not spin
+on the arm/list from the step thread -- keep the arm and the wait on the compute stream (an event
+wait, like the single-list pipe protocol), or move the split to the DMA queue's own completion word
+without a host spin.
 
 ## ONE open item
-The AR wedge's code cause: bisect 430806f3 (PASS) .. 78d00e08 (WEDGE) by commit at the mirror fast
-cell. The fn4 lead is dead (corrected above). Build a core per commit, run one arm each; the
-commit that turns PASS into WEDGE is the fix's target. Then the NOMIRROR d1 cell, then the gate C
-chain (cells i–vi); F1/F2/F3 only after.
+Fix e3601863's host-spin wait in `arm_and_submit` (mechanism above), rerun the mirror fast cell, the
+NOMIRROR d1 cell, then the gate C chain (cells i–vi); F1/F2/F3 only after.
 
 ## Next command
 ```
