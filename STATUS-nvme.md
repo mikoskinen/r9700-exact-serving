@@ -108,8 +108,11 @@ marked a block FINAL and the write half gathers the extent from the block's ROW,
 those rows between mark and gather -> a reuse/eviction left a FINAL block with neither row nor
 extent. Fix: the write half pins the commit's rowed blocks until the writes land (scope guard
 restores on every return) and a completed block with no row under NOMIRROR fails BY NAME. Nine host
-suites green; core **b513f532**. NEXT: re-run cells A/C/D/E on this core (the 1M colds should pass
-or fail by name), then the mirror cell (must stay 7/7).
+suites green; core **b513f532**.
+RESULT: the NOMIRROR d1 fast cell on b513f532 **PASSES** -- SMOKE rc 0, 7 phases, 0 refusals, 0
+wedges (nm-fix, 21:15). NEXT: cells A/C/D on this core (1M 5x1M with the batch counters; 64 GiB
+10x1M; AgentX c32 x2), the mirror fast cell (must stay 7/7), the pool cell, then the full chain
+report (plan, cold time/tok/s, req + out tok/s, absent 0 / stale 0 / bad 0 / VERIFY / identity).
 
 ## ONE open item
 Fix e3601863's host-spin wait in `arm_and_submit` (mechanism above), rerun the mirror fast cell, the
