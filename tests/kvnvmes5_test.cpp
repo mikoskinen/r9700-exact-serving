@@ -147,20 +147,39 @@ struct StoreAdmit {
     ~StoreAdmit() { kvstream_store_admit_test().store(-1); }
 };
 
-/* The streamed group S5's tier serves: one FULL attention group (the block-key sibling is not needed
- * for admission's arithmetic, which is the streamed group's own id space). */
+/* The KV model the tier serves on the Qwen 4 1M form: the streamed FULL attention group (`kv_attn`)
+ * AND its dense-read block-key sibling (`kv_qsa_bkey`), which share one id space (design §1). Both
+ * matter to this case. The streamed group is the one admission's bound is measured on; the sibling is
+ * what makes the manager's token split well defined -- with the only paged group windowed, paged_split
+ * has no open group to size and no dense floor to fall back on, so pool_mib_for_tokens() cannot price
+ * a pool at all (it returns -1, which is a rig with no resident KV, not a real model). The sibling is
+ * also the second consumer the bound must cover: its blocks are the same ids (kvstream_dense). */
 std::vector<KVGroupInfo> groups() {
     std::vector<KVGroupInfo> g;
     g.push_back(KVGroupInfo{});
-    KVGroupInfo k;
-    k.name = "attn";
-    k.decl.kind = RAD_KV_FULL;
-    k.decl.dtype = RAD_BF16;
-    k.decl.n_head_kv = 1;
-    k.decl.head_dim = 8;
-    k.block_size = 4;
-    k.layers = { 0, 1 };
-    g.push_back(k);
+    {
+        KVGroupInfo k;                 /* the streamed sibling (kv_attn): the tier's id space */
+        k.name = "attn";
+        k.decl.kind = RAD_KV_FULL;
+        k.decl.dtype = RAD_BF16;
+        k.decl.n_head_kv = 1;
+        k.decl.head_dim = 8;
+        k.block_size = 4;
+        k.layers = { 0, 1 };
+        g.push_back(k);
+    }
+    {
+        KVGroupInfo k;                 /* the block keys: one bf16 key of 128 a block = head_dim 16 at block 4 */
+        k.name = "bkey";
+        k.decl.kind = RAD_KV_FULL;
+        k.decl.dtype = RAD_BF16;
+        k.decl.n_head_kv = 1;
+        k.decl.head_dim = 16;
+        k.block_size = 4;
+        k.layers = { 2, 3, 4 };
+        k.dense_read = true;
+        g.push_back(k);
+    }
     return g;
 }
 
