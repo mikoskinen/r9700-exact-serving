@@ -377,6 +377,11 @@ private:
     ChunkGeometry geo_{};
     KVGeom        kvgeom_{};
     std::vector<RankIO> ranks_;
+    /* kv nvme S6: the tier's device store writes each block's ROW instead of the host mirror, so a
+     * build reserves a row for every block its tokens land in. Set at init from the program: the
+     * architecture declares `kv_store_streamed_rows` exactly when the core runs the tier with
+     * NOMIRROR and the plugin has the row, so the program's own op list is the authority. */
+    bool rows_store_ = false;
 
     int64_t max_tok_ = 0, max_seqs_ = 0, max_ctx_ = 0;
     int64_t bt_rows_ = 0;   /* tp8 loop D47: the block tables' rows (0: max_seqs_); bt_rows() */

@@ -2565,6 +2565,19 @@ static const RadOperandSpec oKvStoreStreamed[] = {
     { "host",         RAD_OPD_INOUT, 0 },
 };
 
+/* The tier's store (design 1206 S6): kv_store_streamed's operands with the host copy written into
+ * the layer's ROW PLANE through `host_row` instead of the mirror. `res` is still the live residency
+ * map, so the ring write (and its ordering) is unchanged. */
+static const RadOperandSpec oKvStoreStreamedRows[] = {
+    { "k",            RAD_OPD_IN,    0 },
+    { "v",            RAD_OPD_IN,    0 },
+    { "slot_mapping", RAD_OPD_IN,    0 },
+    { "kv_cache",     RAD_OPD_INOUT, 0 },
+    { "res",          RAD_OPD_IN,    0 },
+    { "plane",        RAD_OPD_INOUT, 0 },
+    { "host_row",     RAD_OPD_IN,    0 },
+};
+
 static const RadParamSpec pEmbed[] = {
     { "M",       RAD_P_INT, RAD_REQUIRED },
     { "n_embd",  RAD_P_INT, RAD_REQUIRED },
@@ -3651,6 +3664,14 @@ static const RadOpSchema kSchemas[] = {
            "copied in whole by kv_resolve, so the caller orders store, then resolve, then "
            "attention. A negative slot stores nothing; a map entry outside [-1, slots) is treated "
            "as not resident, which libref refuses as a state fault."),
+    SCHEMA("kv_store_streamed_rows", pKvStoreStreamed, oKvStoreStreamedRows,
+           "kv_store_streamed with the tier's ROW as the host copy: the token's k and v go into "
+           "kv_cache[res[block]] when the block is resident (unchanged) and into "
+           "plane[host_row[block]] always, in the same pass, before the resolve reads the row. A "
+           "negative slot stores nothing; a block host_row does not name (or names outside the "
+           "plane) writes no row -- the engine reserves a row for every block a step writes, so that "
+           "is a state fault, which libref refuses. The row is device-written, which is what makes "
+           "the ahead-issued step exact: a host copy at the commit would be one step behind it."),
     SCHEMA("embed_lookup", pEmbedM, oEmbed,
            "the embedding gather. A negative token id writes a zero row, and so does one outside "
            "[vocab_offset, vocab_offset + n_vocab) -- which is what makes the table shardable "
@@ -7382,6 +7403,31 @@ static const RadKernelInfo kKernels[] = {
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cKvStoreStreamedFp8), NOTUNE,
   nullptr, nullptr, r4d_rad_kv_store_streamed, nullptr, nullptr, nullptr,
+  r4d_shape_kv_store_streamed },
+
+/* The tier's form of the same store (S6): the host copy is the layer's row plane, addressed
+ * through the id space's block -> row map. A start that does not set RADIANCE_KV_NVME never
+ * declares it, so the mirror form above is what runs. */
+{ "kv_store_streamed_rows_fp8", "kv_store_streamed_rows", "attn",
+  "scatter k and v into the tier's row plane (host_row[block]) always and into the reserve slot the "
+  "residency map names",
+  "cache exactly [slots, kv_heads, block_size, 2*head_dim], plane [rows, the same row pitch]; "
+  "head_dim a multiple of 4; a negative slot stores nothing; host_row at least the id space long",
+  "bf16 k / v, E4M3 row plane and ring, i32 slot mapping, residency map and row map, scalar descales",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cKvStoreStreamedFp8), NOTUNE,
+  nullptr, nullptr, r4d_rad_kv_store_streamed_rows, nullptr, nullptr, nullptr,
+  r4d_shape_kv_store_streamed },
+
+{ "kv_store_streamed_rows_bf16", "kv_store_streamed_rows", "attn",
+  "scatter k and v into the tier's bf16 row plane (host_row[block]) always and into the ring slot "
+  "the residency map names",
+  "cache exactly [slots, kv_heads, block_size, 2*head_dim], plane [rows, the same row pitch as "
+  "bytes]; head_dim a multiple of 4; a negative slot stores nothing",
+  "bf16 k / v, bf16 row plane and ring, i32 slot mapping, residency map and row map",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cKvStoreStreamedBf16), NOTUNE,
+  nullptr, nullptr, r4d_rad_kv_store_streamed_rows, nullptr, nullptr, nullptr,
   r4d_shape_kv_store_streamed },
 
 /* The same store into a bf16 cache: the mirror and the ring hold the values themselves, as

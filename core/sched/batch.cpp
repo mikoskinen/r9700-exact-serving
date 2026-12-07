@@ -6,6 +6,7 @@
 #include "device/device.h"
 #include "kvstream/bind.h"
 #include "kvstream/bks.h"
+#include "kvstream/nvmetier.h"
 #include "kvstream/plan.h"
 #include "kvstream/slotc.h"
 
@@ -386,6 +387,13 @@ int BatchBuilder::init(Program& prog, const Config& cfg, const ChunkGeometry& ge
      * need its arena. */
     for (const RankIO& r : ranks_)
         if (!r.prog) return RAD_E_INVAL;
+    /* kv nvme S6: does the program's store write the tier's rows? (Then this build reserves one a
+     * written block, and the mirror is not its host copy.) */
+    rows_store_ = nvmetier_nomirror() && [](const Program& p) {
+        for (const OpInfo& o : p.ops)
+            if (o.op == "kv_store_streamed_rows") return true;
+        return false;
+    }(prog);
     RAD_TRY(layout(prog, cfg));
     RAD_TRY(alloc_set(set_, prog.kv_groups));
     out_next_ = 0;
@@ -779,6 +787,8 @@ int BatchBuilder::build_groups(const StepPlan& plan, const IKVManager& kv, Set& 
          * with the table walk that already opens each window, so the group header below needs no
          * second pass over the plan. */
         int32_t ring_blocks = 0;
+        /* S6: the blocks this group's step writes (rows to reserve under NOMIRROR). */
+        std::vector<int32_t> kv_write_ids;
         for (int64_t i = 0; i < n_seq; ++i) {
             const StepEntry& e = plan.e[(size_t)i];
 
@@ -812,6 +822,22 @@ int BatchBuilder::build_groups(const StepPlan& plan, const IKVManager& kv, Set& 
                     g.h_slot[t + j] = mask ? -1
                         : has_win ? kvgeom_.slot_ring((int)gi, bt, first, pos, win)
                                   : kvgeom_.slot((int)gi, bt, first, pos);
+                }
+                /* kv nvme S6: under NOMIRROR the device store writes each block's ROW, so every
+                 * block this step's tokens land in must have one before the step is released (the
+                 * store runs before the resolve in the pass). The range covers the row's staged
+                 * positions AND the committed end it may really continue from (an ahead-issued row
+                 * is staged at the furthest reachable context). Over-reserving a block costs one
+                 * row; under-reserving loses a block's bytes under NOMIRROR, so the union is
+                 * taken. A block with no row here fails the build by name (raise
+                 * RADIANCE_KV_NVME_ROWS). */
+                if (rows_store_ && !mask && !has_win) {
+                    const int64_t c0 = std::min<int64_t>(e.ctx_len, e.req ? e.req->n_computed : e.ctx_len);
+                    const int64_t hi = (int64_t)e.ctx_len + e.n_tokens;
+                    int64_t k0 = (c0 - first) / L.block_size, k1 = (hi - 1 - first) / L.block_size;
+                    if (k0 < 0) k0 = 0;
+                    for (int64_t k = k0; k <= k1 && k < (int64_t)bt.size(); ++k)
+                        if (bt[(size_t)k] >= 0) kv_write_ids.push_back(bt[(size_t)k]);
                 }
                 if (bks) {
                     for (int32_t j = 0; j < e.n_tokens; ++j) {
@@ -971,6 +997,20 @@ int BatchBuilder::build_groups(const StepPlan& plan, const IKVManager& kv, Set& 
                                           ranks_[r].kv_streams ? ranks_[r].kv_streams[gi] : sv,
                                           ranks_[r].kv_streams != nullptr,
                                           ranks_[0].kv_base, ranks_[r].kv_base);
+            /* kv nvme S6: give every block this step writes a row in THIS rank's tier (each rank
+             * writes its own row plane). The row's bytes are the device's; only its presence word
+             * is published here, before the release. */
+            if (rows_store_ && !kv_write_ids.empty()) {
+                const int rr = nvmetier_reserve_rows(b.stream, kv_write_ids.data(),
+                                                     (int64_t)kv_write_ids.size());
+                if (rr != RAD_OK) {
+                    RAD_ERR("kv group %d: rank %d: %lld block(s) this step writes have no row in the "
+                            "NVMe tier's plane (%s): raise RADIANCE_KV_NVME_ROWS or reduce the chunk",
+                            (int)gi, (int)r,
+                            (long long)kv_write_ids.size(), rad_strerror(rr));
+                    return rr;
+                }
+            }
 
             /* The group's arrays are uploaded with the rest of the slab in build(). */
         }

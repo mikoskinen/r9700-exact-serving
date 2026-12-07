@@ -117,6 +117,21 @@ int nvmetier_complete(const RadKVStream* st, const int32_t* blocks, int64_t n,
 int nvmetier_write_partials(const RadKVStream* st, const int32_t* blocks, int64_t n,
                             int64_t* written = nullptr);
 
+/* S6 -- THE DEVICE WRITES THE ROW. Under NOMIRROR the architecture's store writes each block's KV
+ * into the tier's row plane (`plane + host_row[block]*block_bytes`) instead of the host mirror, in
+ * the same pass and before the resolve reads it. The build must therefore give every block a step's
+ * tokens land in a row BEFORE the step is released: this call takes a free row, publishes the
+ * presence word (`row_map[block]`) and leaves the CONTENT to the device. A block already rowed costs
+ * nothing (a sequence's tail keeps its row across steps); a full plane is RAD_E_NOMEM and the step
+ * fails by name (raise RADIANCE_KV_NVME_ROWS) -- never a token whose bytes have nowhere to go.
+ * `*reserved` is the rows this call handed out. No-op when the tier is off. */
+int nvmetier_reserve_rows(const RadKVStream* st, const int32_t* blocks, int64_t n,
+                          int64_t* reserved = nullptr);
+/* The same per-commit bookkeeping for a rank that does not own the group's store (S6): mark the
+ * completed blocks final and unpin their rows in THAT rank's tier, no store work. The engine calls
+ * it for every rank but the one that writes the extents. */
+int nvmetier_note_complete(const RadKVStream* st, const int32_t* blocks, int64_t n);
+
 /* What the KV manager calls when a block id's incarnation ends (its refcount reached 0): the tier's
  * row and store extent for that id are not its bytes any more, and a reused id must start clean.
  * Plain function pointers (the slot hook's pattern, kvstream/slotc.h), set when the first tier

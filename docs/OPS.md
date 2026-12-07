@@ -3652,6 +3652,37 @@ EVICTION path only (a row's bytes queued before the row is reused); the completi
 write from the mirror at a commit and are counted `completed` / `partials` -- at a 1-token prompt
 `write-backs` must stay 0 while `partials` grows.
 
+#### S6: the device writes the tier's row (`kv_store_streamed_rows`)
+
+Under `RADIANCE_KV_NVME` + `RADIANCE_KV_NVME_NOMIRROR` the architecture declares
+`kv_store_streamed_rows` instead of `kv_store_streamed` (and does not use the fused prologue store,
+whose form has no row operand): the same launch, but a token's k/v go into the layer's ROW PLANE at
+`plane[host_row[block]]` and into the ring slot `res[block]` exactly as before. The row map's
+presence word is published by the HOST at build (`nvmetier_reserve_rows`) before the step is
+released; the row's CONTENT is written by the DEVICE in the same pass, ordered before the resolve
+that reads it. That device ordering is the whole reason the host cannot be the writer: a host copy at
+the commit is one step behind the ahead-issued resolve, whose staged context includes KV the
+in-flight previous step is still writing. The engine reserves a row for every block a step's tokens
+land in -- the staged range and the committed end it may really continue from (batch.cpp) -- and a
+full plane fails the build by name (`raise RADIANCE_KV_NVME_ROWS`), never a token whose bytes have
+nowhere to go.
+
+At completion the tier gathers the extent FROM the row (`gather_block` is row-first) and the row
+stops being a pinned tail: its bytes are final and immutable, so it joins the ordinary rows and the
+policy may reclaim it after write-on-eviction has put the bytes in the store. `write_partials` is
+unchanged in meaning and now reads the same row.
+
+The mirror's readers, and where each one stands (the carve stays until all are row-sourced):
+- the device store -- DONE: writes the row plane under NOMIRROR;
+- `gather_block` (completion, tail, eviction) -- DONE: row-first;
+- the resolve's copy for a `host_row[b] == -1` -- STILL THE MIRROR. Under S6 the tail and every
+  just-completed block have rows, so the fallback should not fire, but a block with no row can still
+  enter a selection (an adopted prefix block, a row the policy took); closing it needs a resolve form
+  that refuses a `-1` row (the M2 latch) so the engine can fetch and re-run;
+- the prefill stage's host-computed ranges (`kvstream_step_runs`) -- STILL THE MIRROR. It needs to be
+  filled from the tier's rows one layer at a time;
+- `KVStreamStore::alloc` sizes it, HSHARE shares it -- unchanged.
+
 #### Not yet: skipping the mirror carve under NOMIRROR
 
 The mirror is still allocated under NOMIRROR (`KVStreamStore::alloc` has no NOMIRROR branch; gate C

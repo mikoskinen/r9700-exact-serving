@@ -277,6 +277,28 @@ int nvmetier_complete(const RadKVStream* st, const int32_t* blocks, int64_t n, i
     return rc;
 }
 
+int nvmetier_reserve_rows(const RadKVStream* st, const int32_t* blocks, int64_t n,
+                          int64_t* reserved) {
+    if (reserved) *reserved = 0;
+    if (!nvmetier_on() || n <= 0 || !blocks) return RAD_OK;
+    const Geom g = geom_of(st);
+    if (g.blocks <= 0) return RAD_OK;
+    std::lock_guard<std::mutex> lk(g_mu);
+    Entry* e = entry_locked(st, g);
+    if (!e) return RAD_E_STATE;
+    return e->tier.reserve_rows(blocks, n, reserved);
+}
+
+int nvmetier_note_complete(const RadKVStream* st, const int32_t* blocks, int64_t n) {
+    if (!nvmetier_on() || n <= 0 || !blocks) return RAD_OK;
+    const Geom g = geom_of(st);
+    if (g.blocks <= 0) return RAD_OK;
+    std::lock_guard<std::mutex> lk(g_mu);
+    Entry* e = entry_locked(st, g);
+    if (!e) return RAD_OK;
+    return e->tier.note_complete(blocks, n);
+}
+
 int nvmetier_write_partials(const RadKVStream* st, const int32_t* blocks, int64_t n,
                             int64_t* written) {
     if (written) *written = 0;
@@ -380,6 +402,8 @@ std::string nvmetier_fit_report(const KVManager& kv) {
 /* ---- the architecture's hooks (weak on its side) ---- */
 
 extern "C" int rad_kv_nvme_on(void) { return rad::nvmetier_on() ? 1 : 0; }
+
+extern "C" int rad_kv_nvme_nomirror(void) { return rad::nvmetier_nomirror() ? 1 : 0; }
 
 extern "C" const int32_t* rad_kv_nvme_rows(const void* st, long long layer, long long* rows,
                                            const void** plane) {

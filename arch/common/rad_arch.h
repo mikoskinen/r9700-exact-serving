@@ -1247,6 +1247,9 @@ inline void kv_stage_next(RadCtx* c, rad_kvgroup group, int layer) {
  *
  * The hooks are weak: a core without core/kvstream/nvmetier.cpp answers off and nothing changes. */
 extern "C" int            rad_kv_nvme_on(void) __attribute__((weak));
+/* The tier's NOMIRROR mode (core/kvstream/nvmetier.h): the store is the read authority, so the
+ * device store may write the tier's rows instead of the mirror (design S6). Weak, like the above. */
+extern "C" int            rad_kv_nvme_nomirror(void) __attribute__((weak));
 extern "C" const int32_t* rad_kv_nvme_rows(const void* st, long long layer, long long* rows,
                                            const void** plane) __attribute__((weak));
 /* Read once: the resolve's form is fixed at declare, so it must not change under a live program. */
@@ -1259,6 +1262,14 @@ inline bool kv_resolve_rows_on() {
 inline bool& kv_resolve_rows_armed() {
     static bool armed = false;
     return armed;
+}
+/* Whether the device store writes the tier's ROW PLANE instead of the host mirror (design S6): the
+ * tier is on AND NOMIRROR is set, so the mirror is not the authority and may be skipped. Read once
+ * at declare: a start's switch family does not change under a live program. */
+inline bool kv_store_rows_on() {
+    static const bool on = kv_resolve_rows_on() && rad_kv_nvme_nomirror != nullptr &&
+                           rad_kv_nvme_nomirror() == 1;
+    return on;
 }
 /* The layer's row map and row plane for a group (`st` is its RadKVStream); null when the tier is off
  * or a group it cannot describe. `rows` is the row count (the plane's extent). */

@@ -185,6 +185,7 @@ int ref_sam_attn           (const RadArgs*, RadStream);
 int ref_kv_store           (const RadArgs*, RadStream);
 /* the store of a streamed group: the host mirror always, the ring slot when the block is resident */
 int ref_kv_store_streamed  (const RadArgs*, RadStream);
+int ref_kv_store_streamed_rows(const RadArgs*, RadStream);
 int ref_rope               (const RadArgs*, RadStream);
 int ref_position_scale     (const RadArgs*, RadStream);
 int ref_embed_attn         (const RadArgs*, RadStream);

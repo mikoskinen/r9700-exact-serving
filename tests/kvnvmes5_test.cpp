@@ -39,6 +39,9 @@
  *      named by every decode selection and its bytes change every step, so under write-at-completion
  *      the store holds its current bytes at each commit; it is not final, gets no row, and a fetch
  *      of it counts `not_final` -- `absent` is reserved for a FINAL block the store cannot serve.
+ *  10. S6: THE DEVICE WRITES THE ROW. reserve_rows publishes a block's presence word before the
+ *      step is released and leaves the bytes to the device; the completion gathers its extent FROM
+ *      that row (not the mirror), and the row joins the ordinary rows; a full plane refuses by name.
  *   9. AN EXTENT IS READABLE ONLY FOR THE INCARNATION THE TIER WROTE IT FOR. The store's CRC cannot
  *      tell whose bytes an extent holds; every write claim bumps its incarnation, the tier publishes
  *      the one it wrote, and a read that validates against another is refused (the mirror serves
@@ -552,6 +555,70 @@ TEST(verify_catches_a_store_payload_that_is_not_the_blocks_final_bytes) {
     CHECK_EQ(f.mismatch(5), int64_t{0});
     CHECK_EQ(f.tier.bad_blocks.load(), int64_t{0});
     CHECK_EQ(f.tier.from_store.load(), int64_t{1});   /* only the first fill came from the store */
+}
+
+/* ---------- (12) S6: the device writes the row; the extent is gathered FROM it, not the mirror */
+TEST(the_device_writes_the_row_and_the_extent_comes_from_the_row) {
+    Fixture f;
+    REQUIRE_EQ(f.open(/*rows=*/8, /*nomirror=*/true, /*wac=*/true, "s6"), RAD_OK);
+    const int32_t one[1] = { 5 };
+
+    /* The mirror holds one thing (the old host copy), the device would write another into the row:
+     * the test writes the row itself, which is what `kv_store_streamed_rows` does in the pass. */
+    for (int64_t l = 0; l < kLayers; ++l)
+        fill(f.mirror.bytes.data() + l * kLayerStride + 5 * kBbytes, kBbytes, uint64_t{1111});
+    int64_t reserved = 0;
+    REQUIRE_EQ(f.tier.reserve_rows(one, 1, &reserved), RAD_OK);
+    CHECK_EQ(reserved, int64_t{1});
+    const int32_t row = f.tier.row_of(5);
+    REQUIRE(row >= 0);
+    CHECK_EQ(f.tier.row_map()[5], row);          /* THE PRESENCE WORD, before the step is released */
+    CHECK(!f.tier.is_final(5));
+    CHECK(f.tier.kind_of(5) == (uint8_t)KVRowKind::Pinned);
+    for (int64_t l = 0; l < kLayers; ++l)
+        fill(f.tier.plane_layer(l) + (int64_t)row * kBbytes, kBbytes, uint64_t{2222});
+
+    /* A second reservation of the same block costs nothing (a tail keeps its row across steps). */
+    reserved = -1;
+    REQUIRE_EQ(f.tier.reserve_rows(one, 1, &reserved), RAD_OK);
+    CHECK_EQ(reserved, int64_t{0});
+    CHECK_EQ(f.tier.row_of(5), row);
+
+    /* The block completes: the extent is written from the ROW, published, and the row stops being a
+     * pinned tail (its bytes are final and immutable now). */
+    REQUIRE_EQ(f.tier.complete_blocks(one, 1), RAD_OK);
+    CHECK(f.tier.store().resident(5));
+    CHECK(f.tier.is_final(5));
+    CHECK(f.tier.kind_of(5) == (uint8_t)KVRowKind::Selected);
+    std::unique_ptr<Aligned> buf(new Aligned(kPitch));
+    REQUIRE(bool(*buf));
+    int64_t bytes = kPitch;
+    REQUIRE_EQ(f.tier.store().read(f.tier.store().extent_of(5), 5, buf->p, &bytes), RAD_OK);
+    for (int64_t l = 0; l < kLayers; ++l) {
+        CHECK_EQ(std::memcmp(buf->p + l * kBbytes, f.tier.plane_layer(l) + (int64_t)row * kBbytes,
+                             (size_t)kBbytes), 0);
+        CHECK(std::memcmp(buf->p + l * kBbytes, f.mirror.at(l, 5), (size_t)kBbytes) != 0);
+    }
+
+    /* A RANK THAT OWNS NO STORE: note_complete marks the block final and retires its row without
+     * writing an extent (the engine calls it for every rank but the writer). */
+    Fixture h;
+    REQUIRE_EQ(h.open(/*rows=*/4, /*nomirror=*/true, /*wac=*/true, "s6c"), RAD_OK);
+    const int32_t bid[1] = { 9 };
+    REQUIRE_EQ(h.tier.reserve_rows(bid, 1), RAD_OK);
+    REQUIRE_EQ(h.tier.note_complete(bid, 1), RAD_OK);
+    CHECK(h.tier.is_final(9));
+    CHECK_EQ(h.tier.store().extent_of(9), int32_t{-1});   /* no store work on this rank */
+    CHECK(h.tier.kind_of(9) == (uint8_t)KVRowKind::Selected);
+    CHECK(h.tier.row_of(9) >= 0);                          /* the row is kept: immutable bytes */
+
+    /* THE PLANE IS THE BOUND: with two rows, three blocks have none and the build fails by name. */
+    Fixture g;
+    REQUIRE_EQ(g.open(/*rows=*/2, /*nomirror=*/true, /*wac=*/false, "s6b"), RAD_OK);
+    const int32_t three[3] = { 1, 2, 3 };
+    CHECK_EQ(g.tier.reserve_rows(three, 3), RAD_E_NOMEM);
+    CHECK_EQ(g.tier.row_of(1) >= 0 && g.tier.row_of(2) >= 0, true);
+    CHECK_EQ(g.tier.row_of(3), int32_t{-1});
 }
 
 /* ------------------------------------------------------ (5) off by default: today's store feeding */

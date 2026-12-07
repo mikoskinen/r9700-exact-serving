@@ -281,6 +281,13 @@ struct AttnGatedFP8 {
     /* kv_store_streamed: the host mirror always, the ring slot when `res` says the block is resident
      * (docs/OPS.md). Zero when no row serves it; a streamed group then fails the step. */
     rad_op     op_kv_stream = 0;
+    /* The tier's store (design 1206 S6): the same launch, with the host copy written into this
+     * layer's ROW PLANE through the id space's block -> row map instead of the mirror. Declared when
+     * the core runs the NVMe tier with NOMIRROR (kv_store_rows_on) and the plugin has the row;
+     * when it is set the fused prologue store is NOT used, so the standalone store can issue it.
+     * Under it the mirror is never written, and the row is device-written before the resolve reads
+     * it -- the ordering that makes the ahead-issued step exact. */
+    rad_op     op_kv_stream_rows = 0;
     /* kv_resolve: this layer's selection made resident and rewritten as ring slots, issued before
      * each sparse launch. */
     rad_op     op_resolve = 0;
@@ -578,9 +585,24 @@ inline int AttnGatedFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int
                             RAD_WEIGHTS(w_q_norm, w_k_norm)),
                          {w.qg, w.k, w.cos_sin, w.v}, {w.q, w.k});
 
+    /* The tier's store (S6), when the core runs it: declared beside the mirror form so store_cache
+     * can pick it. A plugin without the row leaves the mirror form, and the core's tier refuses to
+     * run NOMIRROR without it (the mirror would be the only host copy). */
+    if (kv_store_rows_on() && kv_store_streamed_dtype(g.kv_dtype) &&
+        rad_op_declared(b, "kv_store_streamed_rows"))
+        op_kv_stream_rows = rw(b, RAD_OP(b, "kv_store_streamed_rows",
+                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                         RAD_INT("head_dim", g.head_dim),
+                                         RAD_INT("n_head_kv", g.n_head_kv),
+                                         RAD_INT("block_size", rad_kv_block_size(b, kv)),
+                                         RAD_STR("kv_dtype", g.kv_dtype)),
+                              RAD_NOWEIGHTS),
+                           {w.k, w.v}, {});
+
     /* The fold for a streamed group: also writes the mirror and consults the residency map, whose
-     * operands are added at issue. Gated on the same layouts. */
-    if (op_fused && kv_store_streamed_dtype(g.kv_dtype) &&
+     * operands are added at issue. Gated on the same layouts, and NOT declared when the tier's row
+     * store is armed: the fused form has no row operand, so using it would keep writing the mirror. */
+    if (op_fused && !op_kv_stream_rows && kv_store_streamed_dtype(g.kv_dtype) &&
         rad_op_declared(b, "qk_norm_rope_gate_kv_store_streamed"))
         op_fused_stream = rw(b, RAD_OP(b, "qk_norm_rope_gate_kv_store_streamed",
                             RAD_PARAMS(RAD_RANGE("M", 1, fused_rows),
@@ -781,6 +803,27 @@ inline void AttnGatedFP8::store_cache(RadCtx* c, const RadKVGroupBatch* kvb,
     if (!op_kv_stream || !L.host || L.blocks <= 0) {
         rad_step_fail(c, "kv streaming: this layer's KV group streams but the build has no "
                          "kv_store_streamed row to write its host mirror with");
+        return;
+    }
+    /* The tier's row form (S6): the host copy is this layer's ROW PLANE, addressed through the id
+     * space's block -> row map; the ring write and its ordering are the mirror form's. The engine
+     * reserved a row for every block this step writes, so a -1 cannot occur for a written token;
+     * if the view cannot answer, the step fails by name rather than writing nowhere. */
+    if (op_kv_stream_rows) {
+        int64_t n_rows = 0;
+        const uint8_t* plane = nullptr;
+        const int32_t* rowmap = kv_resolve_rows_view(L.st, L.li, &n_rows, &plane);
+        if (!rowmap || !plane || n_rows <= 0) {
+            rad_step_fail(c, "nvme kv tier: RADIANCE_KV_NVME_NOMIRROR is set and this layer has no "
+                             "row plane: the step cannot write its KV");
+            return;
+        }
+        RAD_ISSUE(c, op_kv_stream_rows,
+                  brows(w.k, T), brows(w.v, T), praw(slot, RAD_I32, T),
+                  sv >= 2 ? kv_cache_ring(kv, layer) : kv_cache(kv, layer),
+                  praw(L.res, RAD_I32, L.blocks), praw2(plane, RAD_U8, n_rows, L.bbytes),
+                  praw(rowmap, RAD_I32, L.blocks));
+        if (staged) store_stage_identity(c, slot, T);
         return;
     }
     /* fn4 kvs_apart: on a stage funded beside the ring the streamed store writes the RING (resident blocks) and the

@@ -2383,6 +2383,15 @@ int Engine::stream_complete_blocks(const RadBatch* b, const StepPlan& plan) {
         int64_t queued = 0, failed = 0;
         int rc = nvmetier_complete(sv, ids.empty() ? nullptr : ids.data(),
                                    (int64_t)ids.size(), &queued, &failed);
+        /* S6: the other ranks' tiers serve their own resolves from their own device-written rows
+         * but own no store: they only retire the tails' rows (and mark the blocks final), or their
+         * planes fill with pinned rows. */
+        if (rc == RAD_OK && !ids.empty())
+            for (size_t r = 1; r < ranks_.size(); ++r) {
+                const RadBatch* br = lsched().batch_for((int)r);
+                const RadKVStream* s_r = br && i < (size_t)br->n_kv_groups ? br->kv[i].stream : nullptr;
+                if (s_r) (void)nvmetier_note_complete(s_r, ids.data(), (int64_t)ids.size());
+            }
         if (rc == RAD_OK && !tails.empty())
             rc = nvmetier_write_partials(sv, tails.data(), (int64_t)tails.size());
         if (rc != RAD_OK) {

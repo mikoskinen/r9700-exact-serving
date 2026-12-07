@@ -503,6 +503,9 @@ static const RadParamSpec pKvStoreStreamed[] = {
 static const RadOperandSpec oKvStoreStreamed[] = { OPD("k"), OPD("v"), OPD("slot_mapping"),
                                                    INOUT("kv_cache"), OPD("res"),
                                                    INOUT("host") };
+static const RadOperandSpec oKvStoreStreamedRows[] = { OPD("k"), OPD("v"), OPD("slot_mapping"),
+                                                       INOUT("kv_cache"), OPD("res"),
+                                                       INOUT("plane"), OPD("host_row") };
 
 static const RadParamSpec pRope[] = { P_INT("M"), P_INT("head_dim"), P_INT("n_head"),
                                       P_INT("n_head_kv"), P_F64("theta"), P_F64("scale"),
@@ -1729,6 +1732,10 @@ static const RadOpSchema kSchemas[] = {
 { "kv_store", ARR(pKvStore), ARR(oKvStore),
   "Writes k and v into the paged cache at slot_mapping; a negative slot is skipped. The cache is "
   "INOUT rather than the OUT docs/OPS.md draws, because the op touches only the mapped slots." },
+{ "kv_store_streamed_rows", ARR(pKvStoreStreamed), ARR(oKvStoreStreamedRows),
+  "kv_store_streamed with the host copy written into the layer's row plane through the id space's "
+  "block -> row map (the tier's store, design 1206 S6). The ring write is unchanged and ordered "
+  "before the resolve." },
 { "kv_store_streamed", ARR(pKvStoreStreamed), ARR(oKvStoreStreamed),
   "kv_store for a streamed group: writes the token's k and v into the group's host mirror ALWAYS, "
   "at the block's identity row, and into the ring slot only when the residency map says the block "
@@ -2886,6 +2893,9 @@ ROW("ref_kv_store", "kv_store", "attn", "scatter k and v into the paged cache", 
 ROW("ref_kv_store_streamed", "kv_store_streamed", "attn",
     "scatter k and v into the host mirror always and into the resident ring slot", DT_ANY,
     nullptr, 0, nullptr, nullptr, ref_kv_store_streamed, nullptr),
+ROW("ref_kv_store_streamed_rows", "kv_store_streamed_rows", "attn",
+    "scatter k and v into the tier's row plane always and into the resident ring slot", DT_ANY,
+    nullptr, 0, nullptr, nullptr, ref_kv_store_streamed_rows, nullptr),
 SIMPLE("ref_rope", "rope", "attn", "rotary embedding in place", DT_FLOAT, ref_rope),
 SIMPLE("ref_embed_attn", "embed_attn", "attn", "BF16 materialized encoder attention", "bf16/f32, i32 cu", ref_embed_attn),
 SIMPLE("ref_ministral_rope", "ministral_rope", "attn", "Ministral BF16 rotary", "bf16/f32 inout, i32 positions", ref_ministral_rope),

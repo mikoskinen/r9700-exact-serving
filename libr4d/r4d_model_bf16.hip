@@ -857,6 +857,81 @@ __global__ __launch_bounds__(kThreads) void kv_store_streamed_kernel(
     }
 }
 
+// The store of a streamed KV group into the tier's ROW PLANE (design 1206 §2's pinned class, S6):
+// the same two destinations as kv_store_streamed_kernel, except that the host copy is the block's
+// ROW, `plane[host_row[blk]]`, instead of the mirror's `host[blk]`. The residency map is still the
+// live device map, so the ring write is unchanged: a token writes its block's ring slot when the
+// resolve said the block is resident, and its row always. A block the map does not name (or names
+// outside [0, rows)) writes no row -- the engine reserves a row for every block a step writes, so
+// that is a bug the reference refuses and a kernel cannot report. The row is device-written HERE,
+// in the pass, before the resolve reads it: that is the whole reason the host cannot be the writer
+// (a host copy at the commit is one step behind the ahead-issued resolve).
+template <int BF16>
+__global__ __launch_bounds__(kThreads) void kv_store_streamed_rows_kernel(
+    const uint16_t* __restrict__ k, const uint16_t* __restrict__ v,
+    const int32_t* __restrict__ slot, uint8_t* __restrict__ kv,
+    const int32_t* __restrict__ res, uint8_t* __restrict__ plane,
+    const int32_t* __restrict__ host_row, uint32_t rows,
+    uint32_t head_dim, uint32_t kv_heads, uint32_t block_size, uint32_t blocks, uint32_t slots,
+    uint32_t k_ld, uint32_t v_ld, float k_inv, float v_inv) { R4D_IKA_ENTRY();
+    const uint32_t t = blockIdx.x;
+    const int32_t s = slot[t];
+    if (s < 0) return;
+    const uint32_t blk = (uint32_t)s / block_size, off = (uint32_t)s % block_size;
+    if (blk >= blocks) return;
+    const size_t EB = BF16 ? 2 : 1;
+    const size_t rbytes = (size_t)kv_heads * block_size * 2 * head_dim * EB;
+    const size_t so  = (size_t)off * 2 * head_dim * EB;
+    const int32_t r = host_row[blk];
+    uint8_t* const m = (r >= 0 && (uint32_t)r < rows) ? plane + (size_t)r * rbytes + so : nullptr;
+    const int32_t sl = res[blk];
+    /* A map entry outside [-1, slots) is not an address: treat it as absent. */
+    uint8_t* const c = (sl >= 0 && (uint32_t)sl < slots) ? kv + (size_t)sl * rbytes + so : nullptr;
+    const size_t head_step = (size_t)block_size * 2 * head_dim * EB;
+
+    for (uint32_t j = threadIdx.x * 4u; j < kv_heads * head_dim; j += kThreads * 4u) {
+        const uint32_t h = j / head_dim, d = j % head_dim;
+        uint8_t* const mrow = m ? m + (size_t)h * head_step : nullptr;
+        uint8_t* const crow = c ? c + (size_t)h * head_step : nullptr;
+        float kf[4], vf[4];
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            kf[e] = bf16_to_f32(k[(size_t)t * k_ld + j + (uint32_t)e]) * k_inv;
+            vf[e] = bf16_to_f32(v[(size_t)t * v_ld + j + (uint32_t)e]) * v_inv;
+        }
+        if constexpr (BF16) {
+            uint16_t* const mk = (uint16_t*)mrow;
+            uint16_t* const mv = mrow ? (uint16_t*)(mrow + (size_t)head_dim * 2) : nullptr;
+            uint16_t* const ck = crow ? (uint16_t*)crow : nullptr;
+            uint16_t* const cv = crow ? (uint16_t*)(crow + (size_t)head_dim * 2) : nullptr;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const uint16_t kb = f32_to_bf16(kf[e]), vb = f32_to_bf16(vf[e]);
+                if (mk) { mk[d + e] = kb; mv[d + e] = vb; }
+                if (ck) { ck[d + e] = kb; cv[d + e] = vb; }
+            }
+        } else {
+            int pk = 0, pv = 0;
+            pk = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(fmaxf(kf[0], -448.0f), 448.0f),
+                                                 fminf(fmaxf(kf[1], -448.0f), 448.0f), pk, false);
+            pk = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(fmaxf(kf[2], -448.0f), 448.0f),
+                                                 fminf(fmaxf(kf[3], -448.0f), 448.0f), pk, true);
+            pv = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(fmaxf(vf[0], -448.0f), 448.0f),
+                                                 fminf(fmaxf(vf[1], -448.0f), 448.0f), pv, false);
+            pv = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(fmaxf(vf[2], -448.0f), 448.0f),
+                                                 fminf(fmaxf(vf[3], -448.0f), 448.0f), pv, true);
+            if (mrow) {
+                *(uint32_t*)(mrow + d)        = (uint32_t)pk;
+                *(uint32_t*)(mrow + head_dim + d) = (uint32_t)pv;
+            }
+            if (crow) {
+                *(uint32_t*)(crow + d)        = (uint32_t)pk;
+                *(uint32_t*)(crow + head_dim + d) = (uint32_t)pv;
+            }
+        }
+    }
+}
+
 // The fp8_v4 store: K as kv_store_fp8 writes it, V as int4 in groups of 32 with an f16 scale
 // (absmax / 7). Four columns a thread as above, so a group of 32 is 8 lanes; head_dim is a multiple
 // of 32, so a group never straddles two heads. A token's row is `row` bytes. K6 is the k6_v4 store:
@@ -2557,6 +2632,64 @@ extern "C" int r4d_rad_kv_store_streamed(const RadArgs* a, RadStream stream) {
                     (const uint16_t*)r4d_addr(g.k), (const uint16_t*)r4d_addr(g.v),
                     (const int32_t*)r4d_addr(g.sm), (uint8_t*)r4d_addr(g.kv),
                     (const int32_t*)r4d_addr(res), (uint8_t*)r4d_addr(host),
+                    (uint32_t)g.head_dim, (uint32_t)g.kv_heads, (uint32_t)g.block_size,
+                    (uint32_t)blocks, (uint32_t)slots, (uint32_t)k_ld, (uint32_t)v_ld,
+                    k_inv, v_inv) == RAD_OK ? RAD_OK : RAD_E_DEVICE;
+}
+
+/* The tier's store (S6): kv_store_streamed's geometry and conversion, with the host copy written
+ * into the layer's ROW PLANE (`plane[host_row[block]]`) instead of the mirror. `res` is the id
+ * space's residency map (read, never written; its length is the id space) and `host_row` the id
+ * space's block -> row map (`-1` for a block with no row). A `host_row` shorter than the id space is
+ * refused. State faults are guarded, not refused (see kv_store_streamed_rows_kernel). */
+extern "C" int r4d_rad_kv_store_streamed_rows(const RadArgs* a, RadStream stream) {
+    KvStoreGeom g{};
+    const int rc = kv_store_geom(a, &g);
+    if (rc != RAD_OK) return rc;
+    if (g.kv->dtype != RAD_F8E4M3 && g.kv->dtype != RAD_BF16)
+        return R4D_NO(RAD_E_UNSUPPORTED);
+    if (g.head_dim % 4) return R4D_NO(RAD_E_SHAPE);
+
+    const RadTensor* res   = r4d_opt(a, 4);
+    const RadTensor* plane = r4d_opt(a, 6);
+    const RadTensor* hrow  = r4d_opt(a, 7);
+    if (!res || !plane || !hrow) return R4D_NO(RAD_E_INVAL);
+    if (res->dtype != RAD_I32 || !r4d_contig(res)) return R4D_NO(RAD_E_STRIDE);
+    if (hrow->dtype != RAD_I32 || !r4d_contig(hrow)) return R4D_NO(RAD_E_STRIDE);
+    if (plane->dtype != RAD_U8 || !r4d_contig(plane) || plane->rank != 2)
+        return R4D_NO(RAD_E_STRIDE);
+
+    const long long row    = g.kv_heads * g.block_size * 2 * g.head_dim *
+                             (g.kv->dtype == RAD_BF16 ? 2 : 1);
+    const long long rows   = plane->shape[0], slots = g.kv->shape[0];
+    const long long blocks = r4d_numel(res);
+    if (rows <= 0 || slots <= 0 || blocks <= 0 || row <= 0) return R4D_NO(RAD_E_SHAPE);
+    if (plane->shape[1] != row || plane->stride[0] != row) return R4D_NO(RAD_E_STRIDE);
+    if (r4d_numel(hrow) < blocks) return R4D_NO(RAD_E_SHAPE);
+
+    const double ks = r4d_getf(a, "k_scale", 1.0);
+    const double vs = r4d_getf(a, "v_scale", 1.0);
+    if (!(ks > 0.0) || !(vs > 0.0)) return R4D_NO(RAD_E_INVAL);
+
+    const long long k_ld = g.k_ld ? g.k_ld : g.kv_heads * g.head_dim;
+    const long long v_ld = g.v_ld ? g.v_ld : g.kv_heads * g.head_dim;
+    const bool bf16 = g.kv->dtype == RAD_BF16;
+    const float k_inv = bf16 ? 1.0f : (float)(1.0 / ks);
+    const float v_inv = bf16 ? 1.0f : (float)(1.0 / vs);
+    if (bf16)
+        return R4D_EMIT(stream, kv_store_streamed_rows_kernel<1>, dim3((uint32_t)g.T), dim3(kThreads),
+                        0, (const uint16_t*)r4d_addr(g.k), (const uint16_t*)r4d_addr(g.v),
+                        (const int32_t*)r4d_addr(g.sm), (uint8_t*)r4d_addr(g.kv),
+                        (const int32_t*)r4d_addr(res), (uint8_t*)r4d_addr(plane),
+                        (const int32_t*)r4d_addr(hrow), (uint32_t)rows,
+                        (uint32_t)g.head_dim, (uint32_t)g.kv_heads, (uint32_t)g.block_size,
+                        (uint32_t)blocks, (uint32_t)slots, (uint32_t)k_ld, (uint32_t)v_ld,
+                        k_inv, v_inv) == RAD_OK ? RAD_OK : RAD_E_DEVICE;
+    return R4D_EMIT(stream, kv_store_streamed_rows_kernel<0>, dim3((uint32_t)g.T), dim3(kThreads), 0,
+                    (const uint16_t*)r4d_addr(g.k), (const uint16_t*)r4d_addr(g.v),
+                    (const int32_t*)r4d_addr(g.sm), (uint8_t*)r4d_addr(g.kv),
+                    (const int32_t*)r4d_addr(res), (uint8_t*)r4d_addr(plane),
+                    (const int32_t*)r4d_addr(hrow), (uint32_t)rows,
                     (uint32_t)g.head_dim, (uint32_t)g.kv_heads, (uint32_t)g.block_size,
                     (uint32_t)blocks, (uint32_t)slots, (uint32_t)k_ld, (uint32_t)v_ld,
                     k_inv, v_inv) == RAD_OK ? RAD_OK : RAD_E_DEVICE;
