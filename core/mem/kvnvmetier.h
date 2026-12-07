@@ -242,7 +242,7 @@ public:
     struct HotCfg {
         bool    on = false;          /* RADIANCE_KV_NVME_HOT=1: the policy runs */
         bool    prefetch = false;    /* RADIANCE_KV_NVME_PREFETCH=1: fill free rows with the prediction */
-        int64_t sink = 1;            /* RADIANCE_KV_NVME_SINK: sink ids a step kept pinned (0 = none) */
+        int64_t sink = 1;            /* RADIANCE_KV_NVME_SINK: each sequence's sink pinned (0 = none; one such id a sequence) */
         int64_t local = 8;           /* RADIANCE_KV_NVME_LOCAL: the MOST RECENT local ids kept pinned */
         int64_t prefetch_max = 512;  /* RADIANCE_KV_NVME_PREFETCH_MAX: rows a step prefetch may fill */
         static HotCfg from_env();    /* the five switches above; all off by default */

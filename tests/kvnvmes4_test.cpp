@@ -335,9 +335,9 @@ TEST(the_sink_and_local_feed_is_the_block_tables) {
     a.set({ 10, 11, 12, 13, 14 });   /* 20 tokens: 5 complete */
     b.set({ 20, 21, 22, 23 });       /* 16 tokens: 4 complete */
     NVMeTierFeed multi;
-    nvmetier_feed_seq(a.ids, 4, 20, 0, 1, 2, &multi);                              /* sink 10, local 13,14 */
-    nvmetier_feed_seq(b.ids, 4, 16, 0, 1 - (int64_t)multi.sink.size(), 2, &multi); /* sink budget spent */
-    REQUIRE_EQ((int64_t)multi.sink.size(), int64_t{1});
+    nvmetier_feed_seq(a.ids, 4, 20, 0, 1, 2, &multi);   /* sink 10, local 13,14 */
+    nvmetier_feed_seq(b.ids, 4, 16, 0, 1, 2, &multi);   /* sink 20, local 22,23: every sequence's */
+    REQUIRE_EQ((int64_t)multi.sink.size(), int64_t{2});
     REQUIRE_EQ((int64_t)multi.local.size(), int64_t{4});
     const int32_t sel[] = { 30 };
     KVNvmeTier::HotSet s;
@@ -346,13 +346,13 @@ TEST(the_sink_and_local_feed_is_the_block_tables) {
     s.sel = sel; s.n_sel = 1;
     s.local_per_seq = true;
     REQUIRE_EQ(f.tier.hot_step(s), RAD_OK);
-    CHECK_EQ(f.tier.pinned_rows(), int64_t{6});   /* 10; 13, 14, 22, 23; 30 */
-    for (int32_t x : { 10, 13, 14, 22, 23, 30 }) {
+    CHECK_EQ(f.tier.pinned_rows(), int64_t{7});   /* 10, 20; 13, 14, 22, 23; 30 */
+    for (int32_t x : { 10, 13, 14, 20, 22, 23, 30 }) {
         CHECK_EQ(f.tier.kind_of(x), kPinned);
         CHECK_EQ(f.mismatch(x), int64_t{0});
     }
     /* The ids that were not in the feed are not resident. */
-    for (int32_t x : { 11, 12, 15, 20, 21 }) CHECK_EQ(f.tier.kind_of(x), kFree);
+    for (int32_t x : { 11, 12, 15, 21 }) CHECK_EQ(f.tier.kind_of(x), kFree);
 
     /* A wrong feed would pin the wrong set: the whole table as local (per-sequence off) keeps only
      * its last two entries, which is what S3's single-list rule says -- the two forms differ. */

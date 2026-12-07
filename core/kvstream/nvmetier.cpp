@@ -226,8 +226,8 @@ void nvmetier_feed_seq(const std::vector<int32_t>& table, int64_t block_tokens, 
     const int64_t complete = about > 0 ? about / block_tokens : 0;
     /* The sink: block at absolute position 0, i.e. table[0] while the table still starts there (a
      * FULL group's does; a window group's recycled prefix does not, and the tier does not stream it).
-     * `want_sink` is the count still to take (the caller passes cfg.sink less the ids already in
-     * feed->sink), so any positive value admits this sequence's sink. */
+     * `want_sink` is the configured count: any positive value takes this sequence's sink (there is
+     * exactly one such id a sequence). */
     if (want_sink > 0 && complete >= 1 && first_block_pos == 0 && table[0] >= 0)
         feed->sink.push_back(table[0]);
     /* The local tail: the last want_local of the complete blocks. */

@@ -107,8 +107,9 @@ NVMeTierHotCfg nvmetier_hot_cfg();
  * position `table[0]` covers (0 for a full group), `block_tokens` the group's page. Complete blocks
  * are `table[0 .. (seq_tokens - first_block_pos)/block_tokens)`; a partial tail is never pinned. The
  * sink (the block at position 0) is pinned once it is complete. A table entry below 0 or outside the
- * group's id space is skipped by the tier. `want_sink` is the count still to take (the caller passes
- * cfg.sink less the ids already in feed->sink), `want_local` the per-sequence tail length. */
+ * group's id space is skipped by the tier. `want_sink` > 0 takes this sequence's sink (there is one
+ * such id), `want_local` is the per-sequence tail length; both are the configured counts, applied to
+ * every sequence (the design's sink is every running sequence's block at position 0). */
 void nvmetier_feed_seq(const std::vector<int32_t>& table, int64_t block_tokens, int64_t seq_tokens,
                        int64_t first_block_pos, int64_t want_sink, int64_t want_local,
                        NVMeTierFeed* feed);

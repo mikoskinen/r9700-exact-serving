@@ -2251,13 +2251,11 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
                     const KVGroupPlan* gp = ranks_[0]->kv.plan(g);
                     const int64_t bs = gp ? gp->block_size : 0;
                     if (seqs && bs > 0) {
-                        for (uint64_t q : *seqs) {
-                            const int64_t want_sink = hc.sink - (int64_t)feed.sink.size();
+                        for (uint64_t q : *seqs)
                             nvmetier_feed_seq(ranks_[0]->kv.block_table(q, g), bs,
                                               ranks_[0]->kv.seq_tokens(q),
                                               ranks_[0]->kv.first_block_pos(q, g),
-                                              want_sink > 0 ? 1 : 0, hc.local, &feed);
-                        }
+                                              hc.sink, hc.local, &feed);
                     }
                 }
                 /* A refused payload (or, with NOMIRROR, an absent block) is logged by name inside
