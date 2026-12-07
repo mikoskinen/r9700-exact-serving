@@ -1035,11 +1035,15 @@ int KVNvmeTier::ensure_ids_pooled(const int32_t* ids, int64_t n, int64_t* fetche
         if (dup != reserved.end()) { plan.push_back(Plan{ActHit, b, dup->second, -1}); continue; }
 
         if (!is_final(b)) {
-            /* No row, no copy, no error (the caller reads the mirror); NOMIRROR makes a selection
-             * of a non-final block a bug and fails the step, exactly as ensure() does. `not_final`
-             * is counted here for the failing id (ensure() counts it before it fails); every other
-             * counter of a skip is taken in the publish pass, which stops in id order. */
-            if (nomirror_) { ++not_final; ++absent; ++fills_failed; rc = RAD_E_STATE; break; }
+            /* A block still being written: NO row, NO copy, NO error -- the pass's own mask covers
+             * its positions and the stage fill skips it, exactly as ensure() answers a sequential
+             * caller. The pooled path used to fail this under NOMIRROR (`absent`, RAD_E_STATE) while
+             * the sequential path returned RAD_OK, so the POOL arm's d1 failed on a tail/gap block
+             * the no-pool cell serves (07.12. night, cell E). The strictness that matters is the
+             * FINAL block with no source, which the tier's store arm already fails by name. */
+            /* the counters of a skip are taken in the publish pass, which stops in id order --
+             * the same place ensure()'s sequential caller counts them (the pool fixture checks
+             * that the two paths' counters are identical) */
             plan.push_back(Plan{ActSkip, b, -1, -1});
             continue;
         }
