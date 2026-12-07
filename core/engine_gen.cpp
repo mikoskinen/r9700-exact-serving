@@ -62,6 +62,9 @@ int Engine::gen_loop() {
         /* A hybrid model's recurrent state: the slots a newly admitted request was granted. */
         clear_fresh_states();
         if (const int ps = prepare_release(b); ps < 0) return stop(ps);
+        /* kv nvme S6: a streamed group's stage ranges into every rank's rows before the release
+         * (a generator program declares none: this is the rule's one place, not a special case). */
+        if (const int fs = kvstream_stage_fetch(lsched(), b); fs < 0) return stop(fs);
         for (auto& rk : ranks_) rk->ctx.set_gen_lora_slot(gen_->lora_slot());
         issue_what_.store(kIssueModel, std::memory_order_release);
         step_batch_.store(b, std::memory_order_release);

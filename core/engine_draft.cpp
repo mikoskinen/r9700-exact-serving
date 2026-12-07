@@ -797,6 +797,11 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
         }
 
         const auto tC = std::chrono::steady_clock::now();
+        /* kv nvme S6: this pass's stage ranges into every rank's rows before the release. The MTP
+         * history pass stages every sequence's whole history, so it is the pass the fetch exists
+         * for; one verdict for the group (kvstream_stage_fetch) fails the step on every rank here,
+         * with every rank parked, instead of leaving one rank to skip its issue. */
+        if (const int fs = kvstream_stage_fetch(lsched(), db); fs < 0) return fs;
         issue_what_.store(kIssueAll, std::memory_order_release);
         step_batch_.store(db, std::memory_order_release);
         /* Timed separately: the first crossing releases the parked ranks (the wake), the second
@@ -1123,6 +1128,9 @@ int Engine::block_pass(const RadBatch* db, const char* what, int step) {
             return s;
         }
     }
+    /* kv nvme S6: this pass's stage ranges into every rank's rows before the release (one verdict
+     * for the group; kvstream_stage_fetch). */
+    if (const int fs = kvstream_stage_fetch(lsched(), db); fs < 0) return fs;
     issue_what_.store(kIssueAll, std::memory_order_release);
     step_batch_.store(db, std::memory_order_release);
     barrier_->arrive_and_wait();

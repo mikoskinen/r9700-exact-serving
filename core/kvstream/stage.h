@@ -73,6 +73,17 @@ namespace rad {
  * step's view (core/sched/batch.cpp) does not link the driver. */
 void kvstream_enter(Ctx* c, const RadBatch* b);
 
+/* S6 (NOMIRROR): the stage ranges the pass `b` fetches into tier rows for group `i` -- the seam's
+ * own choice (the slot view stages nothing; a CST build's translated ranges; else the step's
+ * bound ranges, lever RIDE's prefill half for a riding pass). Null when the pass stages nothing,
+ * the group has no stage, or the tier is not in rows mode. Read by Engine::kvstream_stage_fetch
+ * while every rank is parked, so the group's fetch and the seam name the same blocks. */
+const std::vector<KVStageRun>* kvstream_pass_stage_runs(Ctx* c, const RadBatch* b, int i);
+
+/* The block ids those ranges name (run.off / block_bytes), sorted and deduped. */
+void kvstream_run_ids(const std::vector<KVStageRun>& runs, int64_t block_bytes,
+                      std::vector<int32_t>* ids);
+
 /* At most this many ranges a layer's list: gaps of at most kStageGapBlocks are copied through, and
  * past the cap the smallest gaps are, so a fragmented table stays one short list. */
 constexpr int     kStageMaxRuns   = 256;

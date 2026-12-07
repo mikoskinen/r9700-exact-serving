@@ -3703,6 +3703,25 @@ The mirror's readers, and where each one stands (the carve stays until all are r
   `KVStreamStore::cost` charges no host mirror, so the host gate and the kit's fit lose the term.
   HSHARE has nothing to share under NOMIRROR.
 
+**The stage's fetch is the GROUP'S, before the pass is released.** A staged pass fills its stage
+from the tier's rows, and the pass's own selection need not have rowed every block its ranges name
+(the MTP head's history pass stages every sequence's whole history), so the ranges are fetched
+through the S2 driver first. Under NOMIRROR each rank's stage reads its OWN rows and the store is
+one rank's, so the fetch can succeed on one rank and fail on another; decided per rank inside the
+pass, the failing rank would skip the group's setup and its issue gate would cut its kernels, while
+its peers issued theirs and waited on the device collectives for a rank that would never arrive --
+the 07.12 NOMIRROR stop's hang (a futexed step thread in `RankBarrier::arrive_and_wait` beside two
+ranks in `kfd_wait_on_events`). The fetch is therefore taken with every rank parked, by the step
+thread, before the release (`Engine::kvstream_stage_fetch` at every release point; the ranges are
+`kvstream_pass_stage_runs`, the seam's own choice, so the engine and `kvstream_enter` name the same
+blocks). `nvmetier_fetch_group` answers ONE verdict for the whole group: every rank is fetched in
+rank order, and RAD_OK only when every rank served every id; otherwise the first failing rank's
+status with the block named and its BLKDBG history, so the step fails once, for every rank, and no
+rank enters the pass. The driver also applies S4's rule to every read path: under NOMIRROR an id it
+left with no row has no source, so the driver fails it (`absent`), whatever the tier's sequential
+`ensure()` answers a direct caller. Mirror mode fetches nothing: there a miss is a cache event (the
+kernel reads the mirror), never a step failure.
+
 #### Not yet: skipping the mirror carve under NOMIRROR
 
 The mirror is still allocated under NOMIRROR (`KVStreamStore::alloc` has no NOMIRROR branch; gate C

@@ -97,6 +97,18 @@ struct NVMeTierFeed {
 int nvmetier_fetch(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t* fetched = nullptr,
                    int64_t* missing = nullptr, const NVMeTierFeed* feed = nullptr);
 
+/* THE GROUP'S FETCH (the stage seam, S6 rows mode): make every id resident in EVERY rank's tier of
+ * the group and answer ONE verdict for the whole group. Every rank's resolve and stage read their
+ * own rows, so the fetch cannot be decided per rank: under NOMIRROR a rank that failed alone would
+ * skip the pass's setup while its peers issue theirs and wait on the device collectives for kernels
+ * it never launches (the 07.12 NOMIRROR stop's hang). RAD_OK only when every rank served every id;
+ * otherwise the status of the FIRST rank (in the order given) that failed, with `*bad_rank` and
+ * `*bad_block` naming it -- the same answer for every rank, so the engine fails the step once,
+ * before any rank is released. `fetched` / `missing` sum the ranks. */
+int nvmetier_fetch_group(const RadKVStream* const* sv, int n_ranks, const int32_t* ids, int64_t n,
+                         int64_t* fetched = nullptr, int64_t* missing = nullptr,
+                         int* bad_rank = nullptr, int32_t* bad_block = nullptr);
+
 /* THE PER-COMMIT CALL (S5): the blocks a step has just COMPLETED (whole blocks whose last token
  * this step committed). It marks them FINAL -- the precondition for a row, so a reused or partial
  * block id can never be served from another block's row (the 07.12 gate A exactness defect) -- and,

@@ -147,6 +147,9 @@ int Engine::run_encodes() {
             const RadBatch* b = sched_.build_encoder(parts, enc_step_++, enc);
             if (!b) return RAD_E_STATE;
             RAD_TRY(prepare_release(b));
+            /* kv nvme S6: the pass's stage ranges into every rank's rows before the release (an
+             * encoder declares no streamed KV: the rule's one place, not a special case). */
+            RAD_TRY(kvstream_stage_fetch(sched_, b));
             /* Read the output address after prepare_release: a pass runs at the arena's full plan
              * (Engine::arena_step), and a buffer's offset differs per level. */
             void* out = r0.ctx.buf_ptr(enc.out);

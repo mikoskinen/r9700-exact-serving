@@ -805,6 +805,9 @@ int Engine::lane_head(int lane, const RadBatch* b) {
     const int band_pre = pp_band_pre_;
     pp_band_pre_ = -1;
     if (const int ps = prepare_release(b); ps < 0) return ps;
+    /* kv nvme S6: the head's stage ranges into every rank's rows before the release (one verdict
+     * for the group; Engine::kvstream_stage_fetch). */
+    if (const int fs = kvstream_stage_fetch(lsched(), b); fs < 0) return fs;
     if (!pp_trunk_pending_[lane]) {
         RAD_ERR("two-node pipeline: lane %d's step %d was released without its build", lane, b->step);
         return RAD_E_STATE;
@@ -2397,6 +2400,8 @@ int Engine::lane_tail(int lane, const RadBatch* b, StepOut& so, std::vector<uint
 int Engine::lane_tail_model(int lane, const RadBatch* b) {
     lane_select(lane);
     if (const int ps = prepare_release(b, /*switches=*/false); ps < 0) return ps;
+    /* kv nvme S6: the tail's stage ranges into every rank's rows before the release. */
+    if (const int fs = kvstream_stage_fetch(lsched(), b); fs < 0) return fs;
     pp_set_pass(lane, RAD_PP_PART_TAIL, 0, 0, 0, 0, pp_tband_of(lane));   /* tp8 loop D39: from t - j on a tail band step */
     issue_what_.store(kIssueModel, std::memory_order_release);
     step_batch_.store(b, std::memory_order_release);
@@ -2426,6 +2431,8 @@ int Engine::lane_head_seg(int lane, const RadBatch* b, int s0, int s1, bool firs
     if (first) {
         clear_fresh_states();
         if (const int ps = prepare_release(b); ps < 0) return ps;
+        /* kv nvme S6: the first segment carries the release; fetch the pass's stage ranges once. */
+        if (const int fs = kvstream_stage_fetch(lsched(), b); fs < 0) return fs;
         if (!pp_trunk_pending_[lane]) {
             RAD_ERR("two-node pipeline: lane %d's step %d was released without its build", lane, b->step);
             return RAD_E_STATE;
@@ -2473,6 +2480,8 @@ int Engine::lane_head_seg(int lane, const RadBatch* b, int s0, int s1, bool firs
 int Engine::lane_tail_seg(int lane, const RadBatch* b, int s0, int s1) {
     lane_select(lane);
     if (const int ps = prepare_release(b, /*switches=*/false); ps < 0) return ps;
+    /* kv nvme S6: this tail segment's stage ranges into every rank's rows before its release. */
+    if (const int fs = kvstream_stage_fetch(lsched(), b); fs < 0) return fs;
     pp_set_pass(lane, RAD_PP_PART_TAIL, s0, s1, 0, 0, pp_tband_of(lane));
     issue_what_.store(kIssueModel, std::memory_order_release);
     step_batch_.store(b, std::memory_order_release);
@@ -2587,6 +2596,9 @@ int Engine::lane_tail_issue(int lane, const RadBatch* b, StepOut& so, std::vecto
      * part went ahead (lane_tail_model), so this release issues the sampler alone, at the level that part set. */
     if (!model_done) {
         if (const int ps = prepare_release(b, /*switches=*/false); ps < 0) return ps;
+        /* kv nvme S6: a tail whose model part goes out with this release fetches its stage ranges
+         * into every rank's rows first; a sampler-only release (model_done) runs no pass. */
+        if (const int fs = kvstream_stage_fetch(lsched(), b); fs < 0) return fs;
         /* tp8 dev M9: the last of a BG step's tail segments (from boundary tail_seg0_ to the end) with its sampler */
         pp_set_pass(lane, RAD_PP_PART_TAIL, tail_seg0_, tail_seg0_ > 0 ? RAD_PP_SEG_END : 0, 0, 0, pp_tband_of(lane));   /* tp8 loop D39 */
         issue_what_.store(embedding_ ? kIssueModel : kIssueAll, std::memory_order_release);

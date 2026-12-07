@@ -845,6 +845,12 @@ private:
     int  issue_ahead(const RadBatch** out);
     /* The arena level and the followers' pools, before any release that runs a forward pass. */
     int  prepare_release(const RadBatch* b, bool switches = true);
+    /* kv nvme S6: the pass's stage ranges fetched into EVERY rank's tier rows, before its release
+     * (rows mode only). One verdict for the group: a block no rank can serve fails the step here,
+     * with the rank, the block and its BLKDBG history, so no rank enters the pass and no rank takes
+     * an early exit its peers' device collectives wait for. Called with every rank parked, after
+     * prepare_release (which installed the runs) and before the release barrier. */
+    int  kvstream_stage_fetch(Scheduler& q, const RadBatch* b);
     /* The fn4 values apply_pending handed over, to their owners (prepare_release; a pipeline's
      * follower after it applied the leader's requests). */
     void fn4_apply_changes(const int* sw);

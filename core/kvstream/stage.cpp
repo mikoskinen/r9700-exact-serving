@@ -63,36 +63,55 @@ static void kvstage_begin_pass() {
 
 /* S6 (NOMIRROR): the stage's runs name blocks the fill reads from their ROWS, and the step's own
  * selection need not cover them (the MTP head's history pass stages every sequence's whole
- * history). Feed those ids through the S2 fetch driver BEFORE the pass -- the one mechanism that
+ * history). Those ids go through the S2 fetch driver BEFORE the pass -- the one mechanism that
  * makes a store-only block resident in a row -- so the fill can never find a block the build
  * named and nobody reserved: the ring fills rows for the blocks it has, a resident block is a
- * no-op, and a block with neither a row nor a store extent fails the step by name here, where the
- * cause is. Rows the fetch fills get the free hook's one-commit deferral like any other. */
-static bool stage_fetch_runs(Ctx* c, const RadKVStream* sv, const std::vector<KVStageRun>& runs) {
-    if (!sv || sv->block_bytes <= 0 || runs.empty() || !nvmetier_rows_mode()) return true;
-    thread_local std::vector<int32_t> ids;
-    ids.clear();
-    const int64_t bb = sv->block_bytes;
+ * no-op, and a block with neither a row nor a store extent fails the step by name, where the
+ * cause is. Rows the fetch fills get the free hook's one-commit deferral like any other.
+ *
+ * THE FETCH IS THE GROUP'S, NOT THE RANK'S. Which run set a pass stages is decided here, once, so
+ * the engine's pre-release fetch (Engine::kvstream_stage_fetch, every rank, before any rank is
+ * released into the pass) and the seam name exactly the same blocks. It is not done per rank in
+ * kvstream_enter: a rank that failed the fetch alone would skip the group's setup and its issue
+ * gate would cut its kernels from the pass, while its peers issue theirs and wait on the device
+ * collectives for a rank that will never arrive -- the 07.12 NOMIRROR stop's hang (a futexed step
+ * thread in RankBarrier::arrive_and_wait beside two ranks in kfd_wait_on_events). A seam decision
+ * that can change the pass must be taken while the ranks are parked and applied to all of them. */
+
+/* The stage ranges the pass's seam fetches into tier rows: kvstream_enter's own choice for group
+ * `i` -- the slot view stages nothing, a CST build's translated ranges, else the step's bound
+ * ranges (lever RIDE: the prefill half's for a riding pass). Null when the pass stages nothing,
+ * the group has no stage, or the tier is not in rows mode (the mirror is the source then, and a
+ * cache miss is not a step failure). */
+const std::vector<KVStageRun>* kvstream_pass_stage_runs(Ctx* c, const RadBatch* b, int i) {
+    if (!c || !b || i < 0 || i >= b->n_kv_groups || !b->kv[i].stream) return nullptr;
+    if (!nvmetier_rows_mode()) return nullptr;
+    KVPoolBinding* kb = c->kv_binding(b->kv[i].group);
+    if (!kb || !kb->has_stage) return nullptr;
+    if (kb->has_slots && kb->slot_table && b->kv[i].block_table == kb->slot_table) return nullptr;
+    if (kb->has_cst || kvstream_cst_tokens() > 0) {
+        if (kv_pass_view(b->phase, b->n_tok, b->n_seq, b->n_spec) == KVView::Stage) {
+            /* a build the seam refuses (its table is not the translated one) names no runs; the
+             * refusal itself is kvstream_enter's and is deterministic on every rank */
+            if (!kb->cst_table || b->kv[i].block_table != kb->cst_table) return nullptr;
+            return &kvcst().runs;
+        }
+    }
+    if (!kb->has_ride_runs) return nullptr;
+    return kvstream_ride_step(b) ? &kb->stage_runs_ride : &kb->stage_runs_full;
+}
+
+void kvstream_run_ids(const std::vector<KVStageRun>& runs, int64_t block_bytes,
+                      std::vector<int32_t>* ids) {
+    ids->clear();
+    if (block_bytes <= 0) return;
     for (const KVStageRun& r : runs) {
         if (r.off < 0 || r.bytes <= 0) continue;
-        const int64_t b0 = r.off / bb, b1 = (r.off + r.bytes - 1) / bb;
-        for (int64_t k = b0; k <= b1; ++k) ids.push_back((int32_t)k);
+        const int64_t b0 = r.off / block_bytes, b1 = (r.off + r.bytes - 1) / block_bytes;
+        for (int64_t k = b0; k <= b1; ++k) ids->push_back((int32_t)k);
     }
-    std::sort(ids.begin(), ids.end());
-    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-    if (ids.empty()) return true;
-    int64_t f = 0, m = 0;
-    if (nvmetier_fetch(sv, ids.data(), (int64_t)ids.size(), &f, &m) != RAD_OK) {
-        /* the fetch's own report names the block; the step fails where the cause is */
-        static std::atomic<int> said{0};
-        if (!(said.fetch_or(1) & 1))
-            RAD_ERR("kv streaming: the stage's runs name a block the NVMe store does not hold "
-                    "(NOMIRROR): the stage cannot be filled from it, so the step fails by name");
-        rad_step_fail(c, "kv streaming: the stage's runs name a block with neither a resident row "
-                         "nor a store extent (NOMIRROR): the step fails by name");
-        return false;
-    }
-    return true;
+    std::sort(ids->begin(), ids->end());
+    ids->erase(std::unique(ids->begin(), ids->end()), ids->end());
 }
 
 void kvstream_enter(Ctx* c, const RadBatch* b) {
@@ -135,7 +154,6 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
                 kb->cst_on = true;
                 kb->ride = kb->depth == 1 && kb->stage_apart && kvstream_ride_step(b);
                 kb->stage_runs = kvcst().runs;
-                if (!stage_fetch_runs(c, b->kv[i].stream, kb->stage_runs)) continue;
                 /* the build kept the decode rows' ids exactly when it rode: a pass riding otherwise would resolve slots as
                  * ids, or read ids as slots */
                 if (kb->ride != kvcst().ride) {
@@ -167,7 +185,6 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
         if (kb->has_ride_runs) {
             kb->ride = kb->depth == 1 && kb->stage_apart && kvstream_ride_step(b);
             kb->stage_runs = kb->ride ? kb->stage_runs_ride : kb->stage_runs_full;
-            if (!stage_fetch_runs(c, b->kv[i].stream, kb->stage_runs)) continue;
         }
         /* Back on the ring after a staged pass, the residency maps describe bytes the stage has
          * overwritten. A staged pass copies whole layers to the pool at block-id identity (block b

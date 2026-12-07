@@ -196,6 +196,18 @@ NVMeTierView nvmetier_view(const RadKVStream* st, int64_t layer) {
     return v;
 }
 
+/* The first id a fetch left without a row: the one that stopped it (every path reserves in id
+ * order). */
+static int32_t first_unserved(const Entry* e, const int32_t* ids, int64_t n) {
+    if (!e) return -1;
+    for (int64_t i = 0; i < n; ++i) {
+        const int32_t b = ids[i];
+        if (b < 0 || b >= (int32_t)e->tier.blocks()) continue;
+        if (e->tier.row_of(b) < 0) return b;
+    }
+    return -1;
+}
+
 int nvmetier_fetch(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t* fetched,
                    int64_t* missing, const NVMeTierFeed* feed) {
     if (fetched) *fetched = 0;
@@ -230,6 +242,20 @@ int nvmetier_fetch(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t
         if (missing) *missing = m;
     }
     if (fetched) *fetched = f;
+    if (rc == RAD_OK && e->tier.nomirror()) {
+        /* S4's rule, for EVERY read path: with the mirror off a block the driver left with no row
+         * has no source. The tier's sequential ensure() answers "not final, no row" as a cache
+         * event (S5's tail rule, for a direct caller that reads the mirror); the DRIVER must not --
+         * its ids are a pass's stage ranges, whose fill reads rows, and a refusal inside the pass
+         * is per rank (the divergence the group fetch exists to prevent). Counted `absent`, failed
+         * by name; `not_final` was already counted by the path that looked. */
+        const int32_t b = first_unserved(e, ids, n);
+        if (b >= 0) {
+            ++e->tier.absent;
+            ++e->tier.fills_failed;
+            rc = RAD_E_STATE;
+        }
+    }
     if (rc != RAD_OK) {
         /* With the mirror this is a CACHE event (the plane had no row: the kernel reads the mirror),
          * not a step failure; under NOMIRROR it is the fatal one. Counted always (fills failed /
@@ -251,6 +277,45 @@ int nvmetier_fetch(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t
                     (long long)e->tier.io_fail.load());
         }
     }
+    return rc;
+}
+
+/* The group fetch's naming of a failure. Caller holds g_mu. */
+static int32_t first_unserved_locked(const RadKVStream* st, const int32_t* ids, int64_t n) {
+    const Geom g = geom_of(st);
+    if (g.blocks <= 0) return -1;
+    return first_unserved(entry_locked(st, g), ids, n);
+}
+
+int nvmetier_fetch_group(const RadKVStream* const* sv, int n_ranks, const int32_t* ids, int64_t n,
+                         int64_t* fetched, int64_t* missing, int* bad_rank, int32_t* bad_block) {
+    if (fetched) *fetched = 0;
+    if (missing) *missing = 0;
+    if (bad_rank) *bad_rank = -1;
+    if (bad_block) *bad_block = -1;
+    if (!sv || n_ranks <= 0 || !ids || n <= 0) return RAD_OK;
+    int rc = RAD_OK, failed_rank = -1;
+    int32_t failed_block = -1;
+    int64_t f = 0, m = 0;
+    for (int r = 0; r < n_ranks; ++r) {
+        if (!sv[r]) continue;   /* a rank with no view of the group: nothing it could hold */
+        int64_t fr = 0, mr = 0;
+        const int rrc = nvmetier_fetch(sv[r], ids, n, &fr, &mr);
+        f += fr;
+        m += mr;
+        if (rrc != RAD_OK && failed_rank < 0) {
+            /* The rank and the block that stopped the group, named once. A later rank's failure
+             * does not change the verdict: the lowest failing rank is the answer every rank gets. */
+            failed_rank = r;
+            std::lock_guard<std::mutex> lk(g_mu);
+            failed_block = first_unserved_locked(sv[r], ids, n);
+            rc = rrc;
+        }
+    }
+    if (fetched) *fetched = f;
+    if (missing) *missing = m;
+    if (bad_rank) *bad_rank = failed_rank;
+    if (bad_block) *bad_block = failed_block;
     return rc;
 }
 

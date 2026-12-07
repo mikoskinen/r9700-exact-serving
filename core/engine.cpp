@@ -1092,6 +1092,55 @@ int Engine::prepare_release(const RadBatch* b, bool switches) {
     return RAD_OK;
 }
 
+/* kv nvme S6: the stage's runs fetched into every rank's tier rows, ONCE for the group, before the
+ * pass is released (design/NVME-KV-DESIGN-1206.md §2 "Host cache"; kvstream/stage.h's seam). The
+ * runs are the seam's own choice (kvstream_pass_stage_runs), so the engine and the seam name
+ * exactly the blocks the fill will read. One verdict for the whole group: under NOMIRROR every
+ * rank's resolve and stage read their own rows, and the store is rank 0's, so a fetch can succeed
+ * on one rank and fail on another; decided per rank inside the pass, the failing rank would skip
+ * the group's setup while its peers issue their kernels and wait on the device collectives for
+ * the kernels it never launches -- the 07.12 NOMIRROR stop's hang (a futexed step thread in
+ * RankBarrier::arrive_and_wait beside two ranks in kfd_wait_on_events). Failing here fails the
+ * step on every rank: none is released into the pass. Mirror mode fetches nothing: there a miss is
+ * a cache event (the kernel reads the mirror), never a step failure, so the mode stays byte for
+ * byte. */
+int Engine::kvstream_stage_fetch(Scheduler& q, const RadBatch* b) {
+    if (!b || ranks_.empty() || !nvmetier_rows_mode()) return RAD_OK;
+    std::vector<int32_t> ids;
+    std::vector<const RadKVStream*> sv(ranks_.size(), nullptr);
+    for (int i = 0; i < b->n_kv_groups; ++i) {
+        const std::vector<KVStageRun>* runs = kvstream_pass_stage_runs(&ranks_[0]->ctx, b, i);
+        if (!runs || runs->empty()) continue;
+        const int64_t bb = b->kv[i].stream ? b->kv[i].stream->block_bytes : 0;
+        kvstream_run_ids(*runs, bb, &ids);
+        if (ids.empty()) continue;
+        /* Each rank's own view of the group: its rows and (S6) its resolve's copy source. */
+        for (size_t r = 0; r < ranks_.size(); ++r) {
+            const RadBatch* br = q.batch_for((int)r);
+            sv[r] = br && i < br->n_kv_groups ? br->kv[i].stream : (r == 0 ? b->kv[i].stream : nullptr);
+        }
+        int64_t f = 0, m = 0;
+        int bad_rank = -1;
+        int32_t bad_block = -1;
+        const int rc = nvmetier_fetch_group(sv.data(), (int)sv.size(), ids.data(),
+                                            (int64_t)ids.size(), &f, &m, &bad_rank, &bad_block);
+        if (rc != RAD_OK) {
+            /* BLKDBG: the refused block's whole row-map history (reserve/fill/forget/evict with the
+             * actor), then the group's failure by name. The same message every rank sees. */
+            if (bad_rank >= 0 && (size_t)bad_rank < sv.size() && sv[(size_t)bad_rank] && bad_block >= 0)
+                rad_kv_nvme_dump_block((const void*)sv[(size_t)bad_rank], (long long)bad_block);
+            RAD_ERR("kv streaming: the stage's runs name a block the NVMe store cannot serve (NOMIRROR): "
+                    "rank %d block %d has neither a resident row nor a store extent, so step %d fails "
+                    "by name on every rank before its pass is released (group %d: %lld block(s), %lld "
+                    "row(s) filled, %lld left with no row)",
+                    bad_rank, bad_block, b->step, i, (long long)ids.size(), (long long)f,
+                    (long long)m);
+            return rc;
+        }
+    }
+    return RAD_OK;
+}
+
 /* fn4: the switch values apply_pending handed over (kNoChange where none), to their owners -- the
  * scheduler's setters, the engine's own levers, every rank's mover and heat engine. Every rank thread
  * is parked. A pipeline's follower runs the same (tp8 S4: its placement levers). */
@@ -1341,6 +1390,9 @@ int Engine::issue_ahead(const RadBatch** out) {
     RAD_TRY(advance_all(ADV_TRUNK, 0, false));
     }
     RAD_TRY(prepare_release(nb));
+    /* kv nvme S6: the step issued ahead is released below; its stage ranges are fetched into every
+     * rank's rows first, as the trunk's (kvstream_stage_fetch). */
+    if (const int fs = kvstream_stage_fetch(sched_, nb); fs < 0) return fs;
     issue_what_.store(kIssueModel, std::memory_order_release);
     step_batch_.store(nb, std::memory_order_release);
     const int pf1_ci = pf1_mark_a(nb, nca ? &sched_.plan_next() : nullptr);   /* qfn-on-ds RADIANCE_PF_TIMELINE (the ranks are parked) */
@@ -1730,6 +1782,9 @@ int Engine::step_loop() {
                 build_status_ = RAD_OK;
             }
             if (const int ps = prepare_release(b); ps < 0) return fail_loop(ps);
+            /* kv nvme S6: the pass's stage ranges into every rank's rows, one verdict for the group
+             * (kvstream_stage_fetch). Fails here, with every rank still parked, or not at all. */
+            if (const int fs = kvstream_stage_fetch(lsched(), b); fs < 0) return fail_loop(fs);
             /* tp8 S4: the follower runs this step's other layers from the same staging. */
             if (pp_link_) {
                 if (!pp_trunk_pending_[0]) {
