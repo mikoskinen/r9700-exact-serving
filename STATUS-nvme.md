@@ -123,6 +123,16 @@ g5-mir (mirror fast cell, KVS_CTX 5,592,404, must be 7/7 and the pass trace must
 logs/gatec-chain5.log ends each cell with `<name> rc N: ...`. Report fields: plan (x1M), cold
 time/tok/s, req + out tok/s (AX cells), absent 0 / stale 0 / bad 0 / VERIFY / identity (rule A + B).
 
+## CHAIN 5 PARTIAL RESULTS (07.12. 21:3x-22:0x, core b513f532)
+| cell | result |
+|---|---|
+| g5-mir (mirror fast) | SMOKE rc 0, 7 phases (then rc 6 at a later gate) |
+| g5-nm32 (NOMIRROR 5x1M) | 1M cold **WEDGES**: stall at ~19:33Z, and the LOUD path names it after 600 s: `RankBarrier: generation 44807 did not complete for 600 s (2 of 5 arrived): a rank stopped mid-pass` -> `step 3994 failed: called in the wrong phase`. Two ranks in kfd waits: the device-class wedge again, now named instead of silent. The d1 part of the same stack passes (nm-fix). |
+| g5-nm64ax | same COLDGATE failure (`q4comb1m.py ... rc 5`) |
+| g5-nm32ax / g5-pool8 | running when this was written |
+The 1M cold's queue dump is in runs/g5-nm32/CB/engine.log.gz around 19:33Z; the wedge is at step
+3994 of the cold with 2 ranks in kfd -- the same AR/device class as the mirror bracket, at scale.
+
 ## ONE open item
 Fix e3601863's host-spin wait in `arm_and_submit` (mechanism above), rerun the mirror fast cell, the
 NOMIRROR d1 cell, then the gate C chain (cells i–vi); F1/F2/F3 only after.
