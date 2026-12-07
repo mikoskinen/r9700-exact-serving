@@ -1305,10 +1305,13 @@ inline rad_op kv_resolve_rows_declare(RadBuilder* b, const Geom& g, rad_kvgroup 
     const int64_t step  = g.max_seqs * (1 + (g.max_spec > 0 ? g.max_spec : 0)) * sel_pitch;
     const int64_t want  = ring > 0 && step > ring ? step : ring;
     const int64_t slots = want > 0 && want < blocks ? want : blocks;
+    /* `strict` (design S6): under NOMIRROR the mirror does not exist, so a block with no row is
+     * REFUSED by the kernel (ctl[13], the engine fails the step by name) instead of copied from it. */
     const rad_op op = RAD_OP(b, "kv_resolve_rows",
                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("blocks", blocks),
                                         RAD_INT("slots", slots), RAD_INT("sel_pitch", sel_pitch),
-                                        RAD_INT("block_bytes", bbytes)),
+                                        RAD_INT("block_bytes", bbytes),
+                                        RAD_INT("strict", kv_store_rows_on() ? 1 : 0)),
                              RAD_NOWEIGHTS);
     if (!op) return 0;
     const rad_buf rd[2] = { sel, nsel };
@@ -1495,9 +1498,14 @@ inline void kv_resolve_issue(RadCtx* c, rad_op op, const KVStreamLayer& L, RadOp
                                    "rows (its store did not open): the step cannot read its KV blocks");
             return;
         }
+        /* Under STRICT (NOMIRROR) the `host` operand is never read, and there may be no mirror to
+         * point it at: the row plane goes there (libr4d relaxes the id-space shape check for it). */
+        const bool strict = kv_store_rows_on();
         RAD_ISSUE_N(c, op, rows, sel, nsel, praw(L.res, RAD_I32, L.blocks),
                     praw(L.slot_block, RAD_I32, L.slots), praw2(L.slot_state, RAD_I32, L.slots, 2),
-                    praw(L.st->ctl, RAD_I32, ctl_n), praw2(L.host, RAD_U8, L.blocks, L.bbytes),
+                    praw(L.st->ctl, RAD_I32, ctl_n),
+                    strict ? praw2(plane, RAD_U8, n_rows, L.bbytes)
+                           : praw2(L.host, RAD_U8, L.blocks, L.bbytes),
                     ring ? kv_cache_ring(group, layer) : kv_cache(group, layer),
                     praw2(plane, RAD_U8, n_rows, L.bbytes), praw(rowmap, RAD_I32, L.blocks));
         return;

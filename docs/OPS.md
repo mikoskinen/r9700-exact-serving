@@ -3683,6 +3683,26 @@ The mirror's readers, and where each one stands (the carve stays until all are r
   filled from the tier's rows one layer at a time;
 - `KVStreamStore::alloc` sizes it, HSHARE shares it -- unchanged.
 
+#### S6 stage 2: the last two mirror readers, and the carve skip
+
+`RADIANCE_KV_NVME_NOMIRROR` now means there is no mirror. Three pieces, all behind it:
+- **the strict resolve** (`kv_resolve_rows`'s `strict` parameter, libr4d/r4d_kv_resolve.hip): a block
+  with no row is not copied from the mirror (there is none) but REFUSED -- the copy is skipped and
+  ctl[13] latches, the engine fails the step by name (engine.cpp), and the kernel's `host` operand
+  (which the start passes as the row plane under strict) is never read. What a `-1` row means after
+  S6: a block with no row at all (an adopted prefix block; the store-backed prefix tier is not
+  built) or a row the policy took before the fetch refilled it. The start refuses NOMIRROR unless
+  the plug in declares both `kv_store_streamed_rows` and `kv_resolve_rows`, and unless
+  `RADIANCE_KV_NVME_ROWS >= the ring's blocks + --max-num-seqs` (so the plane can hold every
+  selection the ring can hold); a prefix cache with adoption is warned about at start.
+- **the prefill stage from the rows** (kvstream/stage.cpp stage_src): under NOMIRROR each staged
+  block is one (row -> stage slot) range in the same DMA list, read from the tier's layer plane; a
+  block with no row fails the stage by name instead of staging nothing.
+- **the carve skip** (kvstream/mirror.cpp): `KVStreamStore::alloc` allocates a one-block placeholder
+  and keeps the geometry (`host_bytes`, `host_layer_stride`) every declare reads;
+  `KVStreamStore::cost` charges no host mirror, so the host gate and the kit's fit lose the term.
+  HSHARE has nothing to share under NOMIRROR.
+
 #### Not yet: skipping the mirror carve under NOMIRROR
 
 The mirror is still allocated under NOMIRROR (`KVStreamStore::alloc` has no NOMIRROR branch; gate C

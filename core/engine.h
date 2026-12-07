@@ -721,6 +721,7 @@ private:
         int64_t  max_union = 0, max_misses = 0, max_claims = 0;
         int64_t  slots = 0, block_bytes = 0;
         bool     overflow = false;
+        bool     row_miss = false;   /* S6 strict resolve: a selected block had no row and no mirror */
         int32_t  group = -1;
     };
     std::vector<StreamRead> stream_prev_;   /* what metrics have already been charged */

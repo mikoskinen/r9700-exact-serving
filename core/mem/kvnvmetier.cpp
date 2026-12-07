@@ -64,6 +64,16 @@ KVNvmeTier::HotCfg KVNvmeTier::HotCfg::from_env() {
     return c;
 }
 
+int& KVNvmeTier::test_tier() {
+    static int v = -1;
+    return v;
+}
+
+int& KVNvmeTier::test_nomirror() {
+    static int v = -1;
+    return v;
+}
+
 bool KVNvmeTier::switch_on() {
     /* Read once: the switch is a start-time knob, and the arch declares a different resolve op under it
      * (arch/common/rad_arch.h kv_resolve_rows_declare), so it must not change under a live program. */
@@ -71,7 +81,7 @@ bool KVNvmeTier::switch_on() {
         const char* e = std::getenv("RADIANCE_KV_NVME");
         return e && *e && std::atoi(e) > 0;
     }();
-    return on;
+    return on || test_tier() == 1;
 }
 
 bool KVNvmeTier::nomirror_on() {
@@ -81,7 +91,7 @@ bool KVNvmeTier::nomirror_on() {
         const char* e = std::getenv("RADIANCE_KV_NVME_NOMIRROR");
         return e && *e && std::atoi(e) > 0;
     }();
-    return on;
+    return on || test_nomirror() == 1;
 }
 
 bool KVNvmeTier::verify_on() {

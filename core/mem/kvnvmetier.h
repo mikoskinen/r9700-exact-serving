@@ -155,6 +155,9 @@ public:
     KVNvmeTier(const KVNvmeTier&)            = delete;
     KVNvmeTier& operator=(const KVNvmeTier&) = delete;
 
+    /* Tests: -1 = the environment, 0 / 1 = a scope's verdict (the kvstream_*_test pattern). */
+    static int& test_tier();       /* RADIANCE_KV_NVME */
+    static int& test_nomirror();   /* RADIANCE_KV_NVME_NOMIRROR */
     /* The switch, read once per process: RADIANCE_KV_NVME=1 arms the tier. */
     static bool switch_on();
     /* RADIANCE_KV_NVME_NOMIRROR=1, read once per process: with the tier on, the store is the read

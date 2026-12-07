@@ -1242,15 +1242,30 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
     /* The NVMe KV tier (op kv_resolve_rows): a block's source is its row when the map names one. The
      * row's plane is layer-major by rows, so a row is `row * bbytes` into this layer's plane -- the
      * same expression as the mirror's block, one index apart. A launch without the tier passes a
-     * null map, so this is today's address. */
+     * null map, so this is today's address.
+     *
+     * STRICT (declared `strict` 1, the NOMIRROR form): a NEGATIVE `rows` says the mirror is not the
+     * authority. A block with no row is then not copied from the mirror at all -- there is none --
+     * but refused: the copy is skipped and ctl[13] latches, so the engine fails the step by name
+     * instead of serving a block whose bytes the store does not hold. (After S6 such a block can
+     * only be one with no row at all: an adopted prefix block, or a row the policy took before the
+     * fetch refilled it.) */
+    const int  rn = rows < 0 ? -rows : rows;
+    const bool strict = rows < 0;
     auto kv_src = [&](int b) -> const uint8_t* {
         const int r = rowmap ? rowmap[b] : -1;
-        return (r >= 0 && r < rows) ? plane + (size_t)r * bbytes : host + (size_t)b * bbytes;
+        if (r >= 0 && r < rn) return plane + (size_t)r * bbytes;
+        return strict ? nullptr : host + (size_t)b * bbytes;
     };
     if (bbytes >= 16 && bbytes % 16 == 0) {
         const int vec = bbytes / 16;
         for (int k = tid >> 5; k < placed; k += kThreads / 32) {
-            const kv_v16* __restrict__ const src = (const kv_v16*)kv_src(miss_block[k]);
+            const uint8_t* const s8 = kv_src(miss_block[k]);
+            if (!s8) {                       /* STRICT: no row and no mirror -- refuse the launch */
+                if (lane == 0) ctl[13] = 1;
+                continue;
+            }
+            const kv_v16* __restrict__ const src = (const kv_v16*)s8;
             kv_v16* __restrict__ const dst = (kv_v16*)cache + (size_t)miss_slot[k] * vec;
             int i = lane;
             for (; i + 96 < vec; i += 128) {
@@ -1266,6 +1281,10 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
     } else {
         for (int k = tid >> 5; k < placed; k += kThreads / 32) {
             const uint8_t* src = kv_src(miss_block[k]);
+            if (!src) {                      /* STRICT: no row and no mirror -- refuse the launch */
+                if (lane == 0) ctl[13] = 1;
+                continue;
+            }
             uint8_t* const dst = cache + (size_t)miss_slot[k] * bbytes;
             for (int i = lane; i < bbytes; i += 32) dst[i] = src[i];
         }
@@ -1686,6 +1705,12 @@ static int kv_k4a(const RadArgs* a) {
  * row plane (a byte operand of `plane_rows` rows, this layer's) and its i32 row map -- 0 / 0 / 0 when
  * there is no tier, which is a launch whose copy reads the host mirror as today. */
 static int kv_resolve_entry(const RadArgs* a, RadStream stream, long plane, long rowmap, int plane_rows) {
+    /* `strict` 1 (the NOMIRROR rows form, arch/common/rad_arch.h): a block with no row is refused
+     * (ctl[13]) instead of copied from a mirror that may not exist. Passed to the kernel as a
+     * NEGATIVE plane_rows (see kv_resolve_kernel's kv_src), and it relaxes the `host` operand's
+     * shape check: under strict that operand is never read, and a start without a mirror passes the
+     * row plane there instead of an id-space mirror. */
+    const bool strict = r4d_geti_or(a, "strict", 0) > 0;
     const RadTensor* se = r4d_opt(a, KR_SEL);
     const RadTensor* ns = r4d_opt(a, KR_NSEL);
     const RadTensor* re = r4d_opt(a, KR_RES);
@@ -1733,7 +1758,11 @@ static int kv_resolve_entry(const RadArgs* a, RadStream stream, long plane, long
         return R4D_NO(RAD_E_STRIDE);
     if (r4d_numel(ct) < 16 || ct->stride[0] != 1) return R4D_NO(RAD_E_SHAPE);
     if (ho->rank < 2 || ca->rank < 2) return R4D_NO(RAD_E_SHAPE);
-    if (ho->shape[0] < blocks || ca->shape[0] < slots) return R4D_NO(RAD_E_SHAPE);
+    /* STRICT: `host` is not the mirror and is never read; the row plane is the copy's source and its
+     * length is what the launch checks against `rows`. */
+    if (strict) { if (!plane || plane_rows <= 0) return R4D_NO(RAD_E_SHAPE); }
+    else if (ho->shape[0] < blocks) return R4D_NO(RAD_E_SHAPE);
+    if (ca->shape[0] < slots) return R4D_NO(RAD_E_SHAPE);
 
     /* The mirror's row and the pool's slot are both `block_bytes`. The pool is a KV group's cache, so
      * its dtype is the cache layout's; only its byte pitch is fixed. */
@@ -1783,7 +1812,7 @@ static int kv_resolve_entry(const RadArgs* a, RadStream stream, long plane, long
                                (int)M, (int)blocks, (int)slots, (int)pitch, (int)bbytes,
                                (int)st->stride[0], kv_vic(a), fl, kv_fix(a), kvm,
                                kvm && fl == 3 && M >= r4d_geti_or(a, "kvw_min", kKvwMinRows), kvm && fl == 4, kq, occ,
-                               plane, rowmap, plane_rows, stream);
+                               plane, rowmap, strict ? -plane_rows : plane_rows, stream);
 }
 
 extern "C" int r4d_rad_kv_resolve(const RadArgs* a, RadStream stream) {

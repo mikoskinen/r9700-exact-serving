@@ -156,6 +156,41 @@ int kvstream_configure(const Config& cfg, int64_t ctx, const std::vector<KVGroup
                      (long long)(host > 0 ? host : admit), host > 0 ? "" : " (the kit set none)");
         }
     }
+    /* S6: NOMIRROR means NO MIRROR. Only a plugin that declares the tier's row store and the rows
+     * resolve may run it, and the row plane must be able to hold the ring plus every sequence's tail
+     * -- otherwise a selected block can reach the strict resolve with no row, which is fatal by
+     * design. The mirror's host term also leaves the fit here (KVStreamStore::cost). */
+    if (out->group >= 0 && nvmetier_on() && nvmetier_nomirror()) {
+        bool store_rows = false, resolve_rows = false;
+        for (const OpInfo& o : prog.ops) {
+            if (o.op == "kv_store_streamed_rows") store_rows = true;
+            else if (o.op == "kv_resolve_rows") resolve_rows = true;
+        }
+        if (!store_rows || !resolve_rows) {
+            RAD_ERR("RADIANCE_KV_NVME_NOMIRROR refused: architecture '%s' declares %s, and NOMIRROR needs both a row store "
+                    "(kv_store_streamed_rows) and the rows resolve (kv_resolve_rows) -- otherwise the mirror is the only host "
+                    "copy of a block and the tier's rows are never written",
+                    prog.meta.arch_id && *prog.meta.arch_id ? prog.meta.arch_id : "(unnamed)",
+                    !store_rows ? "no kv_store_streamed_rows" : "no kv_resolve_rows");
+            return RAD_E_INVAL;
+        }
+        const char* re = std::getenv("RADIANCE_KV_NVME_ROWS");
+        const int64_t rows = re && *re ? std::atoll(re) : ring.ring_blocks + 128;
+        const int64_t want = ring.ring_blocks + (cfg.max_seqs > 0 ? cfg.max_seqs : 1);
+        if (rows < want) {
+            RAD_ERR("RADIANCE_KV_NVME_NOMIRROR refused: RADIANCE_KV_NVME_ROWS %lld is below the ring's %lld block(s) plus "
+                    "one row a sequence (%lld): a selected block could reach the strict resolve with no row. Raise it to at "
+                    "least %lld", (long long)rows, (long long)ring.ring_blocks, (long long)cfg.max_seqs, (long long)want);
+            return RAD_E_INVAL;
+        }
+        if (cfg.prefix_cache)
+            RAD_WARN("RADIANCE_KV_NVME_NOMIRROR with the prefix cache on: a block ADOPTED from the cache has no row in the "
+                     "tier, so a selection that copies it is refused by the strict resolve (the step fails by name). The "
+                     "store-backed prefix tier is not built yet; run the NOMIRROR cells without adoption");
+        RAD_INFO("kv streaming: NVMe tier NOMIRROR: the device store writes the rows (%lld rows, %lld ring blocks + %lld "
+                 "sequences), the strict resolve refuses a block with no row, and the host mirror is not carved -- only a "
+                 "placeholder keeps its geometry", (long long)rows, (long long)ring.ring_blocks, (long long)cfg.max_seqs);
+    }
     /* Prefill takes the stage and never resolves: above `qsa_exact_to` a launch selects a chunk's
      * union, which no ring could hold. The stage is the group's context one layer deep, addressed
      * by block id (kvstream/bind.h says which passes take it). */

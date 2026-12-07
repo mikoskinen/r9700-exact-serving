@@ -2216,6 +2216,7 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
         r.lookups     = (int64_t)ctr[1];
         r.resolves    = (int64_t)ctr[2];
         r.overflow    = c[3] != 0;
+        r.row_miss    = c[13] != 0;   /* S6: the strict resolve refused a block with no row */
         r.max_union   = c[10];
         r.max_misses  = c[11];
         r.max_claims  = c[12];
@@ -2313,6 +2314,27 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
                      rad::nvmetier_report().c_str());
             stream_tier_fetched_ = 0;
             stream_tier_missing_ = 0;
+        }
+    }
+    /* S6 STRICT: a selected block the tier could hold neither in a row nor from the store. The
+     * kernel copied nothing for it (ctl[13]); the step's tokens were computed from a selection it
+     * could not read, so the step must FAIL by name -- never be served. The latch stays set on the
+     * card, so a run that reaches this stops at the first occurrence. The only expected causes are a
+     * block with no row at all (an adopted prefix block, which the store does not back yet) and a
+     * row the policy took before the fetch refilled it; both are excluded by the NOMIRROR start's
+     * preconditions and by RADIANCE_KV_NVME_ROWS >= ring + --max-num-seqs. */
+    for (size_t i = 0; i < n; ++i) {
+        const RadKVStream* sv = b->kv[i].stream;
+        if (!sv || !sv->ctl) continue;
+        const int32_t* c = stream_ctl_p_ + i * 16;
+        if (c[13] != 0) {
+            const KVGroupPlan* gp = ranks_[0]->kv.plan((int32_t)b->kv[i].group);
+            RAD_ERR("nvme kv tier: the strict resolve refused a block with no row (group '%s', step "
+                    "%d): the selection names a block the tier can hold neither in a row nor from the "
+                    "store, so the step is served from neither. Check RADIANCE_KV_NVME_ROWS >= the "
+                    "ring's slots + --max-num-seqs, and that the prefix cache's adoption is off (an "
+                    "adopted block has no row)", gp ? gp->name.c_str() : "?", b->step);
+            return RAD_E_STATE;
         }
     }
     if (overflowed) {

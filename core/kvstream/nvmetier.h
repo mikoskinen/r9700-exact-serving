@@ -148,6 +148,18 @@ inline NVMeTierHooks& nvmetier_hooks() {
     return h;
 }
 
+/* S6: the tier runs with the DEVICE writing its rows and no host mirror as the authority (the tier
+ * is on and RADIANCE_KV_NVME_NOMIRROR is set). Every path that used to read the mirror must read a
+ * row instead; the start refuses NOMIRROR from a plugin that declares neither `kv_store_streamed_rows`
+ * nor a strict `kv_resolve_rows` (core/kvstream/bringup.cpp), so this flag implies both. */
+bool nvmetier_rows_mode();
+
+/* The tier's row map (by block, -1 = none) and this BOUND LAYER's row plane, for a caller that must
+ * read a block's bytes from its row (S6: the prefill stage's fill, one layer at a time). Null when
+ * the tier is off or the group has no plane. `*rows` is the plane's row count. */
+const int32_t* nvmetier_row_map(const RadKVStream* st);
+const uint8_t* nvmetier_plane_layer(const RadKVStream* st, int64_t layer, int64_t* rows);
+
 /* The admission bound from the store (design §4 S4/S5; the rule is core/kvstream/tierfit.h
  * kv_tier_admission_tokens): min(the kit's host fit, tokens_store) for a streamed group of
  * `block_bytes` a block (every layer) and `block_tokens` tokens a block, at the ring's size

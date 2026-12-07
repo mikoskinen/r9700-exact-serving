@@ -1,6 +1,8 @@
 /* mirror.cpp -- see mirror.h. */
 #include "kvstream/mirror.h"
 
+#include "kvstream/nvmetier.h"
+
 #include <sys/mman.h>
 
 #include "kvstream/carve.h"
@@ -101,8 +103,11 @@ KVStreamCost KVStreamStore::cost(const std::vector<KVGroupPlan>& plans, int64_t 
         const int64_t blocks = context_blocks(p, max_ctx, max_seqs);
         const int64_t slots  = std::min(resident_blocks(p), blocks);
         if (blocks <= 0 || slots <= 0) continue;
-        /* lever HSHARE L3c: a mirror read from the rank of the same head span is not pinned here */
-        (share_.mirror ? c.shared_bytes : c.host_bytes) += blocks * p.bytes_per_block;
+        /* lever HSHARE L3c: a mirror read from the rank of the same head span is not pinned here.
+         * S6: under NOMIRROR there is no mirror at all -- the device writes the tier's rows -- so the
+         * host term loses it here and in the kit (tierfit.h's HOSTGPM). */
+        if (!nvmetier_rows_mode())
+            (share_.mirror ? c.shared_bytes : c.host_bytes) += blocks * p.bytes_per_block;
         c.map_bytes  += kvstream_map_bytes(blocks, slots, p.n_layers);
         ++c.groups;
     }
@@ -136,7 +141,20 @@ int KVStreamStore::alloc(const std::vector<KVGroupPlan>& plans, int64_t max_ctx,
         m.block_bytes       = p.layer_bytes_per_block();
         m.host_layer_stride = blocks * m.block_bytes;
         m.host_bytes        = blocks * p.bytes_per_block;
-        if (share_.mirror) {
+        /* S6 -- THE CARVE SKIP. Under NOMIRROR the device store writes the tier's rows, so the mirror has
+         * no reader left (the resolve is strict, the prefill stage fills from the rows, gather_block is
+         * row-first) and the start has refused every plugin that could not meet that
+         * (kvstream_configure). Only a PLACEHOLDER is allocated: the map keeps the geometry
+         * (host_bytes / host_layer_stride) every declare reads, and the pointer is never dereferenced. */
+        if (nvmetier_rows_mode()) {
+            m.host = static_cast<uint8_t*>(host_alloc.alloc(m.block_bytes, RAD_MEM_HOST_MAPPED));
+            if (!m.host) {
+                RAD_ERR("KV group '%s': the NVMe tier's mirror placeholder could not be allocated", p.name.c_str());
+                release(host_alloc);
+                return RAD_E_NOMEM;
+            }
+            std::memset(m.host, 0, (size_t)m.block_bytes);
+        } else if (share_.mirror) {
             /* lever HSHARE L3c: the mirror the rank of the same KV head span pinned (and zeroed); every rank keeps writing its
              * own identical bytes into it and reads a row only after its own write of it (kvstream/hshare.h) */
             const Map* o = share_.mirror->map(p.index);
@@ -162,7 +180,7 @@ int KVStreamStore::alloc(const std::vector<KVGroupPlan>& plans, int64_t max_ctx,
         std::memset(m.host, 0, (size_t)m.host_bytes);
         }
         if ((size_t)p.index >= mirror_owned_.size()) mirror_owned_.resize((size_t)p.index + 1, 0);
-        mirror_owned_[(size_t)p.index] = share_.mirror ? 0 : 1;
+        mirror_owned_[(size_t)p.index] = (share_.mirror && !nvmetier_rows_mode()) ? 0 : 1;
 
         /* One reservation for all of the group's maps, from the KV pool so its report names them. */
         const int64_t layers = p.n_layers > 0 ? p.n_layers : 1;

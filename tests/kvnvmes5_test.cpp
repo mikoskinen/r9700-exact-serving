@@ -621,6 +621,42 @@ TEST(the_device_writes_the_row_and_the_extent_comes_from_the_row) {
     CHECK_EQ(g.tier.row_of(3), int32_t{-1});
 }
 
+/* ---------------- (13) S6: the mirror carve is skipped under NOMIRROR (a placeholder keeps its geometry) */
+namespace {
+struct RowsMode {
+    explicit RowsMode(bool on) { KVNvmeTier::test_tier() = on ? 1 : 0; KVNvmeTier::test_nomirror() = on ? 1 : 0; }
+    ~RowsMode() { KVNvmeTier::test_tier() = -1; KVNvmeTier::test_nomirror() = -1; }
+};
+}  /* namespace */
+
+TEST(rows_mode_skips_the_mirror_carve) {
+    /* Mirror mode: the mirror is charged and allocated (today, byte for byte). */
+    {
+        RowsMode off(false);
+        Rig rig;
+        REQUIRE_EQ(rig.setup(/*max_seqs=*/2, /*max_ctx=*/64), RAD_OK);
+        const KVStreamCost c = rig.kv.stream_cost();
+        CHECK(c.host_bytes > 0);
+        const RadKVStream* v = rig.kv.stream_view(1);
+        REQUIRE(v != nullptr);
+        CHECK(v->host != nullptr);
+        CHECK_EQ(v->host_layer_stride, int64_t{32} * 128);   /* the geometry: 32 blocks x 128 B a layer */
+    }
+    /* NOMIRROR: no mirror term at all, and the view keeps the geometry with a placeholder pointer. */
+    {
+        RowsMode on(true);
+        Rig rig;
+        REQUIRE_EQ(rig.setup(/*max_seqs=*/2, /*max_ctx=*/64), RAD_OK);
+        const KVStreamCost c = rig.kv.stream_cost();
+        CHECK_EQ(c.host_bytes, int64_t{0});
+        const RadKVStream* v = rig.kv.stream_view(1);
+        REQUIRE(v != nullptr);
+        CHECK(v->host != nullptr);                            /* the placeholder the declares read */
+        CHECK_EQ(v->host_layer_stride, int64_t{32} * 128);
+        CHECK_EQ(v->host_bytes, int64_t{32} * 256);           /* the geometry, not the allocation */
+    }
+}
+
 /* ------------------------------------------------------ (5) off by default: today's store feeding */
 TEST(write_at_completion_off_is_todays_path) {
     Fixture f;

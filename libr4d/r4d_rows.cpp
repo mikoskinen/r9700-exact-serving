@@ -1665,6 +1665,10 @@ static const RadParamSpec pKvResolve[] = {
     { "slots",       RAD_P_INT, RAD_REQUIRED },
     { "sel_pitch",   RAD_P_INT, RAD_REQUIRED },
     { "block_bytes", RAD_P_INT, RAD_REQUIRED },
+    /* The rows form's policy (design S6): 1 = a block with no row is refused (ctl[13]) instead of
+     * copied from the host mirror, which under NOMIRROR does not exist. Absent or 0 = the mirror
+     * fallback, today's launch, byte for byte. */
+    { "strict",      RAD_P_INT, 0 },
 };
 static const RadOperandSpec oKvResolve[] = {
     { "sel",        RAD_OPD_INOUT, 0 },

@@ -277,6 +277,29 @@ int nvmetier_complete(const RadKVStream* st, const int32_t* blocks, int64_t n, i
     return rc;
 }
 
+bool nvmetier_rows_mode() { return nvmetier_on() && nvmetier_nomirror(); }
+
+const int32_t* nvmetier_row_map(const RadKVStream* st) {
+    if (!nvmetier_on()) return nullptr;
+    const Geom g = geom_of(st);
+    if (g.blocks <= 0) return nullptr;
+    std::lock_guard<std::mutex> lk(g_mu);
+    Entry* e = entry_locked(st, g);
+    return e ? e->tier.row_map() : nullptr;
+}
+
+const uint8_t* nvmetier_plane_layer(const RadKVStream* st, int64_t layer, int64_t* rows) {
+    if (rows) *rows = 0;
+    if (!nvmetier_on()) return nullptr;
+    const Geom g = geom_of(st);
+    if (g.blocks <= 0 || layer < 0 || layer >= g.n_layers) return nullptr;
+    std::lock_guard<std::mutex> lk(g_mu);
+    Entry* e = entry_locked(st, g);
+    if (!e) return nullptr;
+    if (rows) *rows = e->tier.rows();
+    return e->tier.plane_layer(layer);
+}
+
 int nvmetier_reserve_rows(const RadKVStream* st, const int32_t* blocks, int64_t n,
                           int64_t* reserved) {
     if (reserved) *reserved = 0;

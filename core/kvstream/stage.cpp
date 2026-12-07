@@ -4,6 +4,7 @@
 #include "device/device.h"
 #include "kvstream/bind.h"
 #include "kvstream/cst.h"
+#include "kvstream/nvmetier.h"
 #include "kvstream/mirror.h"
 #include "kvstream/plan.h"
 #include "runtime/fn4_switch.h"
@@ -323,10 +324,32 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
         }
         return o->bytes > 0;
     }
+    /* S6: under NOMIRROR the mirror is not the host copy -- the device store writes the tier's rows --
+     * so the stage is filled from the ROWS, one block at a time, in the same DMA list. The runs are
+     * block-aligned by construction (kvstream_runs), so a block is one (row -> stage slot) pair.
+     * A block with no row cannot be staged: refuse the fill (the caller fails the step by name). */
+    const int32_t* rowmap = nvmetier_rows_mode() ? nvmetier_row_map(st) : nullptr;
+    int64_t plane_rows = 0;
+    const uint8_t* plane = rowmap ? nvmetier_plane_layer(st, li, &plane_rows) : nullptr;
+    if (rowmap && !plane) return false;
+    bool rowless = false;
     auto add = [&](int64_t off, int64_t n) {
         if (off >= end) return;
         n = std::min(n, end - off);
         if (n <= 0) return;
+        if (rowmap) {
+            const int64_t bb = st->block_bytes;
+            for (int64_t o = off; o + bb <= off + n; o += bb) {
+                const int64_t blk = o / bb;
+                const int32_t r = blk < st->host_layer_stride / bb ? rowmap[blk] : -1;
+                if (r < 0 || (int64_t)r >= plane_rows) { rowless = true; continue; }
+                o->src.push_back((uint64_t)(uintptr_t)(plane + (int64_t)r * bb));
+                o->dst.push_back((uint64_t)(uintptr_t)((uint8_t*)b->base + o));
+                o->len.push_back((uint64_t)bb);
+                o->bytes += bb;
+            }
+            return;
+        }
         o->src.push_back((uint64_t)(uintptr_t)(row + off));
         o->dst.push_back((uint64_t)(uintptr_t)((uint8_t*)b->base + off));
         o->len.push_back((uint64_t)n);
@@ -335,6 +358,13 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
     /* Only the step's ranges (stage.h, "Volume"); none set copies the row. */
     if (b->stage_runs.empty()) add(0, end);
     for (const KVStageRun& r : b->stage_runs) add(r.off, r.bytes);
+    if (rowless) {
+        static std::atomic<int> said{0};
+        if (!(said.fetch_or(1) & 1))
+            RAD_ERR("kv streaming: a prefill stage block has no row in the NVMe tier (NOMIRROR): the "
+                    "stage cannot be filled from the store, so the step fails by name");
+        return false;
+    }
     return o->bytes > 0;
 }
 
