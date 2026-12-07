@@ -140,7 +140,9 @@ public:
      * such block. The buffer stays alive until the writer reports it (drain()). */
     int  write_back(int32_t block);
     /* Give the row back. A block not yet in the store is written back first (write-on-eviction);
-     * its row is then free. Nothing happens for a block with no row. */
+     * its row is then free. Nothing happens for a block with no row; RAD_E_STATE for a pinned one
+     * (unpin first) -- this call is the ONLY way a row is ever reused, so the caller is stating that
+     * nothing reads the block any more (the engine issues a step ahead; see choose_row). */
     int  evict(int32_t block);
     /* Mark a row the caller will not have taken back (the pinned tail and sink of a sequence). */
     int  pin(int32_t block);
@@ -163,6 +165,7 @@ public:
     std::atomic<int64_t> bad_blocks{0};        /* payloads the store refused: a step must fail */
     std::atomic<int64_t> io_fail{0};           /* the driver refused a read */
     std::atomic<int64_t> fills_failed{0};      /* ensure() calls that returned an error */
+    std::atomic<int64_t> rows_full{0};         /* ensure() found no free row (the caller must evict) */
 
     std::string report() const;
 
@@ -172,7 +175,7 @@ private:
         std::unique_ptr<uint8_t[]> buf;
         int32_t block = -1;
     };
-    int32_t choose_row(int32_t block);        /* a free row, else an unpinned LRU victim */
+    int32_t choose_row(int32_t block);        /* a FREE row, or -1: this file never reuses one */
     void    scatter_row(int32_t row, const uint8_t* payload);   /* one extent -> the row's layers */
     void    gather_block(int32_t block, uint8_t* payload) const; /* the mirror's layers -> one extent */
     void    release_row(int32_t row);

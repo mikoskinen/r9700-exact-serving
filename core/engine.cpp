@@ -2220,7 +2220,15 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
         stream_prev_[i] = r;
         /* The tier's fetch driver, S2's read path (RADIANCE_KV_NVME, core/kvstream/nvmetier.h): the
          * blocks the ring holds get a row now. A payload the store refuses marks its block bad and
-         * logs it by name; the block never gets a row, so no step can read it from one. */
+         * logs it by name; the block never gets a row, so no step can read it from one.
+         *
+         * THE GUARD (why this cannot corrupt a step that is already in flight, which the engine allows:
+         * this commit runs while the card may have issued the next step): the driver only ever fills a
+         * FREE row, and the tier reuses a row ONLY through evict() -- the caller's statement that
+         * nothing reads the block any more. Nothing on the engine's side calls evict() in S2, so no row
+         * a launch can name is ever re-written under it; a plane with no free row answers RAD_E_NOMEM
+         * (counted `plane full`) and the block is simply read from the mirror. S3's policy must keep
+         * that rule: evict a row only when no launch in flight can still name its block. */
         if (nvmetier_on() && sv->slot_block && stream_sel_stride_ > 0 && (int64_t)i < (int64_t)stream_sel_n_) {
             const int64_t w = sv->host_layer_stride > 0
                                   ? sv->slots * (sv->host_bytes / sv->host_layer_stride) : 0;

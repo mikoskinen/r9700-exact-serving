@@ -13,6 +13,7 @@
 #include "rad_core.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -129,8 +130,11 @@ uint8_t* KVNvmeTier::plane_layer(int64_t layer) {
 }
 
 const uint8_t* KVNvmeTier::source(int32_t block, int64_t layer, int32_t* row) const {
-    const int32_t r = (block >= 0 && (int64_t)block < (int64_t)row_map_.size())
-                          ? row_map_[(size_t)block] : -1;
+    if (row) *row = -1;
+    /* An id outside the space has no address at all: answering one would be a wild pointer a kernel
+     * would read (the resolve validates its ids, but this file must not depend on a caller's check). */
+    if (block < 0 || (int64_t)block >= blocks_ || layer < 0 || layer >= n_layers_) return nullptr;
+    const int32_t r = (int64_t)block < (int64_t)row_map_.size() ? row_map_[(size_t)block] : -1;
     if (row) *row = r;
     if (r >= 0) {
         const uint8_t* p = plane_layer(layer);
@@ -183,31 +187,16 @@ int64_t KVNvmeTier::drain() {
     return n;
 }
 
-int32_t KVNvmeTier::choose_row(int32_t block) {
-    if (!free_rows_.empty()) {
-        const int32_t r = free_rows_.back();   /* lowest first */
-        free_rows_.pop_back();
-        return r;
-    }
-    /* Nothing free: the least recently used row the caller did not pin. A pinned row is never
-     * evicted here; a plane that is all pinned has no room and the caller is told so. */
-    int32_t best = -1;
-    uint64_t best_lru = 0;
-    for (size_t r = 0; r < row_.size(); ++r) {
-        if (row_[r].pinned || row_[r].block == block) continue;
-        if (best < 0 || row_[r].lru < best_lru) { best = (int32_t)r; best_lru = row_[r].lru; }
-    }
-    if (best < 0) return -1;
-    /* Take the victim here rather than through release_row(): the row goes straight to the caller, so
-     * it must not enter the free list (a row is free iff row_[r].block < 0). */
-    const int32_t b = row_[(size_t)best].block;
-    if (b >= 0 && (size_t)b < row_map_.size() && row_map_[(size_t)b] == best)
-        row_map_[(size_t)b] = -1;
-    row_[(size_t)best].block = -1;
-    row_[(size_t)best].pinned = 0;
-    row_[(size_t)best].lru = 0;
-    ++evictions;
-    return best;
+int32_t KVNvmeTier::choose_row(int32_t /*block*/) {
+    /* A FREE row only. The tier never reuses a row on its own: the engine issues a step ahead, so a
+     * launch still in flight on the card may be reading any row this side still maps, and re-scattering
+     * one under it would serve another block's bytes (the hazard bks.h's slot rule names for slots).
+     * The only statement that nothing reads a block any more is the caller's evict(), which is what
+     * puts its row back here; the hot-cache policy that decides WHEN to evict is S3. */
+    if (free_rows_.empty()) return -1;
+    const int32_t r = free_rows_.back();   /* lowest first */
+    free_rows_.pop_back();
+    return r;
 }
 
 void KVNvmeTier::release_row(int32_t row) {
@@ -262,7 +251,7 @@ int KVNvmeTier::ensure(int32_t block, int64_t* fetched) {
         return RAD_OK;
     }
     const int32_t row = choose_row(block);
-    if (row < 0) { ++fills_failed; return RAD_E_NOMEM; }
+    if (row < 0) { ++rows_full; ++fills_failed; return RAD_E_NOMEM; }
 
     /* The extent first: the store checks the payload's CRC on every read, so a torn or foreign
      * extent is absent and this falls through to the mirror -- never a wrong row. */
@@ -275,6 +264,9 @@ int KVNvmeTier::ensure(int32_t block, int64_t* fetched) {
             scatter_row(row, stage_);
             row_[(size_t)row].block = block;
             row_[(size_t)row].lru = ++clock_;
+            /* The row's bytes are visible before the word that names them: the resolve reads
+             * row_map[block] over the link and then the row (design §2 "I/O path"). */
+            std::atomic_thread_fence(std::memory_order_release);
             row_map_[(size_t)block] = row;
             ++from_store;
             if (fetched) *fetched = 1;
@@ -314,6 +306,7 @@ int KVNvmeTier::ensure(int32_t block, int64_t* fetched) {
     }
     row_[(size_t)row].block = block;
     row_[(size_t)row].lru = ++clock_;
+    std::atomic_thread_fence(std::memory_order_release);   /* as above: bytes, then the presence word */
     row_map_[(size_t)block] = row;
     ++from_mirror;
     if (fetched) *fetched = 1;
@@ -345,6 +338,9 @@ int KVNvmeTier::evict(int32_t block) {
     std::lock_guard<std::mutex> lk(mu_);
     const int32_t row = row_map_[(size_t)block];
     if (row < 0) return RAD_OK;
+    /* A pinned row is the caller's: it said it needs the block, so the only way to give it back is
+     * unpin() first. Nothing else in this file ever frees a row. */
+    if (row_[(size_t)row].pinned) return RAD_E_STATE;
     /* Write-on-eviction: the row's bytes go to the store before the row can be reused, so no block is
      * ever lost by a reuse. A block already in the store costs nothing (it is a clean copy). */
     if (store_.extent_of((uint64_t)block) < 0 && mirror_ && layer_stride_ > 0) {
@@ -398,14 +394,15 @@ std::string KVNvmeTier::report() const {
     std::snprintf(b, sizeof(b),
                   "nvme kv tier: %lld rows x %lld B (%lld layers, %lld B a block), id space %lld, "
                   "%lld extents of %lld B; hits %lld, from store %lld, from mirror %lld, evictions %lld, "
-                  "write-backs %lld, bad %lld, io_fail %lld, fills failed %lld",
+                  "write-backs %lld, bad %lld, io_fail %lld, fills failed %lld, plane full %lld",
                   (long long)rows_, (long long)(n_layers_ * block_bytes_), (long long)n_layers_,
                   (long long)(n_layers_ * block_bytes_), (long long)blocks_,
                   (long long)store_.extents(), (long long)store_.pitch(),
                   (long long)row_hits.load(), (long long)from_store.load(),
                   (long long)from_mirror.load(), (long long)evictions.load(),
                   (long long)write_backs.load(), (long long)bad_blocks.load(),
-                  (long long)io_fail.load(), (long long)fills_failed.load());
+                  (long long)io_fail.load(), (long long)fills_failed.load(),
+                  (long long)rows_full.load());
     return std::string(b);
 }
 

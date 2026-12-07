@@ -101,9 +101,13 @@ struct FakeTable {
     std::vector<int32_t> nsel;
     int64_t rows = 0, pitch = 0;
     FakeTable(int64_t r, int64_t p) : ids((size_t)(r * p), -1), nsel((size_t)r, 0), rows(r), pitch(p) {}
+    /* `nsel` is CLAMPED to the row's pitch: a table that advertised more entries than it stored would
+     * have the case read past its own vector (the over-run this case once had), and no launch may do
+     * that either -- the attention declares its rows with the same pitch. */
     void set(int64_t row, const std::vector<int32_t>& v) {
-        for (int64_t i = 0; i < pitch; ++i) ids[(size_t)(row * pitch + i)] = i < (int64_t)v.size() ? v[(size_t)i] : -1;
-        nsel[(size_t)row] = (int32_t)v.size();
+        const int64_t n = (int64_t)v.size() < pitch ? (int64_t)v.size() : pitch;
+        for (int64_t i = 0; i < pitch; ++i) ids[(size_t)(row * pitch + i)] = i < n ? v[(size_t)i] : -1;
+        nsel[(size_t)row] = (int32_t)n;
     }
 };
 
@@ -273,6 +277,16 @@ TEST(switch_on_serves_the_same_bytes) {
         CHECK_EQ(src, plane_row);
         CHECK(std::memcmp(src, f.mirror.at(1, b), (size_t)kBbytes) == 0);
     }
+    /* An id outside the space, or a layer outside the group, has no address at all: the seam says so
+     * (a caller that got a pointer instead would read memory nothing filled). */
+    {
+        int32_t bad_row = 1234;
+        CHECK(f.tier.source(kBlocks, 0, &bad_row) == nullptr);
+        CHECK_EQ(bad_row, -1);
+        CHECK(f.tier.source(-1, 0, &bad_row) == nullptr);
+        CHECK(f.tier.source(3, kLayers, &bad_row) == nullptr);
+        CHECK_EQ(bad_row, -1);
+    }
     /* A hit is a hit: this ensure moved no bytes and filled nothing. Two hits by now -- block 7's
      * repeat entry above and this one -- and every block filled exactly once. */
     fetched = -1;
@@ -358,12 +372,16 @@ TEST(an_evicted_block_is_written_back_and_re_read_byte_exact) {
     f.tier.flush();
     CHECK_EQ(f.tier.write_backs.load(), wb);
 
-    /* More blocks than rows: the plane cycles, every block writes back on its way out and reads back
-     * exactly, and no launch ever sees another block's bytes. */
-    FakeTable big(1, 16);
+    /* More blocks than rows (32 blocks, 8 rows): each block goes into a row, is read there, and gives
+     * its row back through evict() -- the only way a row is ever reused, since the tier never moves a
+     * row a launch could still be reading. On its way out every block is written to the store, and
+     * from the second pass on it comes back through the store's CRC-checked read: byte-exact, and
+     * never another block's bytes. */
+    FakeTable big(1, 32);                              /* one row of 32 ids: the table's pitch is its */
     std::vector<int32_t> ids;
     for (int32_t b = 0; b < 32; ++b) ids.push_back(b);
     big.set(0, ids);
+    CHECK_EQ(big.nsel[0], int32_t{32});
     for (int pass = 0; pass < 3; ++pass) {
         for (int32_t b = 0; b < 32; ++b) {
             REQUIRE_EQ(f.tier.ensure(b, &fetched), RAD_OK);
@@ -371,38 +389,57 @@ TEST(an_evicted_block_is_written_back_and_re_read_byte_exact) {
                 int32_t row = -1;
                 const uint8_t* src = f.seam(b, l, &row);
                 REQUIRE(src != nullptr);
+                CHECK(row >= 0);                       /* it really is in a row right now */
                 CHECK_EQ(std::memcmp(src, f.mirror.at(l, b), (size_t)kBbytes), 0);
             }
-            /* One third of the way through, give the oldest rows back (the plane is smaller). */
-            if ((b + 1) % 3 == 0) REQUIRE_EQ(f.tier.evict(b - 2), RAD_OK);
+            REQUIRE_EQ(f.tier.evict(b), RAD_OK);       /* write-on-eviction, then a free row */
         }
         const int64_t r = f.verify_table(big, &mism);
         CHECK_EQ(mism, int64_t{0});
-        CHECK(r >= 0);
+        CHECK_EQ(r, int64_t{0});                       /* nothing is resident after the sweep */
         f.tier.flush();
     }
-    CHECK(f.tier.evictions.load() > 0);
-    CHECK(f.tier.from_store.load() > 1);
+    /* The whole flow, counted: 3 x 32 sweeps + block 5's evict above = 97 evictions; 98 ensure calls
+     * of which ONE was a hit (block 5 was still in its row when the first sweep reached it), so 97
+     * fills: 32 from the mirror (block 5's first read and the first sweep) and 65 from the store (the
+     * first read-back above and the two later sweeps). Nothing ever found the plane full. */
+    CHECK_EQ(f.tier.evictions.load(), int64_t{97});
+    CHECK_EQ(f.tier.row_hits.load(), int64_t{1});
+    CHECK_EQ(f.tier.from_mirror.load(), int64_t{32});
+    CHECK_EQ(f.tier.from_store.load(), int64_t{65});
+    CHECK_EQ(f.tier.from_mirror.load() + f.tier.from_store.load(), int64_t{97});
+    CHECK_EQ(f.tier.rows_full.load(), int64_t{0});
     CHECK_EQ(f.tier.bad_blocks.load(), int64_t{0});
     /* The report names the counters a start's line prints. */
     const std::string rep = f.tier.report();
     CHECK(rep.find("nvme kv tier:") != std::string::npos);
 }
 
-TEST(pinned_rows_are_never_evicted) {
+/* THE REUSE INVARIANT the engine needs (design 1206 S2, and the reason it is not a policy detail):
+ * the engine issues a step ahead, so a launch still in flight may be reading any row this side still
+ * maps. A row therefore comes back into circulation ONLY through the caller's evict() -- the
+ * statement that nothing reads the block any more -- never through the tier's own choice. A plane
+ * that is full refuses (RAD_E_NOMEM, counted as `plane full`) and the caller falls back to the mirror. */
+TEST(a_row_is_reused_only_when_the_caller_evicts_it) {
     TierFixture f;
     REQUIRE_EQ(f.open(2), RAD_OK);   /* two rows: the plane is full after two blocks */
     for (int32_t b = 0; b < 2; ++b) REQUIRE_EQ(f.tier.ensure(b), RAD_OK);
-    REQUIRE_EQ(f.tier.pin(0), RAD_OK);
-    REQUIRE_EQ(f.tier.pin(1), RAD_OK);
-    CHECK_EQ(f.tier.ensure(2), RAD_E_NOMEM);   /* both rows the caller's: no room, and nothing taken */
+    CHECK_EQ(f.tier.ensure(2), RAD_E_NOMEM);   /* full: nothing is taken from blocks already shown */
     CHECK_EQ(f.tier.row_map()[2], -1);
     CHECK_EQ(f.tier.row_map()[0], 0);
     CHECK_EQ(f.tier.row_map()[1], 1);
+    CHECK_EQ(f.tier.rows_full.load(), int64_t{1});
+    /* A pinned row is the caller's: evict() refuses it until it is given back. */
+    REQUIRE_EQ(f.tier.pin(0), RAD_OK);
+    CHECK_EQ(f.tier.evict(0), RAD_E_STATE);
+    CHECK_EQ(f.tier.row_map()[0], 0);
     REQUIRE_EQ(f.tier.unpin(0), RAD_OK);
-    REQUIRE_EQ(f.tier.ensure(2), RAD_OK);      /* the unpinned row is the victim */
+    /* The one legal way to free a row: the caller says it is done with the block. */
+    REQUIRE_EQ(f.tier.evict(0), RAD_OK);
     CHECK_EQ(f.tier.row_map()[0], -1);
+    REQUIRE_EQ(f.tier.ensure(2), RAD_OK);
     CHECK_EQ(f.tier.row_map()[2], 0);
+    CHECK_EQ(f.tier.write_backs.load(), int64_t{1});   /* evict() put block 0 in the store first */
 }
 
 RAD_TEST_MAIN()
