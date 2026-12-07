@@ -343,6 +343,7 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
      * long-prompt divergence). A block with no row cannot be staged: refuse the fill (the caller
      * fails the step by name). */
     bool rowless = false;
+    int32_t rowless_blk = -1;
     auto copy_row = [&](int64_t off, int64_t dst_off, int64_t n) {
         const int64_t bb = st->block_bytes;
         int64_t pos = off;
@@ -350,7 +351,11 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
         while (pos < lim) {
             const int64_t blk = pos / bb;
             const int32_t r = blk < st->host_layer_stride / bb ? rowmap[blk] : -1;
-            if (r < 0 || (int64_t)r >= plane_rows) { rowless = true; return; }
+            if (r < 0 || (int64_t)r >= plane_rows) {
+                rowless = true;
+                if (rowless_blk < 0) rowless_blk = (int32_t)blk;
+                return;
+            }
             const int64_t in_blk = pos - blk * bb;
             int64_t c = std::min(lim - pos, bb - in_blk);
             c = std::min(c, (int64_t)b->bytes - dst_off);      /* never past the stage slot */
@@ -405,10 +410,14 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
         for (const KVStageRun& r : b->stage_runs) add(r.off, r.bytes);
     }
     if (rowless) {
+        /* BLKDBG: the refused block's whole row-map history (reserve/fill/forget/evict with the
+         * actor and the epoch), so a rowless stage range names its own cause. */
+        rad_kv_nvme_dump_block((const void*)st, (long long)rowless_blk);
         static std::atomic<int> said{0};
         if (!(said.fetch_or(1) & 1))
-            RAD_ERR("kv streaming: a prefill stage block has no row in the NVMe tier (NOMIRROR): the "
-                    "stage cannot be filled from the store, so the step fails by name");
+            RAD_ERR("kv streaming: a prefill stage block %d has no row in the NVMe tier (NOMIRROR): "
+                    "the stage cannot be filled from the store, so the step fails by name",
+                    rowless_blk);
         return false;
     }
     return o->bytes > 0;
