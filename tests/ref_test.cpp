@@ -5064,6 +5064,63 @@ TEST(op_kv_store_streamed_a_block_with_no_slot_reaches_only_the_mirror) {
     for (int i = 0; i < 4; ++i) CHECK_EQ(kv.at(i), 0.0f);       /* the ring is untouched */
 }
 
+/* THE TIER'S ROW STORE (S6, kv_store_streamed_rows): the same token bytes, but the host copy goes
+ * to `plane[host_row[block]]` instead of the mirror. This is the op the NOMIRROR device path runs,
+ * and nothing in tests/ called it -- which is how its operand order (plane 5, host_row 6) lived one
+ * index too far in libr4d and libref (the 07.12 review; the device then never wrote a row and every
+ * launch answered RAD_E_INVAL). The map is not the identity here: block 0 goes to row 1 and block 1
+ * to row 0, so a store that ignored host_row would land in the wrong row. */
+TEST(op_kv_store_streamed_rows_writes_the_row_the_map_names) {
+    T k(RAD_BF16, {2, 1, 2}); k.f({ 1, 2, 5, 6 });
+    T v(RAD_BF16, {2, 1, 2}); v.f({ 3, 4, 7, 8 });
+    T sm(RAD_I32, {2});       sm.n({ 0, 3 });        /* block 0 offset 0, block 1 offset 1 */
+    T res(RAD_I32, {2});      res.n({ -1, 0 });      /* block 1 resident in ring slot 0 */
+    T hrow(RAD_I32, {2});     hrow.n({ 1, 0 });      /* block 0 -> row 1, block 1 -> row 0 */
+    T plane(RAD_U8, {2, 16});                        /* one kv head, 2 positions, 2*hd=4, bf16 */
+    T kv(RAD_BF16, {1, 1, 2, 4});
+    A a; a.t(k).t(v).t(sm).t(kv).t(res).t(plane).t(hrow)
+          .i("M", 2).i("head_dim", 2).i("n_head_kv", 1).i("block_size", 2)
+          .s("kv_dtype", "bf16");
+    CHECK_OK(run("kv_store_streamed_rows", a));
+    auto at16 = [](const std::vector<uint8_t>& m, size_t i) {
+        return (unsigned)((unsigned)m[i] | ((unsigned)m[i + 1] << 8));
+    };
+    /* Token 0 (block 0, position 0) -> plane row 1, offset 0: K then V inside the position. */
+    CHECK_EQ(at16(plane.mem, 16 + 0), (unsigned)f32_to_bf16(1.0f));
+    CHECK_EQ(at16(plane.mem, 16 + 2), (unsigned)f32_to_bf16(2.0f));
+    CHECK_EQ(at16(plane.mem, 16 + 4), (unsigned)f32_to_bf16(3.0f));
+    CHECK_EQ(at16(plane.mem, 16 + 6), (unsigned)f32_to_bf16(4.0f));
+    /* Token 1 (block 1, position 1) -> plane row 0, offset 8 (position 1 of 4 bf16 values). */
+    CHECK_EQ(at16(plane.mem, 8), (unsigned)f32_to_bf16(5.0f));
+    CHECK_EQ(at16(plane.mem, 10), (unsigned)f32_to_bf16(6.0f));
+    CHECK_EQ(at16(plane.mem, 12), (unsigned)f32_to_bf16(7.0f));
+    CHECK_EQ(at16(plane.mem, 14), (unsigned)f32_to_bf16(8.0f));
+    /* The ring's copy of the resident block 1 carries the same bytes at the same in-block offset:
+     * slot 0 holds block 1, and its position 1 starts at element 4 (bytes 8..15) of the 16-byte slot. */
+    CHECK_EQ((unsigned)((unsigned)kv.mem[8] | ((unsigned)kv.mem[9] << 8)),
+             (unsigned)f32_to_bf16(5.0f));
+    CHECK_EQ((unsigned)((unsigned)kv.mem[14] | ((unsigned)kv.mem[15] << 8)),
+             (unsigned)f32_to_bf16(8.0f));
+    /* Nothing else: block 0 has no slot (its ring stays zero) and no other plane byte moved. */
+    for (size_t i = 0; i < 8; ++i) CHECK_EQ((int)kv.mem[i], 0);
+    for (size_t i = 0; i < 8; ++i) CHECK_EQ((int)plane.mem[i], 0);
+    CHECK_EQ((int)plane.mem[16 + 8], 0);
+
+    /* A map entry outside [-1, rows) is refused before the first write (row 2 of a two-row plane,
+     * and -2): a half-written row is what the next step's copies would believe. */
+    for (int bad : { 2, -2 }) {
+        T h2(RAD_I32, {2}); h2.n({ bad, 0 });
+        T p2(RAD_U8, {2, 16});
+        T kv2(RAD_BF16, {1, 1, 2, 4});
+        A b; b.t(k).t(v).t(sm).t(kv2).t(res).t(p2).t(h2)
+              .i("M", 2).i("head_dim", 2).i("n_head_kv", 1).i("block_size", 2)
+              .s("kv_dtype", "bf16");
+        CHECK_EQ(run("kv_store_streamed_rows", b), RAD_E_INVAL);
+        for (size_t i = 0; i < p2.mem.size(); ++i) CHECK_EQ((int)p2.mem[i], 0);
+        for (size_t i = 0; i < kv2.mem.size(); ++i) CHECK_EQ((int)kv2.mem[i], 0);
+    }
+}
+
 /* The refusals libref makes before its first write: a slot naming a block past the mirror, a
  * residency entry outside [-1, slots), and a mirror row wider than the block. Nothing is written on
  * any of them - a half-written mirror is what the next step's copies would believe. */

@@ -737,7 +737,9 @@ int ref_kv_store_streamed(const RadArgs* a, RadStream) {
 int ref_kv_store_streamed_rows(const RadArgs* a, RadStream) {
     if (!have(a, 7)) return RAD_E_INVAL;
     const RadTensor *k = &a->t[0], *v = &a->t[1], *sm = &a->t[2], *kv = &a->t[3];
-    const RadTensor *res = &a->t[4], *plane = &a->t[6], *hrow = &a->t[7];
+    /* the schema's operand order: k 0, v 1, slot 2, cache 3, res 4, plane 5, host_row 6 (the
+     * reference read one index too far -- see libr4d/r4d_model_bf16.hip and the 07.12 review) */
+    const RadTensor *res = &a->t[4], *plane = &a->t[5], *hrow = &a->t[6];
 
     const int64_t head_dim   = p_int(a, "head_dim", k->rank >= 3 ? k->shape[k->rank - 1] : 0);
     const int64_t block_size = p_int(a, "block_size", 0);

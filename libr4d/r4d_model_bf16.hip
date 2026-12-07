@@ -2651,8 +2651,13 @@ extern "C" int r4d_rad_kv_store_streamed_rows(const RadArgs* a, RadStream stream
     if (g.head_dim % 4) return R4D_NO(RAD_E_SHAPE);
 
     const RadTensor* res   = r4d_opt(a, 4);
-    const RadTensor* plane = r4d_opt(a, 6);
-    const RadTensor* hrow  = r4d_opt(a, 7);
+    /* the schema's operand order (r4d_rows.cpp oKvStoreStreamedRows: k 0, v 1, slot 2, cache 3,
+     * res 4, plane 5, host_row 6). Reading 6 / 7 answers RAD_E_INVAL on every launch, so the
+     * device never writes a row under NOMIRROR and the row keeps the previous incarnation's bytes
+     * (the 07.12 review; the same fix as the qwen4-qnvme-l tree's 043c5fde, which this copy of
+     * libr4d did not carry). */
+    const RadTensor* plane = r4d_opt(a, 5);
+    const RadTensor* hrow  = r4d_opt(a, 6);
     if (!res || !plane || !hrow) return R4D_NO(RAD_E_INVAL);
     if (res->dtype != RAD_I32 || !r4d_contig(res)) return R4D_NO(RAD_E_STRIDE);
     if (hrow->dtype != RAD_I32 || !r4d_contig(hrow)) return R4D_NO(RAD_E_STRIDE);
