@@ -50,10 +50,13 @@ WEDGES again (SMOKE rc 124) and the engine log shows NO split at all (`split int
 occurrences) -- so the split is EXONERATED, the wedge persists in the single-list path. Full queue
 dump: device 0/1/3 `~25k written, ~24.7k read -> kernel r4d_ar_twoshot_hcw2_kernel`, device 2
 `barrier-and dep[0]=1`, all other queues idle; step thread in futex at the join, ranks 9/10 in
-`kfd_wait_on_events`. The REMAINING e3601863 deltas are then the suspects (and any commit between
-7a6afd4f and 4f097f07 not in the window list); next diagnostic: `git log 7a6afd4f..4f097f07` and
-diff only arm_and_submit's non-split statements against 7a6afd4f (the pre-split file), plus the
-rad_xp_depth addition.
+`kfd_wait_on_events`. The e3601863 stage.cpp delta is ONLY the split block (the tail call is the same), so with 0 splits
+the mirror path is code-equivalent -- which means the BISECT ARMS THEMSELVES are now suspect: 6af9bfd8
+(4f097f07) and 9dc37dce (7a6afd4f) were INCREMENTAL builds over different /src trees in the same
+bld-core-qnvme (the same mixed-object class that made 6247cc44 stall at start). NEXT: rebuild
+**7a6afd4f** and **4f097f07** with a CLEAN tree each (touch all sources, as your e4a1af26 rebuild
+did) and rerun those two mirror cells; only a clean 7a6afd4f PASS + clean 4f097f07 WEDGE re-establishes
+the e3601863 boundary.
 
 Fixed core **6247cc44** -- BUT IT IS A SUSPECT BUILD: the bisect worktrees (/tmp/s5-4f09 at 4f097f07
 then 7a6afd4f) built into the same bld-core-qnvme tree, and after switching back only the two
