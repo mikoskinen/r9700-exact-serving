@@ -367,7 +367,8 @@ std::string nvmetier_fit_report(const KVManager& kv) {
                    (long long)(store_bytes >> 30), (long long)f.blocks, (long long)f.tokens_store,
                    (double)f.tokens_store / (double)unit,
                    (double)f.store_bytes_per_1m / (double)((int64_t)1 << 30),
-                   in.mirror ? " (the store bound is informational until NOMIRROR)"
+                   in.mirror ? " (the store bound is informational until NOMIRROR; the kit still subtracts "
+                               "TIER_CACHE_GiB, the row cache exists with the mirror on)"
                              : "; the kit: KVS_CTX <= the store's tokens, host term fixed at TIER_CACHE");
     }
     return out;

@@ -1,19 +1,21 @@
 /* tierfit.h -- the KV fit with the NVMe tier on: from the STORE, not the mirror
  * (design/NVME-KV-DESIGN-1206.md §1 "Accounting and the kit", §4 S4, §5 "Sizing").
  *
- * Today (the mirror) a streamed group keeps its whole id space in pinned host memory, so a start's
- * fit is
+ * With the mirror (RADIANCE_KV_NVME unset, or NOMIRROR unset) a streamed group keeps its whole id
+ * space in pinned host memory AND, with the tier on, its row cache beside it, so a start's fit is
  *
- *     KVS_CTX = (MemAvailable - fixed) / (mirror GiB a 1M + heap GiB a 1M)
+ *     KVS_CTX = (MemAvailable - fixed - TIER_CACHE) / (mirror GiB a 1M + heap GiB a 1M)
  *
  * where the mirror is 13.17 GiB a 1M tokens on the DS line and 12.5 GiB a 1M on the Qwen 4 form
- * (the kit's HOSTGPM + HEAPGPM; run-q4comb1.sh hostfit). With RADIANCE_KV_NVME=1 and
- * RADIANCE_KV_NVME_NOMIRROR=1 the host keeps
+ * (the kit's HOSTGPM + HEAPGPM; run-q4comb1.sh hostfit). TIER_CACHE exists in BOTH modes -- the row
+ * plane is the tier's read cache, not a NOMIRROR-only object (the 07.12 card gate measured 16.5 GiB
+ * of row planes a start that priced them at 0.000) -- and it is a FIXED cost, not one a token:
  *
  *     TIER_CACHE = rows * row_bytes             the row plane (one row = one block, every layer)
  *                + 32 B * blocks                the store's host index (KvnvmeStore::Entry, 32 B)
  *
- * -- a FIXED cost, not one a token -- and the store bounds the id space:
+ * With RADIANCE_KV_NVME=1 and RADIANCE_KV_NVME_NOMIRROR=1 the mirror term leaves the host budget and
+ * the store bounds the id space:
  *
  *     blocks = store_bytes / pitch
  *     tokens = blocks * block_tokens
@@ -23,8 +25,8 @@
  * the store's padded extent. A start is sized against NVMe. The kit reads the numbers off the
  * "nvme kv tier fit:" line (core/kvstream/nvmetier.cpp, nvmetier_fit_report): TIER_CACHE_GiB, the
  * store's GiB a 1M (store_bytes_per_1m, the whole extent pitch a block), and the store's session
- * bound. Its host term then loses HOSTGPM (the mirror) and gains `- TIER_CACHE_GiB`; HEAPGPM -- the
- * dense-read block keys, which do not move to NVMe -- stays.
+ * bound. Its host term always subtracts `TIER_CACHE_GiB` and, under NOMIRROR only, loses HOSTGPM
+ * (the mirror); HEAPGPM -- the dense-read block keys, which do not move to NVMe -- stays.
  *
  * This header is arithmetic only: no allocation, no environment and no device, so the unit tests
  * drive it directly and a tool can price a start without one.
