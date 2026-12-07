@@ -57,7 +57,7 @@ struct KVTierFitIn {
 };
 
 struct KVTierFitOut {
-    int64_t cache_bytes = 0;        /* TIER_CACHE: rows * row_bytes + index; 0 with the mirror */
+    int64_t cache_bytes = 0;        /* TIER_CACHE: rows * row_bytes + index (the tier's row cache, mirror or not) */
     int64_t blocks = 0;             /* the id space the store holds */
     int64_t tokens_store = 0;       /* blocks * block_tokens */
     int64_t tokens_host = 0;        /* what the host pays, in tokens; INT64_MAX when it pays nothing */
@@ -98,7 +98,11 @@ inline KVTierFitOut kv_tier_fit(const KVTierFitIn& in) {
     /* The store's own facts, whether or not it bounds the start today. */
     out.blocks = kv_tier_blocks_for(in.store_bytes, in.pitch);
     out.tokens_store = in.block_tokens > 0 ? out.blocks * in.block_tokens : 0;
-    if (!in.mirror) {
+    /* The row cache exists with the mirror on too (it is the tier's read cache) and costs this much:
+     * price it either way. With the mirror the host term then keeps HOSTGPM *and* loses this, the
+     * honest total -- the 07.12 card gate measured 16.5 GiB of row planes a start that this line
+     * called 0.000. Under NOMIRROR the arithmetic is unchanged. */
+    {
         const int64_t row_bytes = in.row_bytes > 0 ? in.row_bytes : in.pitch;
         out.cache_bytes = in.rows > 0 && row_bytes > 0 ? in.rows * row_bytes : 0;
         if (in.index_bytes_per_id > 0) out.cache_bytes += in.index_bytes_per_id * out.blocks;

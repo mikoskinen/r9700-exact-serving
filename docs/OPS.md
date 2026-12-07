@@ -3616,6 +3616,39 @@ the next one. Two per-commit signals keep that true, whatever the switches (core
 Without this, the 07.12 gate A run diverged from the base on the long cells only (`from_mirror` non
 zero, `from_store` zero): a reused id's row was served as the new block's bytes.
 
+**The tail is not covered by this rule, and must not be.** A sequence's partial block (1..3 tokens of
+a 4-token block) is named by every decode selection, its bytes change every step, and it is never
+final. Under `RADIANCE_KV_NVME_WRITE_AT_COMPLETION` the per-commit call also writes each step's tail
+blocks (`nvmetier_write_partials`), force-replacing their extents and publishing before the fetch
+driver runs, so under NOMIRROR the store holds every block a selection can name. The tail is never
+marked final and never gets a row: a row is a snapshot, and the resolve's copy of a tail (once per
+incarnation, at its first placement -- after that the store op keeps its ring slot fresh each step)
+must read bytes that are current at ITS time. In this stage that source is the host mirror, which is
+still allocated; the design's replacement is the pinned tail row written by the store (below).
+
+**Counters, and which one is the truth.** `not_final` counts fetches of a block whose bytes are not
+final yet (the tail, and a not-yet-rewritten reused id): it is served by the mirror, it is not an
+error, and it is not `absent`. `absent` is a FINAL block the tier can hold neither in a row nor from
+the store -- the only state NOMIRROR must fail on (S4's rule). The two are counted the same way on
+both paths (`ensure`/`ensure_ids` and `hot_step`).
+
+#### Not yet: skipping the mirror carve under NOMIRROR
+
+The mirror is still allocated under NOMIRROR (`KVStreamStore::alloc` has no NOMIRROR branch; gate C
+measured MemAvailable 179.6 -> 85.6 GiB at KVS_CTX 5.59M), so NOMIRROR is not yet a capacity mode.
+It cannot be skipped safely with today's store op: `kv_store_streamed` writes the mirror on every
+token (arch/common/rad_block_attn_gated_fp8.h "the host mirror always, the ring slot when `res` says
+the block is resident") and it addresses it by BLOCK ID, so the buffer must span the whole id space.
+Every other reader is downstream of that write: the resolve's copy of a tail at its first placement
+(above), the prefill stage's host-computed ranges (docs/KV-STREAMING.md §3.5), and
+`KVNvmeTier::gather_block` at a completion. The design's replacement is one new store form: the
+store writes the layer's pinned ROW PLANE through `host_row` (`plane + rowmap[b]*block_bytes`
+instead of `host + b*block_bytes`), so the device writes the tail (and the sink/local pins) into
+rows it stays coherent with, in the same pass the resolve reads them; the tier then writes extents
+from those rows at completion and prefills the stage from its own rows. That is design §2's pinned
+class (the S2/S3 types exist: `KVRowMap`, `KVRowKind::Pinned`); it is an architecture + libr4d
+change and is not in this stage.
+
 #### Admission from the store (`RADIANCE_KV_NVME` + `RADIANCE_KV_NVME_NOMIRROR`)
 
 The admission path already reads `RADIANCE_FN4_KVS_CTX`: `available_blocks` -> the pool -> the

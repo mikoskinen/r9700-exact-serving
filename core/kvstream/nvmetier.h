@@ -108,6 +108,15 @@ int nvmetier_fetch(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t
 int nvmetier_complete(const RadKVStream* st, const int32_t* blocks, int64_t n,
                       int64_t* queued = nullptr, int64_t* failed = nullptr);
 
+/* The step's TAIL blocks (each sequence's current partial block, 1..block_tokens-1 committed
+ * tokens): written to the group's store at every commit under write-at-completion, published before
+ * the fetch driver runs in the same commit. They are never marked final and get no row (a row would
+ * be a snapshot of a block still being written); the resolve's copy for a tail reads the current
+ * bytes, which this stage takes from the mirror. A no-op when the tier is off or not writing at
+ * completion; `blocks` may be null / `n` 0. */
+int nvmetier_write_partials(const RadKVStream* st, const int32_t* blocks, int64_t n,
+                            int64_t* written = nullptr);
+
 /* What the KV manager calls when a block id's incarnation ends (its refcount reached 0): the tier's
  * row and store extent for that id are not its bytes any more, and a reused id must start clean.
  * Plain function pointers (the slot hook's pattern, kvstream/slotc.h), set when the first tier

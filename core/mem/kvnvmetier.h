@@ -252,6 +252,18 @@ public:
     /* Whether the block's bytes are final (it completed its last token in its current incarnation):
      * the precondition for a row, and so for a copied byte. */
     bool is_final(int32_t block) const;
+    /* THE TAIL (the partial block of every sequence in the step: 1..block_tokens-1 committed
+     * tokens). Its bytes change every step and every decode selection names it, so under
+     * Cfg::write_at_completion the store must hold them too -- otherwise a NOMIRROR fetch of the
+     * tail finds neither row nor extent (the 07.12 gate C stop). Called with the step's tails at
+     * the per-commit call, AFTER complete_blocks: each id's current mirror bytes are force-written
+     * (they changed), published, and the block is NOT marked final and gets NO row -- a row would
+     * be a snapshot of a block still being written, and the resolve's copy for a tail (once per
+     * incarnation, at its first placement) must read bytes that are current at ITS time, which this
+     * stage takes from the mirror (the store's row form is the design's replacement; see
+     * docs/OPS.md). No-op unless the tier is open and writing at completion. RAD_E_STATE when a
+     * write could not be published. */
+    int  write_partials(const int32_t* blocks, int64_t n, int64_t* written = nullptr);
     /* Give the row back. A block not yet in the store is written back first (write-on-eviction);
      * its row is then free. Nothing happens for a block with no row; RAD_E_STATE for a pinned one
      * (unpin first) -- this call is the ONLY way a row is ever reused, so the caller is stating that
@@ -286,6 +298,7 @@ public:
     std::atomic<int64_t> completed{0};         /* blocks a step completed that this tier published to the store */
     std::atomic<int64_t> complete_fail{0};     /* ...whose write the store refused (RAD_E_STATE: the step must fail) */
     std::atomic<int64_t> forgotten{0};         /* block ids whose incarnation ended (a row or extent was taken back) */
+    std::atomic<int64_t> partials{0};          /* tail blocks written to the store (their bytes change every step) */
 
     /* ================================================== the hot-cache policy (design §4 S3)
      *

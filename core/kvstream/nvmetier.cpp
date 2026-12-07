@@ -22,6 +22,7 @@
 #include "rad_internal.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <map>
 #include <memory>
@@ -229,12 +230,25 @@ int nvmetier_fetch(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t
     }
     if (fetched) *fetched = f;
     if (rc != RAD_OK) {
-        RAD_ERR("nvme kv tier: a block could not be served (%s): rows %lld from store %lld, "
-                "from mirror %lld, bad %lld, absent %lld, io_fail %lld -- the step must not run on it",
-                rad_strerror(rc), (long long)e->tier.row_hits.load(),
-                (long long)e->tier.from_store.load(), (long long)e->tier.from_mirror.load(),
-                (long long)e->tier.bad_blocks.load(), (long long)e->tier.absent.load(),
-                (long long)e->tier.io_fail.load());
+        /* With the mirror this is a CACHE event (the plane had no row: the kernel reads the mirror),
+         * not a step failure; under NOMIRROR it is the fatal one. Counted always (fills failed /
+         * rows full in the report), printed once a minute -- 21,292 of these in the 07.12 AgentX
+         * drowned the log -- or every time under RADIANCE_KV_NVME_VERBOSE=1. */
+        static const bool verbose = [] {
+            const char* e = std::getenv("RADIANCE_KV_NVME_VERBOSE");
+            return e && *e && std::atoi(e) > 0;
+        }();
+        static auto last = std::chrono::steady_clock::time_point{};
+        const auto now = std::chrono::steady_clock::now();
+        if (verbose || now - last >= std::chrono::seconds(60)) {
+            last = now;
+            RAD_ERR("nvme kv tier: a block could not be served (%s): rows %lld from store %lld, "
+                    "from mirror %lld, bad %lld, absent %lld, io_fail %lld -- the step must not run on it",
+                    rad_strerror(rc), (long long)e->tier.row_hits.load(),
+                    (long long)e->tier.from_store.load(), (long long)e->tier.from_mirror.load(),
+                    (long long)e->tier.bad_blocks.load(), (long long)e->tier.absent.load(),
+                    (long long)e->tier.io_fail.load());
+        }
     }
     return rc;
 }
@@ -260,6 +274,18 @@ int nvmetier_complete(const RadKVStream* st, const int32_t* blocks, int64_t n, i
                 (long long)e->tier.from_store.load(), (long long)e->tier.absent.load());
     }
     return rc;
+}
+
+int nvmetier_write_partials(const RadKVStream* st, const int32_t* blocks, int64_t n,
+                            int64_t* written) {
+    if (written) *written = 0;
+    if (!nvmetier_on() || n <= 0 || !blocks) return RAD_OK;
+    const Geom g = geom_of(st);
+    if (g.blocks <= 0) return RAD_OK;
+    std::lock_guard<std::mutex> lk(g_mu);
+    Entry* e = entry_locked(st, g);
+    if (!e) return RAD_E_STATE;
+    return e->tier.write_partials(blocks, n, written);
 }
 
 NVMeTierHotCfg nvmetier_hot_cfg() {

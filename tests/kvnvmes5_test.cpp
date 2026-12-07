@@ -35,6 +35,10 @@
  *   7. THE MANAGER'S FREE REACHES THE TIER through nvmetier_hooks (the slot hook's pattern): a
  *      sequence's free drops each of its blocks' ids, and the hook fires for the streamed group and
  *      its dense-read sibling (the ids they share).
+ *   8. THE TAIL IS WRITTEN AT EVERY COMMIT, NEVER FINAL, NEVER A ROW. A sequence's partial block is
+ *      named by every decode selection and its bytes change every step, so under write-at-completion
+ *      the store holds its current bytes at each commit; it is not final, gets no row, and a fetch
+ *      of it counts `not_final` -- `absent` is reserved for a FINAL block the store cannot serve.
  *
  * Geometry is kvnvmetier_test's miniature: three layers of 2 KiB a block, extent 8,192 B.
  */
@@ -395,18 +399,88 @@ TEST(absent_stays_zero_across_a_fake_multi_step_run) {
     CHECK_EQ(f.tier.bad_blocks.load(), int64_t{0});
     CHECK_EQ(f.tier.completed.load(), int64_t{20});
 
-    /* THE CONTROL: the same run without the switch is S4's rule -- a first-seen block has neither
-     * row nor extent and is `absent` (the step must refuse it), which is what the switch prevents. */
+    /* THE CONTROL: the same run without the switch writes nothing at completion (today's
+     * write-on-eviction path), so a block the tier was never told about has no extent. That block
+     * is NOT FINAL, so it is not a miss of the store's contract: no row, `not_final` counted, the
+     * mirror is read, and `absent` stays 0 -- `absent` means a FINAL block the store cannot serve
+     * (S4's rule), which is the state the switch prevents. */
     Fixture g;
     REQUIRE_EQ(g.open(/*rows=*/4, /*nomirror=*/true, /*wac=*/false, "b"), RAD_OK);
     const int32_t one[1] = { 3 };
-    CHECK_EQ(g.tier.complete_blocks(one, 1), RAD_OK);   /* a no-op: the switch is off */
+    CHECK_EQ(g.tier.complete_blocks(one, 1), RAD_OK);   /* marks it final; writes nothing */
     CHECK_EQ(g.tier.store().extent_of(3), int32_t{-1});
     CHECK_EQ(g.tier.completed.load(), int64_t{0});
+    CHECK(g.tier.is_final(3));
     int64_t fetched = -1;
-    CHECK_EQ(g.tier.ensure(3, &fetched), RAD_E_STATE);
+    CHECK_EQ(g.tier.ensure(3, &fetched), RAD_E_STATE);   /* FINAL with no row and no extent: absent */
     CHECK_EQ(g.tier.absent.load(), int64_t{1});
     CHECK_EQ(g.tier.row_map()[3], int32_t{-1});
+
+    /* A block the tier was never told about is not final: no row, no failure, `not_final` counted. */
+    Fixture h;
+    REQUIRE_EQ(h.open(/*rows=*/4, /*nomirror=*/true, /*wac=*/false, "c"), RAD_OK);
+    fetched = -1;
+    CHECK_EQ(h.tier.ensure(9, &fetched), RAD_OK);
+    CHECK_EQ(fetched, int64_t{0});
+    CHECK_EQ(h.tier.row_map()[9], int32_t{-1});
+    CHECK_EQ(h.tier.not_final.load(), int64_t{1});
+    CHECK_EQ(h.tier.absent.load(), int64_t{0});
+}
+
+/* ------------------------ (9) the tail: written at every commit, never final, never rowed, never absent */
+TEST(the_tail_is_written_at_every_commit_and_is_never_a_row) {
+    Fixture f;
+    REQUIRE_EQ(f.open(/*rows=*/4, /*nomirror=*/true, /*wac=*/true, "t"), RAD_OK);
+    const int32_t tail[1] = { 6 };
+
+    /* Step 1: the block has its first token's bytes in the mirror. The per-commit tail write puts
+     * them in the store (the fetch and the resolve need a source under NOMIRROR), published. */
+    int64_t written = -1;
+    REQUIRE_EQ(f.tier.write_partials(tail, 1, &written), RAD_OK);
+    CHECK_EQ(written, int64_t{1});
+    CHECK(f.tier.store().resident(6));
+    CHECK_EQ(f.tier.partials.load(), int64_t{1});
+    /* The tail is not a complete block: never marked final, never copied into a row, and a fetch of
+     * it counts `not_final` -- not `absent`, which is a FINAL block the store cannot serve. */
+    CHECK(!f.tier.is_final(6));
+    int64_t fetched = -1;
+    CHECK_EQ(f.tier.ensure(6, &fetched), RAD_OK);
+    CHECK_EQ(fetched, int64_t{0});
+    CHECK_EQ(f.tier.row_map()[6], int32_t{-1});
+    CHECK_EQ(f.tier.not_final.load(), int64_t{1});
+    CHECK_EQ(f.tier.absent.load(), int64_t{0});
+
+    /* Step 2: one more token, so the bytes change; the next write replaces the extent (force) and
+     * the store serves the new payload, byte-exact against the mirror. */
+    for (int64_t l = 0; l < kLayers; ++l)
+        fill(f.mirror.bytes.data() + l * kLayerStride + 6 * kBbytes, kBbytes, uint64_t{7777});
+    REQUIRE_EQ(f.tier.write_partials(tail, 1, &written), RAD_OK);
+    CHECK_EQ(f.tier.partials.load(), int64_t{2});
+    std::unique_ptr<Aligned> buf(new Aligned(kPitch));
+    REQUIRE(bool(*buf));
+    int64_t bytes = kPitch;
+    REQUIRE_EQ(f.tier.store().read(f.tier.store().extent_of(6), 6, buf->p, &bytes), RAD_OK);
+    for (int64_t l = 0; l < kLayers; ++l)
+        CHECK_EQ(std::memcmp(buf->p + l * kBbytes, f.mirror.at(l, 6), (size_t)kBbytes), 0);
+
+    /* The block then completes: it is marked final (and, with the switch on, re-written by the
+     * completion), so a fetch serves it from the store into a row. */
+    REQUIRE_EQ(f.tier.complete_blocks(tail, 1), RAD_OK);
+    CHECK(f.tier.is_final(6));
+    fetched = 0;
+    REQUIRE_EQ(f.tier.ensure(6, &fetched), RAD_OK);
+    CHECK_EQ(fetched, int64_t{1});
+    CHECK(f.tier.row_map()[6] >= 0);
+    CHECK_EQ(f.mismatch(6), int64_t{0});
+
+    /* With the write-at-completion switch off the tail is not written (the mirror is the authority
+     * and the fetch of a not-final block never asks the store). */
+    Fixture g;
+    REQUIRE_EQ(g.open(/*rows=*/4, /*nomirror=*/true, /*wac=*/false, "t2"), RAD_OK);
+    written = -1;
+    CHECK_EQ(g.tier.write_partials(tail, 1, &written), RAD_OK);
+    CHECK_EQ(written, int64_t{0});
+    CHECK_EQ(g.tier.store().extent_of(6), int32_t{-1});
 }
 
 /* ------------------------------------------------------ (5) off by default: today's store feeding */

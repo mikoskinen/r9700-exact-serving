@@ -2290,12 +2290,26 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
         }
     }
     if (stream_tier_fetched_ > 0 && (request_end || prefill_done)) {
-        RAD_INFO("nvme kv tier: %lld block(s) fetched into host rows since the last report (%lld hot "
-                 "block(s) had no row); %s",
-                 (long long)stream_tier_fetched_, (long long)stream_tier_missing_,
-                 rad::nvmetier_report().c_str());
-        stream_tier_fetched_ = 0;
-        stream_tier_missing_ = 0;
+        /* A REPORT, not a step log: at a served rate this fired twice a request and drowned the
+         * engine log (the 07.12 AgentX: ~2 lines a request). Once a minute, or every request under
+         * RADIANCE_KV_NVME_VERBOSE=1; the counters are cumulative, so a quiet run still reports
+         * them at that cadence. The fetch counts accumulate until the line is printed ("since the
+         * last report" stays true). */
+        static const bool tier_verbose = [] {
+            const char* e = std::getenv("RADIANCE_KV_NVME_VERBOSE");
+            return e && *e && std::atoi(e) > 0;
+        }();
+        static auto tier_report_t = std::chrono::steady_clock::time_point{};
+        const auto tier_now = std::chrono::steady_clock::now();
+        if (tier_verbose || tier_now - tier_report_t >= std::chrono::seconds(60)) {
+            tier_report_t = tier_now;
+            RAD_INFO("nvme kv tier: %lld block(s) fetched into host rows since the last report (%lld hot "
+                     "block(s) had no row); %s",
+                     (long long)stream_tier_fetched_, (long long)stream_tier_missing_,
+                     rad::nvmetier_report().c_str());
+            stream_tier_fetched_ = 0;
+            stream_tier_missing_ = 0;
+        }
     }
     if (overflowed) {
         (void)lsched().fail_prefilling(overflow_why.c_str());
@@ -2337,15 +2351,25 @@ int Engine::stream_complete_blocks(const RadBatch* b, const StepPlan& plan) {
         const KVGroupPlan* gp = ranks_[0]->kv.plan(g);
         if (!gp || gp->kind != RAD_KV_FULL || gp->block_size <= 0) continue;
         const int64_t bs = gp->block_size;
-        std::vector<int32_t> ids;
+        std::vector<int32_t> ids, tails;
         for (size_t j = 0; j < plan.e.size() && j < stream_before_.size(); ++j) {
             const StepEntry& e = plan.e[j];
             if (!e.req || e.home >= 0) continue;
             const int64_t before = stream_before_[j];
             const int64_t after  = e.req->n_computed;
-            if (before < 0 || after <= before) continue;      /* nothing committed this step */
+            if (before < 0) continue;
             if (ranks_[0]->kv.first_block_pos(e.seq, g) != 0) continue;   /* a window group recycles */
             const std::vector<int32_t>& t = ranks_[0]->kv.block_table(e.seq, g);
+            /* THE TAIL: the partial block holding the next token (1..bs-1 committed tokens), written
+             * whether or not this step committed anything. Every decode selection names it and its
+             * bytes change every step, so under NOMIRROR the store must hold it or the fetch of its
+             * first placement has no source -- the 07.12 gate C stop. Written below, never marked
+             * final (complete_blocks) and never rowed. */
+            if (after > 0 && (after % bs) != 0) {
+                const int64_t k = after / bs;
+                if (k < (int64_t)t.size() && t[(size_t)k] >= 0) tails.push_back(t[(size_t)k]);
+            }
+            if (after <= before) continue;               /* nothing completed this step */
             const int64_t k0 = before / bs, k1 = after / bs;
             for (int64_t k = k0; k < k1 && k < (int64_t)t.size(); ++k)
                 if (t[(size_t)k] >= 0) ids.push_back(t[(size_t)k]);
@@ -2353,8 +2377,10 @@ int Engine::stream_complete_blocks(const RadBatch* b, const StepPlan& plan) {
         /* Called even with nothing completed: the tier marks what the step did complete, and
          * re-hands the rows it parked at the previous commit (THE GUARD's one-step delay). */
         int64_t queued = 0, failed = 0;
-        const int rc = nvmetier_complete(sv, ids.empty() ? nullptr : ids.data(),
-                                         (int64_t)ids.size(), &queued, &failed);
+        int rc = nvmetier_complete(sv, ids.empty() ? nullptr : ids.data(),
+                                   (int64_t)ids.size(), &queued, &failed);
+        if (rc == RAD_OK && !tails.empty())
+            rc = nvmetier_write_partials(sv, tails.data(), (int64_t)tails.size());
         if (rc != RAD_OK) {
             RAD_ERR("nvme kv tier: step %d completed %lld block(s) in group '%s' and %lld could not be "
                     "written to the store (%s): the step cannot be served from it",

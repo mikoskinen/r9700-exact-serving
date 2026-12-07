@@ -480,6 +480,46 @@ int KVNvmeTier::complete_blocks(const int32_t* blocks, int64_t n, int64_t* queue
     return RAD_OK;
 }
 
+int KVNvmeTier::write_partials(const int32_t* blocks, int64_t n, int64_t* written) {
+    if (written) *written = 0;
+    /* Only when the store is kept complete: with write-on-eviction only, the mirror is the
+     * authority, the tail is never fetched from the store and nothing needs it there. */
+    if (!open_ || !wac_ || n <= 0 || !blocks) return RAD_OK;
+    std::vector<int32_t> todo(blocks, blocks + n);
+    std::sort(todo.begin(), todo.end());
+    todo.erase(std::unique(todo.begin(), todo.end()), todo.end());
+    int64_t ok_n = 0, bad_n = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        /* The mirror is the write source in this stage: kv_store_streamed writes the tail's tokens
+         * there every step. Force: the bytes changed since the id's last write. */
+        if (!mirror_ || layer_stride_ <= 0) return RAD_E_STATE;
+        for (int32_t b : todo) {
+            if (b < 0 || (int64_t)b >= blocks_ || bad_[(size_t)b]) continue;
+            const int rc = store_block(b, /*force=*/true);
+            if (rc != RAD_OK) return rc;
+        }
+    }
+    /* Published before the fetch driver runs in the same commit, so the tail's extent is the
+     * current one when the fetch asks. */
+    store_.flush();
+    drain();
+    for (int32_t b : todo) {
+        if (b < 0 || (int64_t)b >= blocks_) continue;
+        if (store_.resident((uint64_t)b)) ++ok_n;
+        else ++bad_n;
+    }
+    partials.fetch_add(ok_n);
+    if (written) *written = ok_n;
+    if (bad_n > 0) {
+        RAD_ERR("nvme kv tier: %lld partial block(s) (a sequence's tail) could not be written to the "
+                "store: under NOMIRROR a selection of one has no source",
+                (long long)bad_n);
+        return RAD_E_STATE;
+    }
+    return RAD_OK;
+}
+
 int KVNvmeTier::fill_row(int32_t row, int32_t block, int64_t* fetched, bool probe) {
     if (fetched) *fetched = 0;
     /* The extent first: the store checks the payload's CRC on every read, so a torn or foreign
@@ -574,8 +614,12 @@ int KVNvmeTier::ensure(int32_t block, int64_t* fetched) {
      * mirror for this step, exactly as it would without the tier. Only NOMIRROR, where the mirror is
      * not the authority and a selection of a non-final block is a bug, fails loudly. */
     if (!is_final(block)) {
+        /* Not a miss of the store's contract: the block's bytes are still changing (a sequence's
+         * tail). It gets no row and the resolve reads the mirror for it -- exact, because that is
+         * the one place the current bytes are (the design's pinned tail row is the replacement).
+         * `not_final` is the truth for this case; `absent` means a FINAL block the store does not
+         * hold, which is the failure NOMIRROR must report. */
         ++not_final;
-        if (nomirror_) { ++absent; ++fills_failed; return RAD_E_STATE; }
         return RAD_OK;
     }
     const int32_t row = choose_row(block);
@@ -802,11 +846,11 @@ int KVNvmeTier::hot_step(const HotSet& s, int64_t* fetched, int64_t* missing) {
     int rc = RAD_OK;
     for (int32_t b : hot_ids_) {
         if (bad_[(size_t)b]) { rc = RAD_E_STATE; break; }   /* the step must refuse it, as with ensure() */
-        /* A hot id whose bytes are not final yet has no row and is served by the mirror (a partial
-         * block must never be copied; only NOMIRROR, where a selection of one is a bug, fails). */
+        /* A hot id whose bytes are not final yet (a sequence's tail) has no row and is served by
+         * the mirror: `not_final` counts it, exactly as ensure() does, and it is NOT an `absent`
+         * miss -- absent is a FINAL block with neither row nor extent. */
         if (!is_final(b)) {
             ++not_final;
-            if (nomirror_) { rc = RAD_E_STATE; break; }
             ++hot_missing;
             ++miss;
             continue;
@@ -858,8 +902,8 @@ std::string KVNvmeTier::report() const {
     std::snprintf(b, sizeof(b),
                   "nvme kv tier: %lld rows x %lld B (%lld layers, %lld B a block), id space %lld, "
                   "%lld extents of %lld B%s; hits %lld, from store %lld, from mirror %lld, evictions %lld, "
-                  "write-backs %lld, completed %lld (failed %lld), forgotten %lld, not final %lld, bad %lld, "
-                  "absent %lld, io_fail %lld, fills failed %lld, plane full %lld",
+                  "write-backs %lld, completed %lld (failed %lld), partials %lld, forgotten %lld, not final %lld, "
+                  "bad %lld, absent %lld, io_fail %lld, fills failed %lld, plane full %lld",
                   (long long)rows_, (long long)(n_layers_ * block_bytes_), (long long)n_layers_,
                   (long long)(n_layers_ * block_bytes_), (long long)blocks_,
                   (long long)store_.extents(), (long long)store_.pitch(),
@@ -867,8 +911,8 @@ std::string KVNvmeTier::report() const {
                   (long long)row_hits.load(), (long long)from_store.load(),
                   (long long)from_mirror.load(), (long long)evictions.load(),
                   (long long)write_backs.load(), (long long)completed.load(),
-                  (long long)complete_fail.load(), (long long)forgotten.load(),
-                  (long long)not_final.load(), (long long)bad_blocks.load(),
+                  (long long)complete_fail.load(), (long long)partials.load(),
+                  (long long)forgotten.load(), (long long)not_final.load(), (long long)bad_blocks.load(),
                   (long long)absent.load(),
                   (long long)io_fail.load(), (long long)fills_failed.load(),
                   (long long)rows_full.load());
