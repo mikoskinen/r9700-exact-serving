@@ -241,14 +241,23 @@ TEST(switch_on_serves_the_same_bytes) {
     CHECK_EQ(mism, int64_t{0});
 
     /* Fill rows for the table (from the mirror, which is the authority S2 keeps) and check that the
-     * seam's source MOVED to a row while its bytes did not. */
-    int64_t fetched = 0;
+     * seam's source MOVED to a row while its bytes did not.
+     *
+     * The table names block 7 TWICE (so a repeat entry is exercised), and a selection repeats a block
+     * often: of its 8 entries 7 fill a row and the repeat is a row hit. That is the first of the two
+     * hits this case counts -- a block fetched twice would show 8 fills here, which is the defect
+     * these numbers pin down. */
+    int64_t fetched = 0, moved = 0;
     for (int64_t r = 0; r < t.rows; ++r)
         for (int64_t i = 0; i < (int64_t)t.nsel[(size_t)r]; ++i) {
             const int32_t b = t.ids[(size_t)(r * t.pitch + i)];
             REQUIRE_EQ(f.tier.ensure(b, &fetched), RAD_OK);
-            CHECK(fetched >= 0);
+            moved += fetched;
         }
+    CHECK_EQ(moved, int64_t{7});                     /* 7 distinct blocks, each filled once */
+    CHECK_EQ(f.tier.from_mirror.load(), int64_t{7});
+    CHECK_EQ(f.tier.from_store.load(), int64_t{0});
+    CHECK_EQ(f.tier.row_hits.load(), int64_t{1});     /* block 7's repeat entry */
     const int64_t from_row = f.verify_table(t, &mism);
     CHECK_EQ(mism, int64_t{0});
     CHECK(from_row > 0);
@@ -264,11 +273,13 @@ TEST(switch_on_serves_the_same_bytes) {
         CHECK_EQ(src, plane_row);
         CHECK(std::memcmp(src, f.mirror.at(1, b), (size_t)kBbytes) == 0);
     }
-    /* A hit is a hit: the second ensure moved no bytes. */
+    /* A hit is a hit: this ensure moved no bytes and filled nothing. Two hits by now -- block 7's
+     * repeat entry above and this one -- and every block filled exactly once. */
     fetched = -1;
     CHECK_EQ(f.tier.ensure(3, &fetched), RAD_OK);
     CHECK_EQ(fetched, int64_t{0});
-    CHECK_EQ(f.tier.row_hits.load(), int64_t{1});
+    CHECK_EQ(f.tier.from_mirror.load() + f.tier.from_store.load(), int64_t{7});
+    CHECK_EQ(f.tier.row_hits.load(), int64_t{2});
 }
 
 TEST(a_poisoned_block_fails_the_step_and_never_gets_a_row) {
