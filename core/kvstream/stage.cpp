@@ -332,35 +332,57 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
         return o->bytes > 0;
     }
     /* S6: under NOMIRROR the mirror is not the host copy -- the device store writes the tier's rows --
-     * so the stage is filled from the ROWS, one block at a time, in the same DMA list. The runs are
-     * block-aligned by construction (kvstream_runs), so a block is one (row -> stage slot) pair.
-     * A block with no row cannot be staged: refuse the fill (the caller fails the step by name). */
+     * so the stage is filled from the ROWS. A row is one block, and a lever CST run is TRANSLATED
+     * (source offset `off` to stage offset `dst`), so the copy is byte-exact within each run, split
+     * at block boundaries to read each block from its own row: a copy that wrote the source offset
+     * into the stage would put blocks where the attention does not read them (the 07.12 gate C
+     * long-prompt divergence). A block with no row cannot be staged: refuse the fill (the caller
+     * fails the step by name). */
     bool rowless = false;
+    auto copy_row = [&](int64_t off, int64_t dst_off, int64_t n) {
+        const int64_t bb = st->block_bytes;
+        int64_t pos = off;
+        const int64_t lim = off + n;
+        while (pos < lim) {
+            const int64_t blk = pos / bb;
+            const int32_t r = blk < st->host_layer_stride / bb ? rowmap[blk] : -1;
+            if (r < 0 || (int64_t)r >= plane_rows) { rowless = true; return; }
+            const int64_t in_blk = pos - blk * bb;
+            int64_t c = std::min(lim - pos, bb - in_blk);
+            c = std::min(c, (int64_t)b->bytes - dst_off);      /* never past the stage slot */
+            if (c <= 0) return;
+            o->src.push_back((uint64_t)(uintptr_t)(plane + (int64_t)r * bb + in_blk));
+            o->dst.push_back((uint64_t)(uintptr_t)((uint8_t*)b->base + dst_off));
+            o->len.push_back((uint64_t)c);
+            o->bytes += c;
+            pos += c;
+            dst_off += c;
+        }
+    };
     auto add = [&](int64_t off, int64_t n) {
         if (off >= end) return;
         n = std::min(n, end - off);
         if (n <= 0) return;
-        if (rowmap) {
-            const int64_t bb = st->block_bytes;
-            for (int64_t pos = off; pos + bb <= off + n; pos += bb) {
-                const int64_t blk = pos / bb;
-                const int32_t r = blk < st->host_layer_stride / bb ? rowmap[blk] : -1;
-                if (r < 0 || (int64_t)r >= plane_rows) { rowless = true; continue; }
-                o->src.push_back((uint64_t)(uintptr_t)(plane + (int64_t)r * bb));
-                o->dst.push_back((uint64_t)(uintptr_t)((uint8_t*)b->base + pos));
-                o->len.push_back((uint64_t)bb);
-                o->bytes += bb;
-            }
-            return;
-        }
+        if (rowmap) { copy_row(off, off, n); return; }
         o->src.push_back((uint64_t)(uintptr_t)(row + off));
         o->dst.push_back((uint64_t)(uintptr_t)((uint8_t*)b->base + off));
         o->len.push_back((uint64_t)n);
         o->bytes += n;
     };
-    /* Only the step's ranges (stage.h, "Volume"); none set copies the row. */
-    if (b->stage_runs.empty()) add(0, end);
-    for (const KVStageRun& r : b->stage_runs) add(r.off, r.bytes);
+    if (rowmap && b->cst_on) {
+        /* the translated runs, byte exact: source off -> stage dst (the mirror branch's rule) */
+        for (const KVStageRun& r : b->stage_runs) {
+            if (r.dst < 0 || r.off < 0 || r.bytes <= 0 || r.off + r.bytes > st->host_layer_stride ||
+                r.dst + r.bytes > b->bytes)
+                return false;
+            copy_row(r.off, r.dst, r.bytes);
+            if (rowless) break;
+        }
+    } else {
+        /* Only the step's ranges (stage.h, "Volume"); none set copies the row. */
+        if (b->stage_runs.empty()) add(0, end);
+        for (const KVStageRun& r : b->stage_runs) add(r.off, r.bytes);
+    }
     if (rowless) {
         static std::atomic<int> said{0};
         if (!(said.fetch_or(1) & 1))
