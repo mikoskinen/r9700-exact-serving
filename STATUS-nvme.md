@@ -114,6 +114,15 @@ wedges (nm-fix, 21:15). NEXT: cells A/C/D on this core (1M 5x1M with the batch c
 10x1M; AgentX c32 x2), the mirror fast cell (must stay 7/7), the pool cell, then the full chain
 report (plan, cold time/tok/s, req + out tok/s, absent 0 / stale 0 / bad 0 / VERIFY / identity).
 
+## CHAIN 5 IN FLIGHT (07.12. 21:29, core b513f532)
+`gatec-chain5.sh` (kit qwen-base-q4g1kvc3) runs, without stopping on failure:
+g5-mir (mirror fast cell, KVS_CTX 5,592,404, must be 7/7 and the pass trace must say 1 list)
+-> g5-nm32 (NOMIRROR 5x1M, identity + 1M cold, KVNVME_STAGE_TRACE=1, SKIPAX)
+-> g5-nm64ax (64 GiB 10x1M + AgentX c32) -> g5-nm32ax (32 GiB + AgentX c32)
+-> g5-pool8 (32 GiB + READ_POOL=8, SKIPAX). Per-cell out: runs/<name>.out; the chain log
+logs/gatec-chain5.log ends each cell with `<name> rc N: ...`. Report fields: plan (x1M), cold
+time/tok/s, req + out tok/s (AX cells), absent 0 / stale 0 / bad 0 / VERIFY / identity (rule A + B).
+
 ## ONE open item
 Fix e3601863's host-spin wait in `arm_and_submit` (mechanism above), rerun the mirror fast cell, the
 NOMIRROR d1 cell, then the gate C chain (cells i–vi); F1/F2/F3 only after.
