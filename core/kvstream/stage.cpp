@@ -616,24 +616,44 @@ bool arm_and_submit(Ctx* c, int group, int layer, const StageSrc& s, void* mark)
     while (done < nseg && batches > 1) {
         const int64_t take = kvx::xp_batch_segments(nseg - done, s.len.data() + done, kvt, ring);
         if (done + take >= nseg) break;   /* the tail keeps the pipe's own word, as today */
-        /* ALL BATCHES BACK-TO-BACK, NO WAIT BETWEEN THEM (07.12. second shape): the earlier batches
-         * are issued here in order and nothing on this thread waits for any of them; the ring's own
-         * room check (dma_put) is the backpressure, and the tail below uses today's pipe protocol.
-         * Their completion word is a scratch nobody reads (the events and the arm patches of the
-         * old split are gone: a wait on the compute stream was the same circularity, since that is
-         * the stream the AR kernel needs). */
-        static thread_local uint32_t scratch_word;
+        /* EACH BATCH'S WORD IS WRITTEN BY ITS OWN DMA LIST (07.12. third shape): rad_xp_list writes
+         * done_val to `done` at the list's end (device.h's contract), so the host wait below can
+         * ONLY be satisfied by DMA progress -- no arm patch on the compute stream and no event_dma,
+         * nothing that a stream parked behind an AR kernel has to advance (the old arm-on-stream
+         * word and the later many-outstanding-batches shape both jammed the ring at 1M: the
+         * k_sdma_waitq room wait blocked this thread while the AR waited on it). The word is the
+         * pipe's own per-list protocol; the last batch keeps the pipe's arm/event protocol exactly,
+         * so an unsplit fill is byte for byte today's. */
+        static thread_local uint32_t* batch_word = nullptr;
+        if (!batch_word) batch_word = (uint32_t*)rad_dev_alloc_uncached(64);
+        if (!batch_word) {
+            rad_step_fail(c, "kv streaming: the stage fill's split has no completion word (a pinned "
+                             "allocation failed); the step fails by name");
+            return false;
+        }
+        *batch_word = 1u;   /* host store before the submit; the list writes 0 at its end */
         void* mk = nullptr;
         const int rc_ride = rad_ride(c->stream(), &mk);
         const int rc = rc_ride == RAD_OK
             ? rad_xp_list(c->device(), mk, (int)take, s.src.data() + done, s.dst.data() + done,
-                          s.len.data() + done, &scratch_word, 0,
+                          s.len.data() + done, batch_word, 0,
                           RAD_XP_NO_YIELD | (kvx ? RAD_XP_ENGINE0 : 0u) | (kvt ? RAD_XP_GATE_AR : 0u))
             : RAD_E_STATE;
         if (mk) rad_ride_release(mk, nullptr, 0);
         if (rc != RAD_OK) {
             rad_step_fail(c, "kv streaming: a bounded DMA batch of the stage fill could not be "
-                             "issued (the split issues every batch without a wait)");
+                             "issued; the step fails by name");
+            return false;
+        }
+        /* Bounded HOST wait on the DMA's own word (no lock is held here: the stage driver takes
+         * none). A batch that does not complete in 20 s fails the step by name, never waits. */
+        const auto bt0 = std::chrono::steady_clock::now();
+        while (*(volatile uint32_t*)batch_word != 0u &&
+               std::chrono::steady_clock::now() - bt0 < std::chrono::seconds(20))
+            std::this_thread::yield();
+        if (*(volatile uint32_t*)batch_word != 0u) {
+            rad_step_fail(c, "kv streaming: a bounded DMA batch of the stage fill did not complete "
+                             "within 20 s (the DMA queue's own word); the step fails by name");
             return false;
         }
         done += take;

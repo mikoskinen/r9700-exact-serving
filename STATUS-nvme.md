@@ -133,6 +133,18 @@ time/tok/s, req + out tok/s (AX cells), absent 0 / stale 0 / bad 0 / VERIFY / id
 The 1M cold's queue dump is in runs/g5-nm32/CB/engine.log.gz around 19:33Z; the wedge is at step
 3994 of the cold with 2 ranks in kfd -- the same AR/device class as the mirror bracket, at scale.
 
+## THIRD SHAPE (07.12. 22:0x, core 14ed1964) -- per-batch word written by the DMA list itself
+The 1M cold's dump named the k_sdma_waitq jam again (written 507355 / read 504771), so issuing all
+batches back-to-back still overruns the ring at 1M. The split now gives each batch its OWN word:
+rad_xp_list's done/done_val contract writes 0 to a pinned uncached word at the list's end, and the
+host waits (bounded, 20 s, named failure) on that word -- no arm patch on the compute stream, no
+event_dma, so only DMA progress can satisfy the wait. A single-list fill (dword test) is untouched
+and keeps the pipe protocol byte for byte; the tail batch keeps the pipe's arm/event protocol; no
+lock is held during the wait. Built core **14ed1964**.
+CHAIN 6 IN FLIGHT (22:02): g6-mir (mirror fast, KVS_CTX 5,592,404, must be 7/7 and the trace must
+say 1 list) -> g6-nm32 (NOMIRROR 5x1M identity + 1M cold with KVNVME_STAGE_TRACE=1). Out:
+runs/g6-mir.out, runs/g6-nm32.out; chain log logs/gatec-chain6.log.
+
 ## ONE open item
 Fix e3601863's host-spin wait in `arm_and_submit` (mechanism above), rerun the mirror fast cell, the
 NOMIRROR d1 cell, then the gate C chain (cells i–vi); F1/F2/F3 only after.
