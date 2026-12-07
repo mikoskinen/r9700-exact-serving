@@ -64,5 +64,53 @@ inline int64_t xp_batches(int64_t n_segs, int64_t max_segs) {
     return (n_segs + max_segs - 1) / max_segs;
 }
 
+/* ---- the batch size in DWORDS (07.12. review, M2): a segment is not one packet.
+ *
+ * `xp_copy_section` emits one 7-dword COPY a piece of at most kXpMaxCopy bytes, and a gated list a
+ * 6-dword POLL before every piece of at most kXpGatePiece bytes. A plan that counted one 7-dword
+ * packet a segment under-counted a gated list by up to 2x and a long range by kXpMaxCopy's worth,
+ * so a "fits the ring" batch overran it, and `dma_put` then blocked the submitting thread in its
+ * room wait while the ring waited for that list's own mark -- the mirror-mode stage wedge (mirror
+ * stage ranges are multi-MiB; the 07.12 gate C jam is the same class at 1M). */
+constexpr int64_t kXpPollDwords = 6;
+
+/* The dwords one range of `bytes` costs in a list, its POLLs included. */
+inline int64_t xp_range_dwords(uint64_t bytes, bool gated) {
+    const uint64_t piece = gated ? kXpGatePiece : kXpMaxCopy;
+    const int64_t n = (int64_t)((bytes + piece - 1) / piece);
+    return n * (kXpCopyDwords + (gated ? kXpPollDwords : 0));
+}
+
+/* The ranges one list may carry from `n_segs` at `bytes` for a ring of `ring_dwords`: the longest
+ * prefix whose dwords fit in ring - kXpListSlack, at least one (a single range is the smallest list
+ * there is; a lone range larger than the room is refused by the caller by name, never waited on). */
+inline int64_t xp_batch_segments(int64_t n_segs, const uint64_t* bytes, bool gated,
+                                 int64_t ring_dwords) {
+    if (n_segs <= 0 || !bytes) return 0;
+    const int64_t room = ring_dwords - kXpListSlack;
+    int64_t used = 0, k = 0;
+    while (k < n_segs) {
+        const int64_t d = xp_range_dwords(bytes[k], gated);
+        if (used + d > room) {
+            if (k == 0) ++k;   /* a single over-size range: its own list, refused by the caller */
+            break;
+        }
+        used += d;
+        ++k;
+    }
+    return k > 0 ? k : 1;
+}
+
+/* The number of lists a fill of `n_segs` ranges takes at this ring (>= 0). */
+inline int64_t xp_batches_for(const uint64_t* bytes, int64_t n_segs, bool gated,
+                              int64_t ring_dwords) {
+    int64_t b = 0, i = 0;
+    while (i < n_segs) {
+        i += xp_batch_segments(n_segs - i, bytes + i, gated, ring_dwords);
+        ++b;
+    }
+    return b;
+}
+
 }  // namespace kvx
 }  // namespace rad

@@ -408,12 +408,25 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
         const int64_t lim = off + n;
         while (pos < lim) {
             const int64_t blk = pos / bb;
-            const int32_t r = blk < st->host_layer_stride / bb ? rowmap[blk] : -1;
+            const bool past = blk >= st->host_layer_stride / bb;
+            const int32_t r = past ? -1 : rowmap[blk];
             if (r < 0 || (int64_t)r >= plane_rows) {
-                /* A block still being written has no row and no extent by design: the pass's own
-                 * mask covers its positions, exactly as the mirror path's stale bytes are covered.
-                 * Only a FINAL block with neither is the alarm the fill refuses by name. */
-                if (!rad_kv_nvme_is_final((const void*)st, (long long)blk)) continue;
+                /* A block PAST the id space names nothing the tier can hold (a translated run whose
+                 * slot lies outside the space), and a block still being written has no row and no
+                 * extent by design: the pass's mask covers the latter's positions, exactly as the
+                 * mirror path's stale bytes are. Both are SKIPPED -- and the cursors advance by the
+                 * skipped span: a `continue` that left `pos` where it was spins here forever, which
+                 * is exactly the block-15 d1 smoke stop (07.12.). Only a FINAL block inside the
+                 * space with neither a row nor an extent is the alarm the fill refuses by name. */
+                const int64_t in_blk = pos - blk * bb;
+                if (past || !rad_kv_nvme_is_final((const void*)st, (long long)blk)) {
+                    const int64_t skip = std::min({ lim - pos, bb - in_blk,
+                                                    (int64_t)b->bytes - dst_off });
+                    if (skip <= 0) return;
+                    pos += skip;
+                    dst_off += skip;
+                    continue;
+                }
                 rowless = true;
                 if (rowless_blk < 0) rowless_blk = (int32_t)blk;
                 return;
@@ -558,16 +571,20 @@ bool arm_and_submit(Ctx* c, int group, int layer, const StageSrc& s, void* mark)
      * the step by name -- never a wait. */
     static const int64_t kMaxBatches = 4096;
     const int64_t ring = rad_xp_depth(c->device());
-    const int64_t seg_max = ring > 0 ? kvx::xp_seg_max(ring) : (int64_t)s.len.size();
     const int64_t nseg = (int64_t)s.len.size();
-    const int64_t batches = kvx::xp_batches(nseg, seg_max);
     if (nseg > 0 && ring <= 0) return false;
+    /* The batches are sized in DWORDS (07.12. review, M2): a gated piece emits a 6-dword POLL plus
+     * its 7-dword COPY and a long range several COPYs, so one packet a segment under-counted the
+     * ring and a "fits" batch overran it -- dma_put then blocked this thread in its room wait while
+     * the ring waited for this list's own mark (the mirror-mode stage wedge; mirror stage ranges are
+     * multi-MiB). A lone range whose own packets exceed the ring's room fails the step by name. */
     for (size_t k = 0; k < s.len.size(); ++k)
-        if ((int64_t)s.len[k] > ring * 4) {
-            rad_step_fail(c, "kv streaming: a stage range is larger than the DMA ring; the fill "
-                             "cannot be issued (the step fails by name, it never waits)");
+        if (kvx::xp_range_dwords(s.len[k], kvt) > ring - kvx::kXpListSlack) {
+            rad_step_fail(c, "kv streaming: a stage range needs more DMA ring room than the ring "
+                             "has; the fill cannot be issued (the step fails by name, it never waits)");
             return false;
         }
+    const int64_t batches = kvx::xp_batches_for(s.len.data(), nseg, kvt, ring);
     if (batches > kMaxBatches) {
         rad_step_fail(c, "kv streaming: the stage fill needs more DMA batches than the ceiling "
                          "(4096); the step fails by name rather than wait");
@@ -577,17 +594,18 @@ bool arm_and_submit(Ctx* c, int group, int layer, const StageSrc& s, void* mark)
         static std::atomic<int> said{0};
         if (!(said.fetch_or(1) & 1))
             RAD_INFO("kv streaming: the stage fill is split into bounded DMA lists: ring %lld "
-                     "dwords -> %lld segments a list; this fill %lld segments in %lld list(s)",
-                     (long long)ring, (long long)seg_max, (long long)nseg, (long long)batches);
-        g_pass.batches += (uint64_t)batches;
-        g_pass.descs   += (uint64_t)nseg;
-    } else {
-        g_pass.batches += 1;
-        g_pass.descs   += (uint64_t)nseg;
+                     "dwords, %lld segment(s) in %lld dword(s) a list within ring - %lld; this fill "
+                     "%lld segments in %lld list(s)", (long long)ring,
+                     (long long)kvx::xp_batch_segments(nseg, s.len.data(), kvt, ring),
+                     (long long)kvx::xp_range_dwords(s.len[0], kvt), (long long)kvx::kXpListSlack,
+                     (long long)nseg, (long long)batches);
     }
+    g_pass.batches += (uint64_t)batches;
+    g_pass.descs   += (uint64_t)nseg;
     int64_t done = 0;
-    while (done + seg_max < nseg) {
-        const int64_t take = seg_max;
+    while (done < nseg && batches > 1) {
+        const int64_t take = kvx::xp_batch_segments(nseg - done, s.len.data() + done, kvt, ring);
+        if (done + take >= nseg) break;   /* the tail keeps the pipe's own word, as today */
         RadEvent ev = nullptr;
         uint32_t* w2 = nullptr;
         if (rad_event_create_local(&ev) < 0 || rad_event_dma(ev, c->stream(), &w2) < 0 || !w2) {
@@ -618,12 +636,16 @@ bool arm_and_submit(Ctx* c, int group, int layer, const StageSrc& s, void* mark)
                std::chrono::steady_clock::now() - t0 < std::chrono::seconds(20))
             std::this_thread::yield();
         const bool ok = *(volatile uint32_t*)w2 == 0u;
-        rad_event_destroy(ev);
         if (!ok) {
+            /* The ring may still name this list's word: the event is KEPT alive (never destroyed
+             * under a list that will never complete) and the step fails by name. */
+            static thread_local std::vector<RadEvent> timed_out;
+            timed_out.push_back(ev);
             rad_step_fail(c, "kv streaming: a bounded DMA batch of the stage fill did not complete "
                              "within 20 s; the step fails by name (the fill never waits forever)");
             return false;
         }
+        rad_event_destroy(ev);
         done += take;
     }
     /* the tail (and, unsplit, the whole fill) on the pipe's own word: today's protocol */
