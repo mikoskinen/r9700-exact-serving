@@ -364,6 +364,8 @@ int KVNvmeTier::reserve_rows(const int32_t* blocks, int64_t n, int64_t* reserved
          * host store's own order with every later reader. */
         std::atomic_thread_fence(std::memory_order_release);
         row_map_[(size_t)b] = r;
+        if (std::getenv("RADIANCE_KV_NVME_BLKDBG"))
+            std::fprintf(stderr, "radiance: kv tier blkdbg: reserve block %d -> row %d\n", b, r);
         ++rows_reserved;
         ++got;
     }
@@ -504,7 +506,17 @@ int KVNvmeTier::forget_block(int32_t block) {
     bad_[(size_t)block]   = 0;
     ext_inc_[(size_t)block] = 0;
     const int32_t row = row_map_[(size_t)block];
-    if (row >= 0) forget_row(row);
+    if (std::getenv("RADIANCE_KV_NVME_BLKDBG"))
+        std::fprintf(stderr, "radiance: kv tier blkdbg: forget block %d (row %d, final %d)\n", block, row,
+                     (int)final_[(size_t)block]);
+    /* S6, the ahead-issued step (07.12 gate C): the NEXT step's rows are reserved at its plan, which
+     * is built before this step's commit; a commit that rolls a draft back frees those ids again.
+     * A row still PINNED by that reservation belongs to the in-flight write, not to the id's earlier
+     * incarnation -- the device store overwrites it before the resolve reads it -- so it is kept.
+     * Without rows nothing is pinned (reserve_rows is the only pinning path), so the mirror mode's
+     * rule stands unchanged. */
+    const bool live_pin = row >= 0 && row_[(size_t)row].pinned;
+    if (row >= 0 && !live_pin) forget_row(row);
     /* An extent that is still being written cannot be released here (the store's release only takes a
      * resident one); it is released by the first completion of this id's NEXT incarnation, below,
      * before that block is marked final. An id never reused keeps it until the ring reclaims it. */

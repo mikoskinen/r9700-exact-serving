@@ -2329,11 +2329,11 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
         const int32_t* c = stream_ctl_p_ + i * 16;
         if (c[13] != 0) {
             const KVGroupPlan* gp = ranks_[0]->kv.plan((int32_t)b->kv[i].group);
-            RAD_ERR("nvme kv tier: the strict resolve refused a block with no row (group '%s', step "
+            RAD_ERR("nvme kv tier: the strict resolve refused block %d with no row (group '%s', step "
                     "%d): the selection names a block the tier can hold neither in a row nor from the "
                     "store, so the step is served from neither. Check RADIANCE_KV_NVME_ROWS >= the "
                     "ring's slots + --max-num-seqs, and that the prefix cache's adoption is off (an "
-                    "adopted block has no row)", gp ? gp->name.c_str() : "?", b->step);
+                    "adopted block has no row)", c[14], gp ? gp->name.c_str() : "?", b->step);
             return RAD_E_STATE;
         }
     }

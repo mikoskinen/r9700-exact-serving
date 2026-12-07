@@ -311,9 +311,16 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
     if (end <= 0 || end > st->host_layer_stride) end = st->host_layer_stride;
     o->src.clear(); o->dst.clear(); o->len.clear();
     o->bytes = 0;
+    /* S6 (NOMIRROR): the mirror is a one-block placeholder, so CST's mirror-offset runs would name
+     * bytes that do not exist. The rows below serve the same runs block by block at the same
+     * offsets; CST stays the mirror mode's path, byte for byte. */
+    const int32_t* rowmap = nvmetier_rows_mode() ? nvmetier_row_map(st) : nullptr;
+    int64_t plane_rows = 0;
+    const uint8_t* plane = rowmap ? nvmetier_plane_layer(st, li, &plane_rows) : nullptr;
+    if (rowmap && !plane) return false;
     /* lever CST (kvstream/cst.h): a translated run, mirror offset `off` to stage offset `dst`; never clipped -- a run past
      * either end is a translation bug, and copying part of it would leave the attention a partial block */
-    if (b->cst_on) {
+    if (!rowmap && b->cst_on) {
         for (const KVStageRun& r : b->stage_runs) {
             if (r.dst < 0 || r.off < 0 || r.bytes <= 0 || r.off + r.bytes > st->host_layer_stride || r.dst + r.bytes > b->bytes)
                 return false;
@@ -328,10 +335,6 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
      * so the stage is filled from the ROWS, one block at a time, in the same DMA list. The runs are
      * block-aligned by construction (kvstream_runs), so a block is one (row -> stage slot) pair.
      * A block with no row cannot be staged: refuse the fill (the caller fails the step by name). */
-    const int32_t* rowmap = nvmetier_rows_mode() ? nvmetier_row_map(st) : nullptr;
-    int64_t plane_rows = 0;
-    const uint8_t* plane = rowmap ? nvmetier_plane_layer(st, li, &plane_rows) : nullptr;
-    if (rowmap && !plane) return false;
     bool rowless = false;
     auto add = [&](int64_t off, int64_t n) {
         if (off >= end) return;
