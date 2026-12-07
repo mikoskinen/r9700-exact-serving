@@ -272,7 +272,7 @@ std::string nvmetier_fit_report(const KVManager& kv) {
         in.mirror      = !nomirror;
         const KVTierFitOut f = kv_tier_fit(in);
         out += fmt("nvme kv tier fit: group '%s', mirror %s; block %lld tokens, pitch %lld B "
-                   "(a row %lld B); TIER_CACHE %.3f GiB (rows %lld x %lld B + index %lld B x %lld ids), "
+                   "(a row %lld B); TIER_CACHE_GiB %.3f (rows %lld x %lld B + index %lld B x %lld ids), "
                    "store %lld GiB -> %lld blocks = %lld tokens (%.2f x 1M; %.3f GiB a 1M)%s\n",
                    p.name.c_str(),
                    in.mirror ? "on -- the tier is a cache; the kit keeps its mirror term"

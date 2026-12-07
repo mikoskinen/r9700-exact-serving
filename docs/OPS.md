@@ -3549,7 +3549,7 @@ Host-side only, like the policy. Two changes, one switch:
   (core/kvstream/nvmetier.cpp, `nvmetier_fit_report`: the rule is core/kvstream/tierfit.h):
 
   ```
-  nvme kv tier fit: group '...', mirror off -- the host term loses the mirror and gains TIER_CACHE; block 4 tokens, pitch 28672 B (a row 26624 B); TIER_CACHE 0.144 GiB (rows ... + index 32 B x ... ids), store 8 GiB -> ... blocks = ... tokens (... x 1M; 1.907 GiB a 1M); the kit: KVS_CTX <= the store's tokens, host term fixed at TIER_CACHE
+  nvme kv tier fit: group '...', mirror off -- the host term loses the mirror and gains TIER_CACHE; block 4 tokens, pitch 28672 B (a row 26624 B); TIER_CACHE_GiB 0.144 (rows ... + index 32 B x ... ids), store 8 GiB -> ... blocks = ... tokens (... x 1M; 1.907 GiB a 1M); the kit: KVS_CTX <= the store's tokens, host term fixed at TIER_CACHE
   ```
 
   The kit's `hostfit` drops `HOSTGPM` (the mirror a 1M) and subtracts `TIER_CACHE_GiB`; `HEAPGPM`

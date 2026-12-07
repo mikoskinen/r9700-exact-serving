@@ -57,7 +57,7 @@ struct KVTierFitIn {
 };
 
 struct KVTierFitOut {
-    int64_t cache_bytes = 0;        /* TIER_CACHE: rows * pitch + index; 0 with the mirror */
+    int64_t cache_bytes = 0;        /* TIER_CACHE: rows * row_bytes + index; 0 with the mirror */
     int64_t blocks = 0;             /* the id space the store holds */
     int64_t tokens_store = 0;       /* blocks * block_tokens */
     int64_t tokens_host = 0;        /* what the host pays, in tokens; INT64_MAX when it pays nothing */
@@ -71,10 +71,10 @@ inline int64_t kv_tier_blocks_for(int64_t bytes, int64_t pitch) {
 }
 
 /* The fit. With the mirror (today, or NOMIRROR unset) nothing about the tier enters the host term
- * and the store is not consulted: the answer is the kit's current one, in tokens. With NOMIRROR the
- * mirror term leaves the host budget and TIER_CACHE takes its place; the store's id space is a hard
- * second bound. Fixed / per-session costs are taken as given: the function never guesses a constant
- * the kit owns. */
+ * and the store does not bound it (its capacity is still reported): the answer is the kit's current
+ * one, in tokens. With NOMIRROR the mirror term leaves the host budget and TIER_CACHE takes its
+ * place; the store's id space is a hard second bound. Fixed / per-session costs are taken as given:
+ * the function never guesses a constant the kit owns. */
 inline KVTierFitOut kv_tier_fit(const KVTierFitIn& in) {
     KVTierFitOut out;
     const int64_t unit = in.token_unit > 0 ? in.token_unit : 1000000;
