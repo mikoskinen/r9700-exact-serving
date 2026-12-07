@@ -196,16 +196,20 @@ NVMeTierView nvmetier_view(const RadKVStream* st, int64_t layer) {
     return v;
 }
 
-/* The first id a fetch left without a row: the one that stopped it (every path reserves in id
- * order). */
+/* The id a failed fetch left without a row, named for the caller: a FINAL block first (the one the
+ * stage fill and the strict resolve refuse; a non-final id is a pass's own tail or a gap block the
+ * fill skips by design, so it is named only when the failure was a full plane), then any. */
 static int32_t first_unserved(const Entry* e, const int32_t* ids, int64_t n) {
     if (!e) return -1;
+    int32_t any = -1;
     for (int64_t i = 0; i < n; ++i) {
         const int32_t b = ids[i];
         if (b < 0 || b >= (int32_t)e->tier.blocks()) continue;
-        if (e->tier.row_of(b) < 0) return b;
+        if (e->tier.row_of(b) >= 0) continue;
+        if (any < 0) any = b;
+        if (e->tier.is_final(b)) return b;
     }
-    return -1;
+    return any;
 }
 
 int nvmetier_fetch(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t* fetched,
@@ -242,20 +246,6 @@ int nvmetier_fetch(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t
         if (missing) *missing = m;
     }
     if (fetched) *fetched = f;
-    if (rc == RAD_OK && e->tier.nomirror()) {
-        /* S4's rule, for EVERY read path: with the mirror off a block the driver left with no row
-         * has no source. The tier's sequential ensure() answers "not final, no row" as a cache
-         * event (S5's tail rule, for a direct caller that reads the mirror); the DRIVER must not --
-         * its ids are a pass's stage ranges, whose fill reads rows, and a refusal inside the pass
-         * is per rank (the divergence the group fetch exists to prevent). Counted `absent`, failed
-         * by name; `not_final` was already counted by the path that looked. */
-        const int32_t b = first_unserved(e, ids, n);
-        if (b >= 0) {
-            ++e->tier.absent;
-            ++e->tier.fills_failed;
-            rc = RAD_E_STATE;
-        }
-    }
     if (rc != RAD_OK) {
         /* With the mirror this is a CACHE event (the plane had no row: the kernel reads the mirror),
          * not a step failure; under NOMIRROR it is the fatal one. Counted always (fills failed /

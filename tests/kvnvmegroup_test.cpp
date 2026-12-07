@@ -16,11 +16,12 @@
  *      rank, and each rank's row holds that rank's own mirror bytes (the tier served its own copy).
  *   2. ONE RANK CANNOT SERVE -> THE GROUP FAILS, BY NAME, THE SAME ANSWER FOR EVERY RANK. The
  *      verdict is that rank's status with that block named, whichever rank it is (rank 0 alone, a
- *      middle rank, the last one), and a repeat answers the same thing.
+ *      middle rank, the last one), a repeat answers the same thing, and the ranks that could serve
+ *      kept their rows.
  *   3. THE LOWEST FAILING RANK IS THE VERDICT. With two ranks failing the group names the lower
  *      one, so the answer does not depend on the caller or on scheduling.
- *   4. REPAIRING THE RANK SERVES THE GROUP. Once the missing rank completes the block the group
- *      fetch succeeds and every rank holds every id -- no state from the failure leaks forward.
+ *   4. A NON-FINAL ID IS NO FAILURE. A pass's own tail or a gap block has no row and no extent by
+ *      design and the fill skips it; once it completes on every rank the group serves it.
  *
  * Geometry is kvnvmetier_test's miniature: three layers of 2 KiB a block, extent 8,192 B.
  */
@@ -104,6 +105,14 @@ struct Rank {
         ::setenv("RADIANCE_KV_NVME_PATH", path.c_str(), 1);
         (void)nvmetier_complete(&st, ids.data(), (int64_t)ids.size());
     }
+
+    /* A rank that does NOT own the store (S6: the engine names one rank's tiers for the write):
+     * its completed blocks are marked final and nothing is written -- no row, no extent. A fetch
+     * of a block this rank did not row is the group failure the seam must decide once. */
+    void complete_no_store(const std::vector<int32_t>& ids) {
+        ::setenv("RADIANCE_KV_NVME_PATH", path.c_str(), 1);
+        (void)nvmetier_note_complete(&st, ids.data(), (int64_t)ids.size());
+    }
 };
 
 struct Group {
@@ -184,8 +193,10 @@ TEST(one_rank_cannot_serve_fails_the_whole_group_by_name) {
         Group g;
         for (int r = 0; r < kRanks; ++r) g.rank[r].open();
         const std::vector<int32_t> ids{ 4, 9 };
-        for (int r = 0; r < kRanks; ++r)
+        for (int r = 0; r < kRanks; ++r) {
             if (r != missing) g.rank[r].complete(ids);
+            else             g.rank[r].complete_no_store(ids);   /* final, no row, no extent */
+        }
 
         int bad_rank = -1;
         int32_t bad_block = -1;
@@ -199,23 +210,47 @@ TEST(one_rank_cannot_serve_fails_the_whole_group_by_name) {
         CHECK_EQ(bad_rank2, bad_rank);
         CHECK_EQ(bad_block2, bad_block);
 
-        /* REPAIR: the missing rank completes the blocks and the group serves every id on every
-         * rank -- the failure left nothing behind. The other ranks already rowed theirs, so the
-         * repair fills the missing rank's two rows and nothing else. */
-        g.rank[missing].complete(ids);
-        int64_t fetched = 0;
-        CHECK_EQ(g.fetch(ids, &fetched, nullptr, nullptr), RAD_OK);
-        CHECK_EQ(fetched, int64_t{ 2 });
+        /* The ranks that could serve DID (the failure is not a rollback): their rows are filled. */
         for (int r = 0; r < kRanks; ++r)
-            for (int32_t b : ids) CHECK(g.rowed(r, b));
+            for (int32_t b : ids) CHECK_EQ(g.rowed(r, b), r != missing);
     }
+}
+
+TEST(a_block_that_is_not_final_yet_is_no_failure) {
+    /* A pass's own tail (or a gap block between the named runs) has no row and no extent by design,
+     * and the stage fill skips it -- a non-final id must not fail the group. Once the block
+     * completes on every rank the group serves it. */
+    Group g;
+    for (int r = 0; r < kRanks; ++r) g.rank[r].open();
+    const std::vector<int32_t> ids{ 10, 12 };
+    for (int r = 0; r < kRanks; ++r)
+        if (r != 1) g.rank[r].complete(ids);
+
+    int bad_rank = -1;
+    int32_t bad_block = -1;
+    CHECK_EQ(g.fetch(ids, nullptr, &bad_rank, &bad_block), RAD_OK);
+    CHECK_EQ(bad_rank, -1);
+    CHECK_EQ(bad_block, -1);
+    CHECK(g.rowed(0, 10));
+    CHECK(!g.rowed(1, 10));   /* a non-final block gets no row: the fill skips it by design */
+
+    /* The block completes on rank 1 (write at completion): the group serves every id everywhere
+     * -- the failure state, had there been one, leaves nothing behind. */
+    g.rank[1].complete(ids);
+    int64_t fetched = 0;
+    CHECK_EQ(g.fetch(ids, &fetched, nullptr, nullptr), RAD_OK);
+    CHECK_EQ(fetched, int64_t{ 2 });   /* rank 1's two rows; the others were already rowed */
+    for (int r = 0; r < kRanks; ++r)
+        for (int32_t b : ids) CHECK(g.rowed(r, b));
 }
 
 TEST(the_lowest_failing_rank_is_the_verdict) {
     Group g;
     for (int r = 0; r < kRanks; ++r) g.rank[r].open();
     const std::vector<int32_t> ids{ 5, 6, 8 };
-    g.rank[0].complete(ids);   /* rank 0 serves; ranks 1 and 2 do not */
+    g.rank[0].complete(ids);                 /* rank 0 serves */
+    g.rank[1].complete_no_store(ids);        /* final, no row, no extent */
+    g.rank[2].complete_no_store(ids);
     int bad_rank = -1;
     int32_t bad_block = -1;
     CHECK_EQ(g.fetch(ids, nullptr, &bad_rank, &bad_block), RAD_E_STATE);
