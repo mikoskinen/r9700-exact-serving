@@ -47,9 +47,12 @@
  * the blocks the next steps will read instead of filling once and answering RAD_E_NOMEM for ever.
  * Off unless RADIANCE_KV_NVME_HOT=1; off, every line of this file runs as S2's.
  *
- * Not here, by design: the scheduler's capacity accounting (S4). Rows are handed out lowest-free-first
- * and taken back by explicit evict(); `rows_pinned` rows are never evicted by this file, and an evicted
- * row is never re-handed while a launch could still name it (see "the hot-cache policy").
+ * Not here, by design: the scheduler's capacity accounting. The FIT is core/kvstream/tierfit.h and
+ * the start line core/kvstream/nvmetier.cpp's nvmetier_fit_report (S4); admission still asks the
+ * block manager, and no line of this file decides how many sessions fit. Rows are handed out
+ * lowest-free-first and taken back by explicit evict(); `rows_pinned` rows are never evicted by this
+ * file, and an evicted row is never re-handed while a launch could still name it (see "the
+ * hot-cache policy").
  */
 #pragma once
 #include "mem/kvnvme.h"
