@@ -339,12 +339,12 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
         if (n <= 0) return;
         if (rowmap) {
             const int64_t bb = st->block_bytes;
-            for (int64_t o = off; o + bb <= off + n; o += bb) {
-                const int64_t blk = o / bb;
+            for (int64_t pos = off; pos + bb <= off + n; pos += bb) {
+                const int64_t blk = pos / bb;
                 const int32_t r = blk < st->host_layer_stride / bb ? rowmap[blk] : -1;
                 if (r < 0 || (int64_t)r >= plane_rows) { rowless = true; continue; }
                 o->src.push_back((uint64_t)(uintptr_t)(plane + (int64_t)r * bb));
-                o->dst.push_back((uint64_t)(uintptr_t)((uint8_t*)b->base + o));
+                o->dst.push_back((uint64_t)(uintptr_t)((uint8_t*)b->base + pos));
                 o->len.push_back((uint64_t)bb);
                 o->bytes += bb;
             }
