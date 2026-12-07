@@ -3593,6 +3593,29 @@ Closing that last gap needs a resolve form that refuses a `-1` row under NOMIRRO
 step is discarded and re-run after the fetch) or the ahead step issued behind the completion writes;
 neither is in this stage.
 
+#### A row holds only a final block (the incarnation rule)
+
+Rows are keyed by block id and are COPIES, so a row is exact only if its block's bytes cannot change
+after the copy. The host fetch driver is fed the ring's ids, which include blocks that have left every
+sequence's history (the ring keeps them resident until CLOCK evicts them), and the allocator hands a
+freed id out again -- so a row (or a store extent) of an id's previous block must never survive into
+the next one. Two per-commit signals keep that true, whatever the switches (core/mem/kvnvmetier.h
+"INCARNATION"):
+
+- **final**: the step's commit reports the blocks it completed (`Engine::stream_complete_blocks` ->
+  `nvmetier_complete` -> `KVNvmeTier::complete_blocks`), which marks them final; the KV manager's
+  block free calls the tier through `nvmetier_hooks().freed` (`KVNvmeTier::forget_block`), which
+  clears the mark, drops the row and gives the extent back. `ensure`/`hot_step` fill a row only for a
+  final block: a partial block (or a not-yet-rewritten reused id) gets no row, and the resolve reads
+  the mirror for it -- exactly the bytes it would read without the tier. Under NOMIRROR, where the
+  mirror is not the authority, a selection of a non-final block fails by name instead.
+- **parked rows**: a row dropped by a free (or by the policy's LRU) is re-handed no earlier than the
+  next per-commit call, the same one-step rule THE GUARD keeps: a launch that read the old presence
+  word has completed by then.
+
+Without this, the 07.12 gate A run diverged from the base on the long cells only (`from_mirror` non
+zero, `from_store` zero): a reused id's row was served as the new block's bytes.
+
 #### Admission from the store (`RADIANCE_KV_NVME` + `RADIANCE_KV_NVME_NOMIRROR`)
 
 The admission path already reads `RADIANCE_FN4_KVS_CTX`: `available_blocks` -> the pool -> the

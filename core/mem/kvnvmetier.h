@@ -52,6 +52,27 @@
  * docs/OPS.md "kv_resolve"; the ordering argument, and what is still missing for the ahead-issued
  * step, are stated in the S5 commit and in the engine's stream_complete_blocks).
  *
+ * INCARNATION -- why a row may hold a block at all (the 07.12 gate A exactness defect). A row is a
+ * COPY of a block's bytes, and rows are keyed by block id; an id is handed out again when its block
+ * is freed, and the engine fills rows for the ids the ring still holds (which include blocks that
+ * left every sequence's history). So a row is exact only if the block's bytes cannot change after the
+ * copy: complete blocks are immutable (design §2 "Ownership"), a block still being written is not.
+ * Two signals keep the invariant, both per commit:
+ *
+ *   final[b]          set by the step that completes the block (complete_blocks), cleared when the
+ *                     allocator frees the id (forget_block). A row may be filled only for a final
+ *                     block, so a partial block never gets a row and the kernel reads the mirror for
+ *                     it -- the same bytes it would read without the tier. A reused id therefore has
+ *                     no row from its previous block, and a pre-completion fill cannot persist.
+ *   parked rows       a row lowered by forget_block (or by the policy) is re-handed no earlier than
+ *                     the NEXT complete_blocks call: a launch that read the old presence word has
+ *                     completed by then (THE GUARD below), so no copy can read a row another block
+ *                     was scattered into.
+ *
+ * With the switch off and the mirror the authority, forgetting an id also gives its store extent
+ * back (the bytes are still in the mirror); with write-at-completion the extent is written at the
+ * completion instead, so an id's extent is always its current block's.
+ *
  * S3 (this file's "the hot-cache policy" below) adds the half the caller should not have to write: a
  * hot set -- the caller's sink and local ids plus the selection that just ran, pinned -- an LRU over
  * everything else in the plane, and a prefetch of the prediction into free rows, so the plane keeps
@@ -172,11 +193,12 @@ public:
     /* ---- read path ---- */
 
     /* Make block `block` resident in a row. RAD_OK: it has one (a hit, a store read, or -- with the
-     * mirror -- a copy from the mirror). RAD_E_STATE: the block is marked bad (a payload the store's
-     * CRC refused), or -- with NOMIRROR -- the block is in no row and no extent (`absent`; the step
-     * must refuse it too, and the block is not condemned). RAD_E_IO: the driver refused a read.
-     * RAD_E_NOMEM: every row is pinned and none is free. `*fetched` (optional) is 1 when this call
-     * moved bytes. */
+     * mirror -- a copy from the mirror). RAD_OK WITH NO ROW: the block is not FINAL yet (see
+     * "incarnation" below) -- nothing is copied, nothing counted, and the caller reads the mirror,
+     * as today. RAD_E_STATE: the block is marked bad (a payload the store's CRC refused), or -- with
+     * NOMIRROR -- a block that is final but in no row and no extent (`absent`; the step must refuse
+     * it too, and the block is not condemned). RAD_E_IO: the driver refused a read. RAD_E_NOMEM:
+     * every row is pinned and none is free. `*fetched` (optional) is 1 when this call moved bytes. */
     int  ensure(int32_t block, int64_t* fetched = nullptr);
     /* ensure() over the ids a selection named (the ring's contents, slot_block): the fetch driver.
      * With the mirror an absent block is not an error (nothing has been written back for it and the
@@ -194,23 +216,42 @@ public:
      * queued or already there; RAD_E_STATE when no extent could be claimed or the mirror holds no
      * such block. The buffer stays alive until the writer reports it (drain()). */
     int  write_back(int32_t block);
-    /* WRITE AT COMPLETION (design §2 "Ownership": "A complete block not yet on NVMe is written once,
-     * in the background"). `blocks` are the blocks a step has just completed: each one's bytes are
-     * the mirror's (the same bytes the mirror received, gathered exactly as write-on-eviction gathers
-     * them) and are queued as an extent now, and -- the ordering the caller publishes a selection
-     * against -- the call returns only after the store has APPLIED every completion it queued, so
-     * the block's presence word in the store's index (and the CRC a read validates) is published
-     * before this returns. A block already resident costs nothing; a block the store refuses (a
-     * failed write) is counted and reported, and the call returns RAD_E_STATE -- the caller must
-     * refuse the step rather than let a later read find it absent.
-     *
-     * No-op unless the tier is open AND Cfg::write_at_completion (the switch is off by default). The
-     * mirror must be bound (it is the write source in every stage up to S5). `*queued` is the blocks
-     * this call wrote, `*failed` the ones a write could not publish. Thread: the owner's (the step
-     * that completes the blocks), like write_back(). Not under the caller's step path in the tier's
-     * sense: it waits on the store's writer thread for the batch, once. */
+    /* THE PER-COMMIT ENTRY (one call a step, whatever the switches). `blocks` are the blocks the
+     * step just completed: they are marked FINAL (the precondition for a row -- see "incarnation"),
+     * and, under Cfg::write_at_completion, each one's bytes -- the mirror's, the same bytes the
+     * mirror received, gathered exactly as write-on-eviction gathers them -- are queued as an extent
+     * now, published before the call returns (the store's index says resident after flush+drain), so
+     * a caller's next line may name the block. The call also re-hands the rows parked at the
+     * previous call (THE GUARD's one-step delay, which forget_block's rows also keep), and an id that
+     * completes for the first time in this incarnation loses any store extent an earlier incarnation
+     * left resident (the mirror holds the current bytes; a stale extent must not be read as them).
+     * `blocks` may be null or
+     * `n` 0: a step that completed nothing still does that. `*queued` is the blocks written,
+     * `*failed` the ones a write could not publish (RAD_E_STATE: the caller must refuse the step).
+     * Without the switch the store is fed exactly as S4 fed it (write-on-eviction and the caller's
+     * explicit write_back); the final mark is what every mode needs. Thread: the owner's (the step
+     * that completes the blocks), like write_back(); it waits on the store's writer once a batch. */
     int  complete_blocks(const int32_t* blocks, int64_t n, int64_t* queued = nullptr,
                          int64_t* failed = nullptr);
+    /* THE BLOCK ID'S INCARNATION ENDED: the allocator freed `block` (its refcount reached 0), so
+     * whatever row or extent the tier holds for that id is not its bytes any more. Clear its final
+     * mark and its refused-payload mark, lower its row (parked one commit: the launches in flight may
+     * still have read its presence word) and give its store extent back. A no-op for an id the tier
+     * never saw or one it holds nothing for. The KV manager calls this through nvmetier_hooks (the
+     * slot hook's pattern); application: the id space is one per streamed group, so a free in the
+     * group the tier serves is the only one it can see, and clearing a same-id block of another
+     * group's tier would only cost a refill.
+     *
+     * WHY IT MATTERS (the 07.12 gate A exactness defect). Rows are keyed by BLOCK ID, and the engine
+     * fills them from the ring's ids -- which include blocks that left every sequence's history (the
+     * ring keeps a block resident until CLOCK evicts it), and a freed id is handed out again. Without
+     * this call a row (or an extent) from the id's previous block survived into the next block and a
+     * selection of the reused id read another block's bytes: the rule-A divergence the gate saw on
+     * the long cells, from_mirror non-zero and from_store zero. */
+    int  forget_block(int32_t block);
+    /* Whether the block's bytes are final (it completed its last token in its current incarnation):
+     * the precondition for a row, and so for a copied byte. */
+    bool is_final(int32_t block) const;
     /* Give the row back. A block not yet in the store is written back first (write-on-eviction);
      * its row is then free. Nothing happens for a block with no row; RAD_E_STATE for a pinned one
      * (unpin first) -- this call is the ONLY way a row is ever reused, so the caller is stating that
@@ -240,9 +281,11 @@ public:
     std::atomic<int64_t> io_fail{0};           /* the driver refused a read */
     std::atomic<int64_t> fills_failed{0};      /* ensure() calls that returned an error */
     std::atomic<int64_t> rows_full{0};         /* ensure() found no free row (the caller must evict) */
-    std::atomic<int64_t> absent{0};            /* NOMIRROR: a block with neither row nor extent (RAD_E_STATE, not bad) */
+    std::atomic<int64_t> absent{0};            /* NOMIRROR: a final block with neither row nor extent (RAD_E_STATE, not bad) */
+    std::atomic<int64_t> not_final{0};         /* ensure() found a block whose bytes are not final yet: no row, the mirror is read */
     std::atomic<int64_t> completed{0};         /* blocks a step completed that this tier published to the store */
     std::atomic<int64_t> complete_fail{0};     /* ...whose write the store refused (RAD_E_STATE: the step must fail) */
+    std::atomic<int64_t> forgotten{0};         /* block ids whose incarnation ended (a row or extent was taken back) */
 
     /* ================================================== the hot-cache policy (design §4 S3)
      *
@@ -352,13 +395,19 @@ private:
      * word with the release fence S2 uses. `probe` (the prefetch) reports a refused payload without
      * marking the block bad and without counting `absent`: only the step that actually reads a
      * block may condemn it or record that it is missing. Caller holds mu_ and has already taken the
-     * row. */
+     * row. The caller has also checked final(): a non-final block is never copied into a row. */
     int     fill_row(int32_t row, int32_t block, int64_t* fetched, bool probe = false);
     /* The policy's victim: the least recently used row that is not pinned, or -1. */
     int32_t victim_row() const;
     /* Lower a row from the map (the reuse-delay half of THE GUARD): store the block, drop its
-     * presence word, and park the row until the next hot_step. Caller holds mu_. */
+     * presence word, and park the row until the next complete_blocks/hot_step. Caller holds mu_. */
     void    lower_row(int32_t row);
+    /* Drop a row from the map WITHOUT writing its block anywhere: the bytes are not the block's
+     * (another incarnation's or not final), so write-on-eviction would publish the wrong payload.
+     * Publishes the lowered presence word and parks the row like lower_row. Caller holds mu_. */
+    void    forget_row(int32_t row);
+    /* Re-hand the rows parked since the previous call (THE GUARD's delay). Caller holds mu_. */
+    void    release_parked();
 
     KVNvmeStore store_;
     bool open_ = false;
@@ -375,13 +424,14 @@ private:
     uint64_t hot_epoch_ = 0;
     std::vector<uint32_t> hot_mark_;   /* by block: the epoch that last named it (a step dedupes) */
     std::vector<int32_t>  hot_ids_;    /* the step's hot set, in pin order (sink, local, selection) */
-    std::vector<int32_t>  retiring_;   /* rows lowered at the last step: free at this one */
+    std::vector<int32_t>  retiring_;   /* rows lowered since the last per-commit call: free at this one */
 
     mutable std::mutex mu_;
     std::vector<KVNvmeRow> row_;      /* by row */
     int32_t*               row_map_ = nullptr;   /* by block: its row, or -1; pinned (see row_map()) */
     bool                   row_map_dev_ = false; /* row_map_ came from the device allocator (else rad_malloc's) */
     std::vector<uint8_t>   bad_;      /* by block: its payload was refused */
+    std::vector<uint8_t>   final_;    /* by block: its bytes are final (completed; cleared when the id is freed) */
     std::vector<int32_t>   free_rows_;
     std::deque<Wb>         wb_;
     uint64_t               clock_ = 0;

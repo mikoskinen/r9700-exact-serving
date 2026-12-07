@@ -50,6 +50,14 @@ struct Entry {
 std::mutex                                 g_mu;
 std::map<uint64_t, std::unique_ptr<Entry>> g_e;   /* by kvstream_view_key, not a per-step view's address */
 
+/* The KV manager's free hook (nvmetier.h NVMeTierHooks): every open tier forgets the id. Under g_mu,
+ * as every other entry lookup; the tier takes its own lock inside. */
+void freed_cb(void* /*self*/, int32_t block) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    for (auto& kv : g_e)
+        if (!kv.second->failed) (void)kv.second->tier.forget_block(block);
+}
+
 int64_t envi(const char* k, int64_t d) {
     const char* e = std::getenv(k);
     if (!e || !*e) return d;
@@ -104,6 +112,8 @@ Entry* entry_locked(const RadKVStream* st, const Geom& g) {
     c.write_at_completion = KVNvmeTier::write_at_completion_on();
     int rc = e->tier.open(c);
     if (rc == RAD_OK) {
+        /* A block's incarnation ends in the KV manager; its frees reach the tier from there. */
+        nvmetier_hooks().freed = &freed_cb;
         e->plane_bytes = e->tier.plane_bytes();
         e->plane = (uint8_t*)rad_device_allocator().alloc(e->plane_bytes, RAD_MEM_HOST_PINNED);
         e->plane_dev = e->plane != nullptr;
@@ -233,12 +243,14 @@ int nvmetier_complete(const RadKVStream* st, const int32_t* blocks, int64_t n, i
                       int64_t* failed) {
     if (queued) *queued = 0;
     if (failed) *failed = 0;
-    if (n <= 0 || !nvmetier_write_at_completion()) return RAD_OK;   /* off: today, byte for byte */
+    if (!nvmetier_on()) return RAD_OK;   /* off: today, byte for byte */
     const Geom g = geom_of(st);
     if (g.blocks <= 0) return RAD_OK;
     std::lock_guard<std::mutex> lk(g_mu);
     Entry* e = entry_locked(st, g);
     if (!e) return RAD_E_STATE;
+    /* Every mode: mark the step's completed blocks final (a row may hold them) and re-hand the rows
+     * parked since the previous call. The store write is the tier's own switch. */
     const int rc = e->tier.complete_blocks(blocks, n, queued, failed);
     if (rc != RAD_OK) {
         RAD_ERR("nvme kv tier: the blocks a step completed could not be published to the store (%s): "

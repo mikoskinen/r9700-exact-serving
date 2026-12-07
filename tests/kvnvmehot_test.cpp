@@ -114,7 +114,17 @@ struct HotFixture {
         if (!*plane) return RAD_E_NOMEM;
         const int brc = tier.bind_plane(plane->p, tier.plane_bytes());
         if (brc != RAD_OK) return brc;
+        mark_all_final();
         return tier.hot_cfg(hc);
+    }
+
+    /* Every block of this fixture has long completed (the cases model a sequence after its prefill):
+     * the tier copies only a FINAL block into a row (S5's incarnation rule), and the engine reports a
+     * step's completions at its commit -- there is no such step here. */
+    void mark_all_final() {
+        std::vector<int32_t> all((size_t)kBlocks);
+        for (int32_t b = 0; b < kBlocks; ++b) all[(size_t)b] = b;
+        (void)tier.complete_blocks(all.data(), (int64_t)all.size());
     }
 
     /* THE SEAM, as the engine has it: with the tier off it is today's mirror address; with it on it

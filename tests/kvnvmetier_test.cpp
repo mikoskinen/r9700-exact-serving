@@ -134,7 +134,18 @@ struct TierFixture {
         tier.bind_mirror(mirror.bytes.data(), kLayerStride);
         plane.reset(new Aligned(tier.plane_bytes()));
         if (!*plane) return RAD_E_NOMEM;
-        return tier.bind_plane(plane->p, tier.plane_bytes());
+        rc = tier.bind_plane(plane->p, tier.plane_bytes());
+        /* Every block of this fixture has long completed (the cases model a sequence after its
+         * prefill): the tier copies only a FINAL block into a row (S5's incarnation rule), and the
+         * engine reports a step's completions at its commit -- there is no such step here. */
+        mark_all_final();
+        return rc;
+    }
+
+    void mark_all_final() {
+        std::vector<int32_t> all((size_t)kBlocks);
+        for (int32_t b = 0; b < kBlocks; ++b) all[(size_t)b] = b;
+        (void)tier.complete_blocks(all.data(), (int64_t)all.size());
     }
 
     /* THE SEAM, as the engine has it (arch/common/rad_arch.h): with the switch off the resolve is

@@ -127,6 +127,7 @@ int KVNvmeTier::open(const Cfg& c) {
         for (int64_t b = 0; b < c.blocks; ++b) row_map_[b] = -1;
     }
     bad_.assign((size_t)c.blocks, 0);
+    final_.assign((size_t)c.blocks, 0);
     free_rows_.clear();
     for (int64_t r = rows - 1; r >= 0; --r) free_rows_.push_back((int32_t)r);   /* lowest first */
     stage_ = aligned_new(store_.pitch());
@@ -170,6 +171,7 @@ void KVNvmeTier::close() {
             row_map_dev_ = false;
         }
         bad_.clear();
+        final_.clear();
         free_rows_.clear();
         hot_mark_.clear();
         hot_ids_.clear();
@@ -334,12 +336,85 @@ int KVNvmeTier::store_block(int32_t block, bool force) {
     return RAD_OK;
 }
 
+bool KVNvmeTier::is_final(int32_t block) const {
+    return block >= 0 && (int64_t)block < (int64_t)final_.size() && final_[(size_t)block] != 0;
+}
+
+void KVNvmeTier::forget_row(int32_t row) {
+    KVNvmeRow& r = row_[(size_t)row];
+    const int32_t b = r.block;
+    if (b >= 0) {
+        /* Drop the presence word AFTER deciding nothing writes the bytes anywhere: this row does
+         * not hold the block's payload (another incarnation's or not final), so write-on-eviction
+         * would publish the wrong bytes into the store. The row is parked, not freed: a launch in
+         * flight may have read the word below (THE GUARD). */
+        std::atomic_thread_fence(std::memory_order_release);
+        if (b < blocks_ && row_map_[(size_t)b] == row) row_map_[(size_t)b] = -1;
+    }
+    if (r.kind == (uint8_t)KVRowKind::Prefetched) ++prefetch_drop;
+    r.block  = -1;
+    r.pinned = 0;
+    r.lru    = 0;
+    r.kind   = (uint8_t)KVRowKind::Free;
+    retiring_.push_back(row);   /* free at the next per-commit call, never in this one */
+}
+
+void KVNvmeTier::release_parked() {
+    for (int32_t r : retiring_)
+        if (r >= 0 && (size_t)r < row_.size() && row_[(size_t)r].block < 0) free_rows_.push_back(r);
+    retiring_.clear();
+}
+
+int KVNvmeTier::forget_block(int32_t block) {
+    if (!open_ || block < 0 || (int64_t)block >= blocks_) return RAD_OK;
+    std::lock_guard<std::mutex> lk(mu_);
+    /* The id's incarnation ended: a new block will be written over these bytes. Nothing of the old
+     * one may outlive it -- not its final mark, not its payload verdict, not a row and not a store
+     * extent (the row is parked, see forget_row; the extent goes back to the ring).
+     *
+     * This is the exactness fix for the 07.12 gate A: rows are keyed by block id, and the fetch
+     * driver feeds the ring's ids -- which include blocks that left every sequence's history, and a
+     * freed id is handed out again. Without this, a row (or extent) of the id's previous block was
+     * served as the new block's bytes (rule A, long cells, from_mirror non-zero, from_store 0). */
+    final_[(size_t)block] = 0;
+    bad_[(size_t)block]   = 0;
+    const int32_t row = row_map_[(size_t)block];
+    if (row >= 0) forget_row(row);
+    /* An extent that is still being written cannot be released here (the store's release only takes a
+     * resident one); it is released by the first completion of this id's NEXT incarnation, below,
+     * before that block is marked final. An id never reused keeps it until the ring reclaims it. */
+    const int32_t ext = store_.extent_of((uint64_t)block);
+    if (ext >= 0) store_.release(ext, (uint64_t)block);
+    ++forgotten;
+    return RAD_OK;
+}
+
 int KVNvmeTier::complete_blocks(const int32_t* blocks, int64_t n, int64_t* queued, int64_t* failed) {
     if (queued) *queued = 0;
     if (failed) *failed = 0;
-    /* Off by default: with the switch unset the store is fed exactly as S4 fed it (write-on-
-     * eviction and the caller's explicit write_back), byte for byte. */
-    if (!open_ || !wac_ || n <= 0) return RAD_OK;
+    if (!open_) return RAD_OK;
+    /* The per-commit entry runs in every mode: the rows parked at the previous call are re-handed
+     * now (a launch that could still read their old presence words has completed -- THE GUARD), and
+     * the step's completed blocks are marked final, which is what lets a row hold them. An id that
+     * completed for the first time in this incarnation loses any extent an earlier incarnation left
+     * resident (the store's completions are applied first, so a just-landed write is seen): the
+     * mirror holds the current bytes, and a stale extent must not be read as them. */
+    drain();
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        release_parked();
+        if (blocks)
+            for (int64_t i = 0; i < n; ++i) {
+                const int32_t b = blocks[i];
+                if (b < 0 || (int64_t)b >= blocks_ || final_[(size_t)b]) continue;
+                const int32_t ext = store_.extent_of((uint64_t)b);
+                if (ext >= 0) store_.release(ext, (uint64_t)b);
+                final_[(size_t)b] = 1;
+            }
+    }
+    /* The write half: off by default (with the switch unset the store is fed exactly as S4 fed it,
+     * byte for byte). */
+    if (!wac_ || n <= 0) return RAD_OK;
     if (!blocks) return RAD_E_INVAL;
     /* Published in tranches, so a prefill chunk's thousands of blocks do not hold a write buffer
      * each (a buffer is one pitch): the transient memory is kTranche extents, and the total wait is
@@ -493,6 +568,16 @@ int KVNvmeTier::ensure(int32_t block, int64_t* fetched) {
         ++row_hits;
         return RAD_OK;
     }
+    /* A row may hold a block only once its bytes are FINAL (header, "incarnation"): a block still
+     * being written can change under the copy, and the ring feeds ids whose blocks may be partial
+     * (a freed slot's id, a reused id). Not final: no row, no copy, no error -- the kernel reads the
+     * mirror for this step, exactly as it would without the tier. Only NOMIRROR, where the mirror is
+     * not the authority and a selection of a non-final block is a bug, fails loudly. */
+    if (!is_final(block)) {
+        ++not_final;
+        if (nomirror_) { ++absent; ++fills_failed; return RAD_E_STATE; }
+        return RAD_OK;
+    }
     const int32_t row = choose_row(block);
     if (row < 0) { ++rows_full; ++fills_failed; return RAD_E_NOMEM; }
     const int rc = fill_row(row, block, fetched);
@@ -630,7 +715,7 @@ void KVNvmeTier::lower_row(int32_t row) {
     r.pinned = 0;
     r.lru    = 0;
     r.kind   = (uint8_t)KVRowKind::Free;
-    retiring_.push_back(row);   /* free at the NEXT hot_step, never in this one */
+    retiring_.push_back(row);   /* free at the next per-commit call (hot_step / complete_blocks), never in this one */
 }
 
 int KVNvmeTier::hot_step(const HotSet& s, int64_t* fetched, int64_t* missing) {
@@ -645,9 +730,7 @@ int KVNvmeTier::hot_step(const HotSet& s, int64_t* fetched, int64_t* missing) {
     /* 1. THE GUARD's reuse delay: the rows lowered at the previous step are free only now. A launch
      * that could still have read their old presence words has completed since (the caller's quiesce
      * points are one step apart), so nothing in flight can name them. */
-    for (int32_t r : retiring_)
-        if (r >= 0 && (size_t)r < row_.size() && row_[(size_t)r].block < 0) free_rows_.push_back(r);
-    retiring_.clear();
+    release_parked();
 
     /* 2. This step's hot set: the sink ids, then the MOST RECENT local ids (the caller lists them
      * oldest to newest), then the selection that just ran -- deduped, in pin order. */
@@ -700,6 +783,7 @@ int KVNvmeTier::hot_step(const HotSet& s, int64_t* fetched, int64_t* missing) {
             const int32_t b = s.next[i];
             if (b < 0 || (int64_t)b >= blocks_) continue;
             if (row_map_[(size_t)b] >= 0 || bad_[(size_t)b]) continue;
+            if (!is_final(b)) continue;              /* a partial block is never copied (incarnation) */
             const int32_t r = choose_row(b);
             if (r < 0) break;                        /* the plane is full: prefetch takes nothing */
             int64_t f = 0;
@@ -718,6 +802,15 @@ int KVNvmeTier::hot_step(const HotSet& s, int64_t* fetched, int64_t* missing) {
     int rc = RAD_OK;
     for (int32_t b : hot_ids_) {
         if (bad_[(size_t)b]) { rc = RAD_E_STATE; break; }   /* the step must refuse it, as with ensure() */
+        /* A hot id whose bytes are not final yet has no row and is served by the mirror (a partial
+         * block must never be copied; only NOMIRROR, where a selection of one is a bug, fails). */
+        if (!is_final(b)) {
+            ++not_final;
+            if (nomirror_) { rc = RAD_E_STATE; break; }
+            ++hot_missing;
+            ++miss;
+            continue;
+        }
         const int32_t have = row_map_[(size_t)b];
         if (have >= 0) {
             KVNvmeRow& r = row_[have];
@@ -765,8 +858,8 @@ std::string KVNvmeTier::report() const {
     std::snprintf(b, sizeof(b),
                   "nvme kv tier: %lld rows x %lld B (%lld layers, %lld B a block), id space %lld, "
                   "%lld extents of %lld B%s; hits %lld, from store %lld, from mirror %lld, evictions %lld, "
-                  "write-backs %lld, completed %lld (failed %lld), bad %lld, absent %lld, io_fail %lld, "
-                  "fills failed %lld, plane full %lld",
+                  "write-backs %lld, completed %lld (failed %lld), forgotten %lld, not final %lld, bad %lld, "
+                  "absent %lld, io_fail %lld, fills failed %lld, plane full %lld",
                   (long long)rows_, (long long)(n_layers_ * block_bytes_), (long long)n_layers_,
                   (long long)(n_layers_ * block_bytes_), (long long)blocks_,
                   (long long)store_.extents(), (long long)store_.pitch(),
@@ -774,7 +867,8 @@ std::string KVNvmeTier::report() const {
                   (long long)row_hits.load(), (long long)from_store.load(),
                   (long long)from_mirror.load(), (long long)evictions.load(),
                   (long long)write_backs.load(), (long long)completed.load(),
-                  (long long)complete_fail.load(), (long long)bad_blocks.load(),
+                  (long long)complete_fail.load(), (long long)forgotten.load(),
+                  (long long)not_final.load(), (long long)bad_blocks.load(),
                   (long long)absent.load(),
                   (long long)io_fail.load(), (long long)fills_failed.load(),
                   (long long)rows_full.load());

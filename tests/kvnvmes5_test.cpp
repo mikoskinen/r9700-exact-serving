@@ -26,6 +26,15 @@
  *      `absent` and makes no row, which is what the switch exists to prevent.
  *   5. THE SWITCH IS OFF BY DEFAULT. A tier opened without Cfg::write_at_completion writes nothing
  *      from complete_blocks (today's path: the store is fed by eviction), and its counters say so.
+ *   6. A ROW HOLDS ONLY A FINAL BLOCK (the 07.12 gate A rule-A defect). The ring feeds ids whose
+ *      blocks may still be written and ids the allocator reuses, so a row (or extent) of an id's
+ *      previous block must never be served as the new block's bytes: forget_block clears the id (the
+ *      KV manager's free hook calls it), no row is filled until the new block completes, the row
+ *      parked by the forget is re-handed only at the next per-commit call (THE GUARD), and the
+ *      bytes served afterwards are the new block's.
+ *   7. THE MANAGER'S FREE REACHES THE TIER through nvmetier_hooks (the slot hook's pattern): a
+ *      sequence's free drops each of its blocks' ids, and the hook fires for the streamed group and
+ *      its dense-read sibling (the ids they share).
  *
  * Geometry is kvnvmetier_test's miniature: three layers of 2 KiB a block, extent 8,192 B.
  */
@@ -421,6 +430,104 @@ TEST(write_at_completion_off_is_todays_path) {
     REQUIRE_EQ(f.tier.ensure(1, &fetched), RAD_OK);
     CHECK_EQ(f.tier.from_store.load(), int64_t{1});
     CHECK_EQ(f.mismatch(1), int64_t{0});
+}
+
+/* ------------------------------------- (7) a row holds only a final block; a freed id starts clean */
+TEST(a_freed_and_reused_block_id_gets_no_row_from_the_old_block) {
+    Fixture f;
+    REQUIRE_EQ(f.open(/*rows=*/4, /*nomirror=*/false, /*wac=*/false, "r"), RAD_OK);
+
+    /* Block 5 completed long ago: a selection fills a row from the mirror, byte-exact. */
+    const int32_t one[1] = { 5 };
+    REQUIRE_EQ(f.tier.complete_blocks(one, 1), RAD_OK);
+    REQUIRE(f.tier.is_final(5));
+    int64_t fetched = 0;
+    REQUIRE_EQ(f.tier.ensure(5, &fetched), RAD_OK);
+    CHECK_EQ(fetched, int64_t{1});
+    CHECK(f.tier.row_map()[5] >= 0);
+    CHECK_EQ(f.mismatch(5), int64_t{0});
+
+    /* The allocator frees the id and hands it out for another block. The old row is lowered at once
+     * (a launch in flight may still have read its presence word) but parked, not re-handed; and the
+     * id is not final any more, so no row may be filled for it until the new block completes. */
+    REQUIRE_EQ(f.tier.forget_block(5), RAD_OK);
+    CHECK(!f.tier.is_final(5));
+    CHECK_EQ(f.tier.row_map()[5], int32_t{-1});
+    CHECK_EQ(f.tier.forgotten.load(), int64_t{1});
+    fetched = 1;
+    CHECK_EQ(f.tier.ensure(5, &fetched), RAD_OK);   /* mirror mode: no row, no error, the mirror is read */
+    CHECK_EQ(fetched, int64_t{0});
+    CHECK_EQ(f.tier.row_map()[5], int32_t{-1});
+    CHECK_EQ(f.tier.not_final.load(), int64_t{1});
+    CHECK_EQ(f.tier.from_mirror.load(), int64_t{1});   /* still the one fill of the old incarnation */
+
+    /* THE GUARD: the parked row is not re-handed in the same commit. The plane has 4 rows; take the
+     * other three, then a fourth block must be refused rather than steal the parked row. */
+    {
+        const int32_t others[3] = { 1, 2, 3 };
+        REQUIRE_EQ(f.tier.complete_blocks(others, 3), RAD_OK);
+        for (int32_t b : others) REQUIRE_EQ(f.tier.ensure(b), RAD_OK);
+        const int32_t extra[1] = { 4 };
+        REQUIRE_EQ(f.tier.complete_blocks(extra, 1), RAD_OK);
+        CHECK_EQ(f.tier.ensure(4), RAD_E_NOMEM);
+        CHECK_EQ(f.tier.rows_full.load(), int64_t{1});
+        /* The next per-commit call re-hands the parked row: (4) now has one. */
+        REQUIRE_EQ(f.tier.complete_blocks(nullptr, 0), RAD_OK);
+        REQUIRE_EQ(f.tier.ensure(4), RAD_OK);
+        CHECK_EQ(f.mismatch(4), int64_t{0});
+    }
+
+    /* The new block's bytes (the step wrote them; the id completed): a row may hold it again, and the
+     * bytes served are the NEW ones -- never the old block's. One row is given back so the plane has
+     * room (blocks 1..4 hold the other four). */
+    for (int64_t l = 0; l < kLayers; ++l)
+        fill(f.mirror.bytes.data() + l * kLayerStride + 5 * kBbytes, kBbytes, uint64_t{4242});
+    REQUIRE_EQ(f.tier.evict(1), RAD_OK);
+    REQUIRE_EQ(f.tier.complete_blocks(one, 1), RAD_OK);
+    CHECK(f.tier.is_final(5));
+    fetched = 0;
+    REQUIRE_EQ(f.tier.ensure(5, &fetched), RAD_OK);
+    CHECK_EQ(fetched, int64_t{1});
+    CHECK_EQ(f.mismatch(5), int64_t{0});
+    /* and it really is the new payload: one byte of the old block's tag would differ */
+    {
+        int32_t row = -1;
+        const uint8_t* src = f.tier.source(5, 0, &row);
+        REQUIRE(row >= 0);
+        std::vector<uint8_t> old_bytes((size_t)kBbytes);
+        fill(old_bytes.data(), kBbytes, 5);   /* the fixture's original tag for block 5, layer 0 */
+        CHECK(src != nullptr);
+        CHECK(std::memcmp(src, old_bytes.data(), (size_t)kBbytes) != 0);
+    }
+}
+
+/* ------------------------------- (8) the manager's free reaches the tier (the slot hook's pattern) */
+namespace {
+int g_freed_calls = 0;
+void count_freed(void* /*self*/, int32_t /*block*/) { ++g_freed_calls; }
+}  /* namespace */
+
+TEST(the_kv_managers_free_reaches_the_tier) {
+    /* The tier registers this hook when it opens (core/kvstream/nvmetier.cpp); the test sets it
+     * itself so the manager and the tier stay apart here. */
+    const NVMeTierHooks saved = nvmetier_hooks();
+    nvmetier_hooks().freed = &count_freed;
+    nvmetier_hooks().self  = nullptr;
+    g_freed_calls = 0;
+    {
+        Rig rig;
+        REQUIRE_EQ(rig.setup(/*max_seqs=*/2, /*max_ctx=*/64), RAD_OK);
+        REQUIRE_EQ(rig.kv.add_sequence(1001), RAD_OK);
+        REQUIRE_EQ(rig.kv.ensure(1001, /*n_tokens=*/8), RAD_OK);   /* two blocks in every paged group */
+        CHECK_EQ((int64_t)rig.kv.block_table(1001, 1).size(), int64_t{2});
+        CHECK_EQ((int64_t)rig.kv.block_table(1001, 2).size(), int64_t{2});
+        g_freed_calls = 0;
+        rig.kv.free_sequence(1001);
+        /* The streamed group's two ids and its dense-read sibling's two (the same id space: the hook
+         * fires for both, exactly once a block). */
+        CHECK_EQ(g_freed_calls, 4);
+    }
+    nvmetier_hooks() = saved;
 }
 
 /* ----------------------------------------------- (6) the engine's blocks are the commit's, exactly */

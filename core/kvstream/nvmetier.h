@@ -97,15 +97,32 @@ struct NVMeTierFeed {
 int nvmetier_fetch(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t* fetched = nullptr,
                    int64_t* missing = nullptr, const NVMeTierFeed* feed = nullptr);
 
-/* The write-at-completion path (S5): the blocks a step has just COMPLETED (whole blocks whose last
- * token this step committed), written to the group's store now and published before this returns --
- * the presence fence before anything may name them. The bytes are the mirror's, gathered exactly as
- * write-on-eviction gathers them and CRC-32C checked by the store, so a block the fetch driver has
- * never seen has an extent before any host call can ask for it. A no-op unless the tier and
- * RADIANCE_KV_NVME_WRITE_AT_COMPLETION are on (RAD_OK; off is today, byte for byte). RAD_E_STATE
- * when a write could not be published: the step must fail, never run on a block the store lost. */
+/* THE PER-COMMIT CALL (S5): the blocks a step has just COMPLETED (whole blocks whose last token
+ * this step committed). It marks them FINAL -- the precondition for a row, so a reused or partial
+ * block id can never be served from another block's row (the 07.12 gate A exactness defect) -- and,
+ * with RADIANCE_KV_NVME_WRITE_AT_COMPLETION, writes each one's bytes to the store and publishes them
+ * before returning (the presence fence before anything may name them; the bytes are the mirror's and
+ * the store CRC-32C checks them). It also re-hands the rows parked since the previous call. A no-op
+ * when the tier is off; `blocks` may be null / `n` 0 (a step that completed nothing still parks
+ * nothing and drains). RAD_E_STATE when a write could not be published: the step must fail. */
 int nvmetier_complete(const RadKVStream* st, const int32_t* blocks, int64_t n,
                       int64_t* queued = nullptr, int64_t* failed = nullptr);
+
+/* What the KV manager calls when a block id's incarnation ends (its refcount reached 0): the tier's
+ * row and store extent for that id are not its bytes any more, and a reused id must start clean.
+ * Plain function pointers (the slot hook's pattern, kvstream/slotc.h), set when the first tier
+ * opens, so core/mem/kv.cpp reaches the tier without linking it: a test binary that links the
+ * manager but not the tier keeps them null. `freed` is called from the thread that freed the block
+ * and applies to every open tier (there is one streamed group; a same-id block in another group's
+ * tier would only cost a refill). */
+struct NVMeTierHooks {
+    void* self = nullptr;
+    void (*freed)(void* self, int32_t block) = nullptr;
+};
+inline NVMeTierHooks& nvmetier_hooks() {
+    static NVMeTierHooks h;
+    return h;
+}
 
 /* The admission bound from the store (design §4 S4/S5; the rule is core/kvstream/tierfit.h
  * kv_tier_admission_tokens): min(the kit's host fit, tokens_store) for a streamed group of

@@ -4,6 +4,7 @@
 
 #include "kvstream/carve.h"
 #include "kvstream/bks.h"
+#include "kvstream/nvmetier.h"
 #include "kvstream/plan.h"
 
 #include <algorithm>
@@ -810,6 +811,16 @@ void KVManager::drop_block(int32_t g, int32_t b) {
     /* Qwen build lane, lever KVSC: the id authority's free drops the block's slot (a reused id holds other bytes) */
     if (slot_hook_)
         if (const KVSlotHooks& sc = kvslot_hooks(); sc.freed) sc.freed(sc.self, g, b);
+    /* kv nvme S5: the same rule for the NVMe KV tier -- the id's incarnation ends here, so the tier's
+     * row and extent for it are not its bytes any more (its copy is the next block's otherwise; the
+     * 07.12 gate A exactness defect). Only the tier's own id space: the streamed group and the
+     * dense-read siblings that share its ids (carve.h). Null until a tier opens (a test that links
+     * this file alone keeps the hook empty). */
+    {
+        const KVGroupPlan& p = plans_[(size_t)g];
+        if (p.streamed() || kvstream_dense(p, plans_, stream_))
+            if (const NVMeTierHooks& nh = nvmetier_hooks(); nh.freed) nh.freed(nh.self, b);
+    }
 }
 
 void KVManager::add_ref(size_t g, int32_t b) {
