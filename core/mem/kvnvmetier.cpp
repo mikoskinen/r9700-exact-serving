@@ -83,6 +83,14 @@ bool KVNvmeTier::nomirror_on() {
     return on;
 }
 
+bool KVNvmeTier::verify_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_KV_NVME_VERIFY");
+        return e && *e && std::atoi(e) > 0;
+    }();
+    return on;
+}
+
 bool KVNvmeTier::write_at_completion_on() {
     /* Read once, like the two above: the engine's commit either writes a step's completed blocks or
      * it does not for the life of the program. */
@@ -142,6 +150,7 @@ int KVNvmeTier::open(const Cfg& c) {
     n_layers_     = c.n_layers;
     nomirror_     = c.nomirror;
     wac_          = c.write_at_completion;
+    verify_       = c.verify;
     layer_stride_ = 0;   /* bind_mirror() */
     plane_        = nullptr;
     plane_bytes_  = 0;
@@ -192,6 +201,7 @@ void KVNvmeTier::close() {
     layer_stride_ = 0;
     nomirror_ = false;
     wac_ = false;
+    verify_ = false;
 }
 
 void KVNvmeTier::bind_mirror(const uint8_t* mirror, int64_t layer_stride) {
@@ -547,7 +557,27 @@ int KVNvmeTier::fill_row(int32_t row, int32_t block, int64_t* fetched, bool prob
          * valid CRC of its own. A mismatch is refused -- never served -- and falls through to the
          * mirror, which holds the block's current bytes in this stage (with the mirror gone this
          * becomes `absent` and the step fails by name). */
-        const bool stale = rc == RAD_OK && inc != ext_inc_[(size_t)block];
+        bool stale = rc == RAD_OK && inc != ext_inc_[(size_t)block];
+        /* THE VERIFY AUDIT (diagnostic): the mirror is the truth in this stage, so a fill that
+         * differs from it names a WRONG WRITE (its payload is not the block's final bytes). */
+        if (rc == RAD_OK && !stale && verify_ && mirror_ && layer_stride_ > 0 &&
+            bytes == block_bytes_ * n_layers_) {
+            int64_t l = -1, off = -1;
+            for (int64_t k = 0; k < n_layers_ && l < 0; ++k) {
+                const uint8_t* m = mirror_ + k * layer_stride_ + (int64_t)block * block_bytes_;
+                for (int64_t j = 0; j < block_bytes_; ++j)
+                    if (stage_[k * block_bytes_ + j] != m[j]) { l = k; off = j; break; }
+            }
+            if (l >= 0) {
+                ++verify_fail;
+                static std::atomic<int> said2{0};
+                if (!(said2.fetch_or(1) & 1))
+                    RAD_ERR("nvme kv tier VERIFY: block %d's store extent differs from the mirror at "
+                            "layer %lld byte %lld: the write captured bytes that were not the block's "
+                            "final ones; serving the mirror", block, (long long)l, (long long)off);
+                stale = true;
+            }
+        }
         stale_ext = stale;
         if (stale) {
             ++stale_extent;
@@ -937,7 +967,8 @@ std::string KVNvmeTier::report() const {
                   "nvme kv tier: %lld rows x %lld B (%lld layers, %lld B a block), id space %lld, "
                   "%lld extents of %lld B%s; hits %lld, from store %lld, from mirror %lld, evictions %lld, "
                   "write-backs %lld, completed %lld (failed %lld), partials %lld, forgotten %lld, not final %lld, "
-                  "stale extent %lld, bad %lld, absent %lld, io_fail %lld, fills failed %lld, plane full %lld",
+                  "stale extent %lld, VERIFY fail %lld, bad %lld, absent %lld, io_fail %lld, fills failed %lld, "
+                  "plane full %lld",
                   (long long)rows_, (long long)(n_layers_ * block_bytes_), (long long)n_layers_,
                   (long long)(n_layers_ * block_bytes_), (long long)blocks_,
                   (long long)store_.extents(), (long long)store_.pitch(),
@@ -947,7 +978,8 @@ std::string KVNvmeTier::report() const {
                   (long long)write_backs.load(), (long long)completed.load(),
                   (long long)complete_fail.load(), (long long)partials.load(),
                   (long long)forgotten.load(), (long long)not_final.load(),
-                  (long long)stale_extent.load(), (long long)bad_blocks.load(),
+                  (long long)stale_extent.load(), (long long)verify_fail.load(),
+                  (long long)bad_blocks.load(),
                   (long long)absent.load(),
                   (long long)io_fail.load(), (long long)fills_failed.load(),
                   (long long)rows_full.load());

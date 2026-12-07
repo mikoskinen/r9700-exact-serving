@@ -3612,6 +3612,12 @@ the next one. Two per-commit signals keep that true, whatever the switches (core
 - **parked rows**: a row dropped by a free (or by the policy's LRU) is re-handed no earlier than the
   next per-commit call, the same one-step rule THE GUARD keeps: a launch that read the old presence
   word has completed by then.
+- **VERIFY (`RADIANCE_KV_NVME_VERIFY=1`, a diagnostic, off by default)**: every store fill is
+  compared with the mirror's current bytes, which are the truth in this stage, and a difference is
+  counted `VERIFY fail` and logged with the block, layer and byte. It separates the two ways a
+  divergence can reach the kernel through the store: a payload that was wrong WHEN WRITTEN (fires),
+  or a read of another incarnation (the read invariant refuses it first, `stale extent`). Run it on
+  one gate pass to localise, then off for the numbers.
 - **ext_inc[b]**: the store incarnation of the extent this tier published for the id. Every write
   claim bumps the store's counter, so two writes of one id have different incarnations; the tier
   publishes the one it wrote and every read must validate the extent against it as well as against

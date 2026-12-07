@@ -120,7 +120,7 @@ struct Fixture {
     FakeMirror mirror;
     std::string path;
 
-    int open(int64_t rows, bool nomirror, bool wac, const std::string& tag = "") {
+    int open(int64_t rows, bool nomirror, bool wac, const std::string& tag = "", bool verify = false) {
         path = radtest::tmp_path("kvnvmes5" + tag + ".ring");
         KVNvmeTier::Cfg c;
         c.path                = path;
@@ -133,6 +133,7 @@ struct Fixture {
         c.allow_buffered      = true;
         c.nomirror            = nomirror;
         c.write_at_completion = wac;
+        c.verify              = verify;
         const int rc = tier.open(c);
         if (rc != RAD_OK) return rc;
         tier.bind_mirror(mirror.bytes.data(), kLayerStride);
@@ -525,6 +526,32 @@ TEST(a_store_extent_from_another_incarnation_is_refused) {
     CHECK(!f.tier.bad(5));
     CHECK(f.tier.row_map()[5] >= 0);
     CHECK_EQ(f.mismatch(5), int64_t{0});
+}
+
+/* -------------- (11) VERIFY: a store fill that differs from the mirror is caught and the mirror served */
+TEST(verify_catches_a_store_payload_that_is_not_the_blocks_final_bytes) {
+    Fixture f;
+    REQUIRE_EQ(f.open(/*rows=*/8, /*nomirror=*/false, /*wac=*/true, "v", /*verify=*/true), RAD_OK);
+    const int32_t one[1] = { 5 };
+    REQUIRE_EQ(f.tier.complete_blocks(one, 1), RAD_OK);   /* written at completion, published */
+    CHECK(f.tier.store().resident(5));
+    int64_t fetched = 0;
+    REQUIRE_EQ(f.tier.ensure(5, &fetched), RAD_OK);       /* matches the mirror: no verdict */
+    CHECK_EQ(f.tier.verify_fail.load(), int64_t{0});
+    REQUIRE_EQ(f.tier.evict(5), RAD_OK);
+
+    /* The mirror now holds different bytes for the block than the extent does (the state a wrong
+     * write leaves behind; only a test can make it, since a complete block is immutable): the
+     * audit names it and the mirror is served, never the extent. */
+    for (int64_t l = 0; l < kLayers; ++l)
+        fill(f.mirror.bytes.data() + l * kLayerStride + 5 * kBbytes, kBbytes, uint64_t{31337});
+    fetched = 0;
+    REQUIRE_EQ(f.tier.ensure(5, &fetched), RAD_OK);
+    CHECK_EQ(fetched, int64_t{1});
+    CHECK_EQ(f.tier.verify_fail.load(), int64_t{1});
+    CHECK_EQ(f.mismatch(5), int64_t{0});
+    CHECK_EQ(f.tier.bad_blocks.load(), int64_t{0});
+    CHECK_EQ(f.tier.from_store.load(), int64_t{1});   /* only the first fill came from the store */
 }
 
 /* ------------------------------------------------------ (5) off by default: today's store feeding */

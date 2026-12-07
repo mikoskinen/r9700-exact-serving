@@ -130,6 +130,8 @@ public:
         uint32_t generation = 1; /* this process's store generation: a restart never reuses an extent */
         bool allow_buffered = false;  /* tests on tmpfs; the served form must get O_DIRECT */
         bool nomirror = false;   /* RADIANCE_KV_NVME_NOMIRROR=1: the store is the read authority */
+        bool verify = false;     /* RADIANCE_KV_NVME_VERIFY=1: compare every store fill with the
+                                  * mirror (the truth in this stage) and count/log a mismatch */
         bool write_at_completion = false;  /* RADIANCE_KV_NVME_WRITE_AT_COMPLETION=1: a complete block
                                             * is written to the store at its completion (see
                                             * complete_blocks) instead of only at its eviction */
@@ -151,6 +153,14 @@ public:
      * committed), not only when its row is evicted. Off by default: with it unset the store is fed
      * exactly as S2/S3/S4 fed it. */
     static bool write_at_completion_on();
+    /* RADIANCE_KV_NVME_VERIFY=1, read once: a DIAGNOSTIC. Every store fill is compared with the
+     * host mirror's current bytes for the block -- the truth in this stage, where the mirror is
+     * still the device's write target -- and a mismatch is counted `verify_fail` and logged with
+     * the block. It answers the only question a rule-A divergence through the store leaves open:
+     * was the extent's payload wrong when it was written, or did the read pick up another
+     * incarnation (which the read invariant already refuses)? Off by default; it costs one compare
+     * a fill. */
+    static bool verify_on();
 
     /* Open the store and the plane's geometry. The plane itself is bound by the caller
      * (bind_plane: pinned host memory in the engine, a plain buffer in a test). Off by default:
@@ -306,6 +316,7 @@ public:
     std::atomic<int64_t> forgotten{0};         /* block ids whose incarnation ended (a row or extent was taken back) */
     std::atomic<int64_t> partials{0};          /* tail blocks written to the store (their bytes change every step) */
     std::atomic<int64_t> stale_extent{0};      /* store reads refused: the extent's incarnation is not the id's current one */
+    std::atomic<int64_t> verify_fail{0};       /* VERIFY: a store fill differed from the mirror's current bytes */
 
     /* ================================================== the hot-cache policy (design §4 S3)
      *
@@ -433,6 +444,7 @@ private:
     bool open_ = false;
     bool nomirror_ = false;   /* the store is the read authority (RADIANCE_KV_NVME_NOMIRROR) */
     bool wac_ = false;        /* a block is written to the store at its completion (Cfg::write_at_completion) */
+    bool verify_ = false;     /* every store fill is compared with the mirror (Cfg::verify) */
     int64_t blocks_ = 0, rows_ = 0, block_bytes_ = 0, n_layers_ = 0, layer_stride_ = 0;
     const uint8_t* mirror_ = nullptr;
     uint8_t* plane_ = nullptr;
