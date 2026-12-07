@@ -2237,11 +2237,38 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
                                   ? sv->slots * (sv->host_bytes / sv->host_layer_stride) : 0;
             if (w > 0 && w <= stream_sel_stride_) {
                 int64_t f = 0, miss = 0;
-                /* A refused payload is logged by name inside nvmetier_fetch, and the block is left
-                 * with no row, so no launch can read it from one. */
-                (void)nvmetier_fetch(sv, stream_sel_p_ + i * stream_sel_stride_, w, &f, &miss);
+                /* S4: the policy's sink and local ids come from the scheduler's own block tables
+                 * (KVManager::block_table / seq_tokens / first_block_pos), the smallest source there
+                 * is -- the commit already has the build's sequence list and the group handle, so no
+                 * scheduler change and no new lock. The sink is each sequence's block at position 0,
+                 * the local ids its last cfg.local COMPLETE blocks; a partial tail is never pinned
+                 * (a pinned row is a clean copy). The tier dedupes them against the selection. */
+                NVMeTierFeed feed;
+                const NVMeTierHotCfg hc = nvmetier_hot_cfg();
+                if (hc.on && (hc.sink > 0 || hc.local > 0)) {
+                    const std::vector<uint64_t>* seqs = lsched().step_seqs(b);
+                    const int32_t g = (int32_t)b->kv[i].group;
+                    const KVGroupPlan* gp = ranks_[0]->kv.plan(g);
+                    const int64_t bs = gp ? gp->block_size : 0;
+                    if (seqs && bs > 0) {
+                        for (uint64_t q : *seqs) {
+                            const int64_t want_sink = hc.sink - (int64_t)feed.sink.size();
+                            nvmetier_feed_seq(ranks_[0]->kv.block_table(q, g), bs,
+                                              ranks_[0]->kv.seq_tokens(q),
+                                              ranks_[0]->kv.first_block_pos(q, g),
+                                              want_sink > 0 ? 1 : 0, hc.local, &feed);
+                        }
+                    }
+                }
+                /* A refused payload (or, with NOMIRROR, an absent block) is logged by name inside
+                 * nvmetier_fetch, and the block is left with no row, so no launch can read it from
+                 * one. With the mirror the kernel's own fallback still holds the same bytes, which
+                 * is why S2/S3 continue; with NOMIRROR there is no fallback, so the step fails. */
+                const int frc = nvmetier_fetch(sv, stream_sel_p_ + i * stream_sel_stride_, w, &f, &miss,
+                                               hc.on ? &feed : nullptr);
                 stream_tier_fetched_ += f;
                 stream_tier_missing_ += miss;
+                if (frc != RAD_OK && nvmetier_nomirror()) return frc;
             }
         }
     }

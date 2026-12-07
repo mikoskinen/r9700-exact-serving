@@ -3537,6 +3537,37 @@ point -- the engine's commit, which has just read the copies enqueued behind the
 
 All of it is off by default: with either switch unset the tier runs S2's path.
 
+#### The fit and the store as the read authority (`RADIANCE_KV_NVME_NOMIRROR=1`, design §4 S4)
+
+Host-side only, like the policy. Two changes, one switch:
+
+- **The fit is from the store.** With the tier on and `RADIANCE_KV_NVME_NOMIRROR=1` the host keeps a
+  fixed cache -- `TIER_CACHE = rows x row bytes + 32 B x blocks` (the row plane plus the store's
+  index, core/mem/kvnvme.h; row bytes = `bytes_per_block`, every layer) -- instead of the whole id
+  space as a pinned mirror, and the ring bounds the id space: `blocks = RADIANCE_KV_NVME_GIB / pitch`,
+  `tokens = blocks x block_tokens`. The start logs one line a streamed group
+  (core/kvstream/nvmetier.cpp, `nvmetier_fit_report`: the rule is core/kvstream/tierfit.h):
+
+  ```
+  nvme kv tier fit: group '...', mirror off -- the host term loses the mirror and gains TIER_CACHE; block 4 tokens, pitch 28672 B (a row 26624 B); TIER_CACHE 0.144 GiB (rows ... + index 32 B x ... ids), store 8 GiB -> ... blocks = ... tokens (... x 1M; 1.907 GiB a 1M); the kit: KVS_CTX <= the store's tokens, host term fixed at TIER_CACHE
+  ```
+
+  The kit's `hostfit` drops `HOSTGPM` (the mirror a 1M) and subtracts `TIER_CACHE_GiB`; `HEAPGPM`
+  (the block-key group, which stays resident) and its fixed terms stay. With the switch off the line
+  reports `mirror on` and the store bound is informational: today's fit is unchanged.
+- **The store is the read authority.** `fill_row` loses its mirror arm and `source()` its mirror
+  fallback: a block with a row is served from it, a block with an extent from the store (CRC-32C
+  checked on every read), and a block with **neither** answers `RAD_E_STATE`, increments the tier's
+  `absent` counter, and gets no row -- the fetch driver logs it by name and the engine fails the step
+  (`nvmetier_nomirror`). The block is not marked bad (absent is not corruption; a later write-back
+  makes it readable). The mirror is still the *write* source (write-on-eviction gathers a block out of
+  it), so this switch decides the read path only. One hole remains before it can be a served default:
+  the resolve kernel's own `host + b * block_bytes` fallback for a block whose `host_row` is -1 (a
+  cold block that first enters a selection has no row yet, and the fetch driver only sees the ring's
+  contents), and complete blocks are not yet written to the ring at completion. Either a
+  write-at-completion path or a resolve form that refuses a `-1` row closes it; until then NOMIRROR
+  is a correctness mode for the host seams, not a production switch.
+
 ### `qsa_tail_store`
 
 Parks the raw index keys of the tokens that have not completed a block yet:

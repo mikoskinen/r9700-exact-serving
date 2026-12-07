@@ -30,8 +30,16 @@
  * Geometry comes from the group at bind time, the path and the ring's size from
  * RADIANCE_KV_NVME_PATH / RADIANCE_KV_NVME_GIB, and the row count from RADIANCE_KV_NVME_ROWS (a
  * caller that knows its resolve's union bound passes it in). S2 keeps the host mirror allocated, so
- * a fetch that finds neither row nor extent still has the authority to copy from; S4 is the stage
- * that shrinks the mirror and makes this path the only one.
+ * a fetch that finds neither row nor extent still has the authority to copy from.
+ *
+ * S4 -- RADIANCE_KV_NVME_NOMIRROR=1 -- makes the STORE the authority. fill_row() then has no mirror
+ * arm and source() no mirror fallback: a block with a row is served from the row, a block with an
+ * extent from the store (CRC checked), and a block with NEITHER fails loudly with RAD_E_STATE,
+ * counted `absent`, and gets no row -- never a stale or zero-filled row. (The block is NOT marked
+ * bad: absent is not corruption, and a block written to the store later is readable again.) With
+ * the switch unset every line of this file runs as S2's/S3's. The mirror is still the WRITE source
+ * in S4 (write-on-eviction gathers a block out of it), so this switch changes the read path only;
+ * the store is fed by eviction and by the caller's explicit write_back().
  *
  * S3 (this file's "the hot-cache policy" below) adds the half the caller should not have to write: a
  * hot set -- the caller's sink and local ids plus the selection that just ran, pinned -- an LRU over
@@ -80,6 +88,7 @@ public:
         int64_t rows = 0;
         uint32_t generation = 1; /* this process's store generation: a restart never reuses an extent */
         bool allow_buffered = false;  /* tests on tmpfs; the served form must get O_DIRECT */
+        bool nomirror = false;   /* RADIANCE_KV_NVME_NOMIRROR=1: the store is the read authority */
     };
 
     KVNvmeTier() = default;
@@ -89,6 +98,10 @@ public:
 
     /* The switch, read once per process: RADIANCE_KV_NVME=1 arms the tier. */
     static bool switch_on();
+    /* RADIANCE_KV_NVME_NOMIRROR=1, read once per process: with the tier on, the store is the read
+     * authority and a block with neither row nor extent is RAD_E_STATE (`absent`), never the mirror.
+     * A start that sets it without RADIANCE_KV_NVME changes nothing (the tier is not opened). */
+    static bool nomirror_on();
 
     /* Open the store and the plane's geometry. The plane itself is bound by the caller
      * (bind_plane: pinned host memory in the engine, a plain buffer in a test). Off by default:
@@ -96,6 +109,8 @@ public:
     int  open(const Cfg& c);
     void close();
     bool on() const { return open_; }
+    /* Whether this tier was opened without a mirror authority (Cfg::nomirror). */
+    bool nomirror() const { return nomirror_; }
 
     /* The group's host mirror: the byte authority of S2 (a fetch with no extent copies from here) and
      * the source of a write-back. `layer_stride` is RadKVStream::host_layer_stride; layer l's block b
@@ -121,19 +136,24 @@ public:
     uint8_t*       plane_layer(int64_t layer);
 
     /* The seam, in the caller's terms: where block `block`'s bytes for `layer` are, and which row that
-     * is (-1 = no row: the caller reads the mirror as today). The kernel's copy step is this rule. */
+     * is (-1 = no row: with the mirror the caller reads the mirror as today; with NOMIRROR there is
+     * no address and this returns null -- the caller must refuse the step, never read past it). The
+     * kernel's copy step is this rule. */
     const uint8_t* source(int32_t block, int64_t layer, int32_t* row) const;
 
     /* ---- read path ---- */
 
-    /* Make block `block` resident in a row. RAD_OK: it has one (a hit, a store read, or a copy from
-     * the mirror). RAD_E_STATE: the block is marked bad (a payload the store's CRC refused) -- the
-     * caller must refuse the step. RAD_E_IO: the driver refused a read. RAD_E_NOMEM: every row is
-     * pinned and none is free. `*fetched` (optional) is 1 when this call moved bytes. */
+    /* Make block `block` resident in a row. RAD_OK: it has one (a hit, a store read, or -- with the
+     * mirror -- a copy from the mirror). RAD_E_STATE: the block is marked bad (a payload the store's
+     * CRC refused), or -- with NOMIRROR -- the block is in no row and no extent (`absent`; the step
+     * must refuse it too, and the block is not condemned). RAD_E_IO: the driver refused a read.
+     * RAD_E_NOMEM: every row is pinned and none is free. `*fetched` (optional) is 1 when this call
+     * moved bytes. */
     int  ensure(int32_t block, int64_t* fetched = nullptr);
     /* ensure() over the ids a selection named (the ring's contents, slot_block): the fetch driver.
-     * Absent blocks are not errors (nothing has been written back for them yet). `*missing` counts
-     * the ids that have no row when the call returns. */
+     * With the mirror an absent block is not an error (nothing has been written back for it and the
+     * mirror still has its bytes); with NOMIRROR it is (RAD_E_STATE, `absent`): the step must refuse
+     * it. `*missing` counts the ids that have no row when the call returns. */
     int  ensure_ids(const int32_t* ids, int64_t n, int64_t* fetched = nullptr, int64_t* missing = nullptr);
 
     /* Whether the block's payload was refused (its extent failed the CRC or the read). */
@@ -173,6 +193,7 @@ public:
     std::atomic<int64_t> io_fail{0};           /* the driver refused a read */
     std::atomic<int64_t> fills_failed{0};      /* ensure() calls that returned an error */
     std::atomic<int64_t> rows_full{0};         /* ensure() found no free row (the caller must evict) */
+    std::atomic<int64_t> absent{0};            /* NOMIRROR: a block with neither row nor extent (RAD_E_STATE, not bad) */
 
     /* ================================================== the hot-cache policy (design §4 S3)
      *
@@ -226,12 +247,16 @@ public:
     /* One step's hot set, in block ids. Every list may be null or overlap another: ids outside the
      * id space are ignored, a repeat is one id. `local` is oldest to newest (the last `cfg.local` are
      * kept); `sel` is a selection that has already run; `next` is the caller's prediction for the
-     * step after this one (the previous selection, whose churn is slow) and is only prefetched. */
+     * step after this one (the previous selection, whose churn is slow) and is only prefetched.
+     * `local_per_seq` is S4's feed: the caller has already taken the last `cfg.local` COMPLETE blocks
+     * of every sequence (one sequence's block table after another), so every id in `local` is
+     * pinned as given -- the tail clamp below would keep only the last sequence's. */
     struct HotSet {
         const int32_t* sink = nullptr;  int64_t n_sink = 0;
         const int32_t* local = nullptr; int64_t n_local = 0;
         const int32_t* sel = nullptr;   int64_t n_sel = 0;
         const int32_t* next = nullptr;  int64_t n_next = 0;
+        bool local_per_seq = false;     /* local is already per-sequence and fully pinned */
     };
     int  hot_cfg(const HotCfg& c);    /* arm the policy; KVHotCfg::from_env() is the switch family */
     bool hot_on() const { return hot_on_; }
@@ -268,11 +293,13 @@ private:
     /* Make sure `block`'s bytes are in the store (write-on-eviction): RAD_OK when they are or a write
      * was queued. Shared by evict() and the policy's lowering. */
     int     store_block(int32_t block);
-    /* Fill `row` with `block`: the store's CRC-checked extent first, the mirror otherwise. RAD_OK,
-     * RAD_E_IO (driver refused), RAD_E_STATE (payload refused / no mirror). Publishes the presence
+    /* Fill `row` with `block`: the store's CRC-checked extent first; with the mirror otherwise; with
+     * NOMIRROR a block with no extent is `absent` (RAD_E_STATE) and no row is made. RAD_OK,
+     * RAD_E_IO (driver refused), RAD_E_STATE (payload refused / absent). Publishes the presence
      * word with the release fence S2 uses. `probe` (the prefetch) reports a refused payload without
-     * marking the block bad: only the step that actually reads a block may condemn it. Caller holds
-     * mu_ and has already taken the row. */
+     * marking the block bad and without counting `absent`: only the step that actually reads a
+     * block may condemn it or record that it is missing. Caller holds mu_ and has already taken the
+     * row. */
     int     fill_row(int32_t row, int32_t block, int64_t* fetched, bool probe = false);
     /* The policy's victim: the least recently used row that is not pinned, or -1. */
     int32_t victim_row() const;
@@ -282,6 +309,7 @@ private:
 
     KVNvmeStore store_;
     bool open_ = false;
+    bool nomirror_ = false;   /* the store is the read authority (RADIANCE_KV_NVME_NOMIRROR) */
     int64_t blocks_ = 0, rows_ = 0, block_bytes_ = 0, n_layers_ = 0, layer_stride_ = 0;
     const uint8_t* mirror_ = nullptr;
     uint8_t* plane_ = nullptr;

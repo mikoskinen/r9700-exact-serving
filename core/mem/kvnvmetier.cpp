@@ -72,6 +72,16 @@ bool KVNvmeTier::switch_on() {
     return on;
 }
 
+bool KVNvmeTier::nomirror_on() {
+    /* Read once for the same reason: it changes what source() answers and what fill_row() accepts,
+     * so it must not change under a call in flight. */
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_KV_NVME_NOMIRROR");
+        return e && *e && std::atoi(e) > 0;
+    }();
+    return on;
+}
+
 KVNvmeTier::~KVNvmeTier() { close(); }
 
 int KVNvmeTier::open(const Cfg& c) {
@@ -101,6 +111,7 @@ int KVNvmeTier::open(const Cfg& c) {
     rows_         = rows;
     block_bytes_  = c.block_bytes;
     n_layers_     = c.n_layers;
+    nomirror_     = c.nomirror;
     layer_stride_ = 0;   /* bind_mirror() */
     plane_        = nullptr;
     plane_bytes_  = 0;
@@ -142,6 +153,7 @@ void KVNvmeTier::close() {
     plane_bytes_ = 0;
     mirror_ = nullptr;
     layer_stride_ = 0;
+    nomirror_ = false;
 }
 
 void KVNvmeTier::bind_mirror(const uint8_t* mirror, int64_t layer_stride) {
@@ -179,7 +191,11 @@ const uint8_t* KVNvmeTier::source(int32_t block, int64_t layer, int32_t* row) co
         const uint8_t* p = plane_layer(layer);
         return p ? p + (int64_t)r * block_bytes_ : nullptr;
     }
-    /* No row: today's source, the mirror. S4 is the stage that removes this fallback. */
+    /* No row: today's source, the mirror -- unless the store is the authority (NOMIRROR), where a
+     * block in neither a row nor an extent has no address at all. The caller must refuse the step
+     * (ensure() has already answered RAD_E_STATE for it); returning the mirror here would serve
+     * bytes the store never vouched for. */
+    if (nomirror_) return nullptr;
     if (!mirror_ || layer < 0 || layer >= n_layers_) return nullptr;
     return mirror_ + layer * layer_stride_ + (int64_t)block * block_bytes_;
 }
@@ -318,6 +334,16 @@ int KVNvmeTier::fill_row(int32_t row, int32_t block, int64_t* fetched, bool prob
             bad_[(size_t)block] = 1;
             ++bad_blocks;
         }
+        return RAD_E_STATE;
+    }
+
+    /* No extent: with the mirror the bytes are there (S2's authority, and a write-back makes the
+     * extent later); with NOMIRROR the block is ABSENT -- no row is made, a real read fails the
+     * step by name (RAD_E_STATE, counted `absent`) and a probe skips it. Never a zero-filled or
+     * stale row: the store's bytes or nothing. The block is not marked bad (absent is not
+     * corruption; a later write_back() makes it readable). */
+    if (nomirror_) {
+        if (!probe) ++absent;
         return RAD_E_STATE;
     }
 
@@ -532,7 +558,9 @@ int KVNvmeTier::hot_step(const HotSet& s, int64_t* fetched, int64_t* missing) {
         }
     };
     mark(s.sink, s.n_sink, hot_.sink, false);
-    mark(s.local, s.n_local, hot_.local, true);
+    /* S4's block-table feed has already taken the last cfg.local COMPLETE blocks of every sequence,
+     * so its list is pinned whole; a caller that states one sequence's local list gets the tail. */
+    mark(s.local, s.n_local, s.local_per_seq ? -1 : hot_.local, true);
     mark(s.sel, s.n_sel, -1, false);
 
     /* 3. Every row this step's hot set does not name goes back to the LRU: unpinned, Selected, its
@@ -628,14 +656,16 @@ std::string KVNvmeTier::report() const {
     char b[1024];
     std::snprintf(b, sizeof(b),
                   "nvme kv tier: %lld rows x %lld B (%lld layers, %lld B a block), id space %lld, "
-                  "%lld extents of %lld B; hits %lld, from store %lld, from mirror %lld, evictions %lld, "
-                  "write-backs %lld, bad %lld, io_fail %lld, fills failed %lld, plane full %lld",
+                  "%lld extents of %lld B%s; hits %lld, from store %lld, from mirror %lld, evictions %lld, "
+                  "write-backs %lld, bad %lld, absent %lld, io_fail %lld, fills failed %lld, plane full %lld",
                   (long long)rows_, (long long)(n_layers_ * block_bytes_), (long long)n_layers_,
                   (long long)(n_layers_ * block_bytes_), (long long)blocks_,
                   (long long)store_.extents(), (long long)store_.pitch(),
+                  nomirror_ ? " (NOMIRROR: the store is the authority)" : "",
                   (long long)row_hits.load(), (long long)from_store.load(),
                   (long long)from_mirror.load(), (long long)evictions.load(),
                   (long long)write_backs.load(), (long long)bad_blocks.load(),
+                  (long long)absent.load(),
                   (long long)io_fail.load(), (long long)fills_failed.load(),
                   (long long)rows_full.load());
     std::string out(b);
