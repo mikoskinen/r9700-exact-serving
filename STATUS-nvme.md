@@ -38,9 +38,10 @@
   deferred frees (NOMIRROR-gated), 42330eb1's is_final hook (rows mode), 70c392ad/4f097f07 (BLKDBG).
 
 ## IN FLIGHT (07.12. 17:5x)
-Bisect arm 1 DONE: core 6af9bfd8 (the worktree at **4f097f07**) WEDGES in the mirror fast cell
-(kfd waits at the join) -> the wedge is in {1de8a2af, 70c392ad, 7a6afd4f, e3601863}. Next midpoint:
-build **7a6afd4f** (worktree /tmp/s5-4f09 can be moved: `git -C ... checkout 7a6afd4f`), then
+Bisect arm 1 DONE: core 6af9bfd8 (the worktree at **4f097f07**) WEDGES: SMOKE rc 124, 'a synchronisation
+has seen no queue advance for 5 s' -> the wedge is in {1de8a2af, 70c392ad, 7a6afd4f, e3601863}.
+Bisect arm 2 IN FLIGHT: /tmp/s5-4f09 checked out at **7a6afd4f**, building in container b7a6
+(md5 in /tmp/b7a6.out); then
 `bash gatec-bisect.sh bld-core-qnvme/radiance.stripped <md5> b-7a6afd4f`. PASS -> wedge = e3601863
 (the DMA split; read its mark/event protocol against the AR signalling); WEDGE -> next 70c392ad.
 Prime suspect if the later half: e3601863's mark/event protocol vs the AR kernel's signalling
