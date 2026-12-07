@@ -45,8 +45,14 @@ the arm patch and the list stay stream-ordered, the wait is a barrier packet aft
 next batch's arm can only run after the ring drained; the step thread blocks on nothing. The event
 is kept for the process (the stream still names its word). M2 dword sizing and the named failures
 unchanged; a single-list stage keeps today's pipe protocol byte for byte.
-Fixed core **6247cc44**. Cells: mirror fast cell IN FLIGHT (runs/fx2-mir.out on kit
-qwen-base-q4g1kvc3, gatec-bisect.sh with core 6247cc44); then NOMIRROR d1 fast cell
+Fixed core **6247cc44**. Mirror fast cell (fx2-mir, 18:10) did NOT reach health: `NOT healthy after
+904 s: E server: the device has advanced nothing ... the queue dump above names the packet it is
+stuck on`, rc 9, no kernel line in the copied arm log -- a START-time queue stall, before any stage
+fill (so the stream-wait change is not implicated by this arm; the machine had just run a rapid cell
+series). gpu01 is clean (0 containers, 179.4 GiB). NEXT: re-run the same mirror cell once and, if it
+stalls again, read the engine log's queue dump (docker logs > end-full before halt; the arm keeps it
+in ~/$RD only until halt -- use the fx2-mir run dir's engine.log or re-run with RADIANCE_AQL_STAMP off)
+before changing code. Then NOMIRROR d1 fast cell
 (`run-base-q4g1kvc3aY.sh` with COREF_OVR/COREMD5_OVR=6247cc44, SMOKEONLY=1 SMOKETO=240); then the
 gate C chain (gatec-chain4.sh with COREMD5_OVR=6247cc44).
 
