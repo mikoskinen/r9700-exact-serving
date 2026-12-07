@@ -401,7 +401,10 @@ static const RadOperandSpec oKvStoreStreamed[] = { OPD("k"), OPD("v"), OPD("slot
  * no `block_size` (libref/ref_kvstream.cpp says why). `kv_cache` is inout: only the slots a miss
  * lands in are written. */
 static const RadParamSpec pKvResolve[] = { P_INT("M"), P_INT("blocks"), P_INT("slots"),
-                                           P_INT("sel_pitch"), P_INT("block_bytes") };
+                                           P_INT("sel_pitch"), P_INT("block_bytes"),
+                                           /* S6: the rows form's policy (libr4d's pKvResolve); this
+                                            * provider keeps the mirror fallback, so it ignores it */
+                                           P_INTO("strict") };
 static const RadOperandSpec oKvResolve[] = { INOUT("sel"), OPD("nsel"), INOUT("res"),
                                              INOUT("slot_block"), INOUT("slot_state"),
                                              INOUT("ctl"), OPD("host"), INOUT("kv_cache") };

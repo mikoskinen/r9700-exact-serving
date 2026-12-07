@@ -510,6 +510,7 @@ REF_SHAPE_FN(ref_chan_stats);
 REF_SHAPE_FN(ref_sam_attn);
 REF_SHAPE_FN(ref_kv_store);
 REF_SHAPE_FN(ref_kv_store_streamed);
+REF_SHAPE_FN(ref_kv_store_streamed_rows);
 REF_SHAPE_FN(ref_rope);
 REF_SHAPE_FN(ref_position_scale);
 REF_SHAPE_FN(ref_embed_attn);

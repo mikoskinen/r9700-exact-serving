@@ -1811,6 +1811,29 @@ int ref_kv_store_streamed_shape(const RadParam* p, int n_p, int operand, RadOpdD
     o.t((uint32_t)RAD_U8, { 1, row });                             /* host, INOUT */
     return o.finish("kv_store_streamed", operand, out);
 }
+/* S6: the tier's row store -- kv_store_streamed's operands with the layer's row plane in place of
+ * the mirror (INOUT: the token goes into the plane always) and the block -> row map. The shapes are
+ * the streamed op's plus the plane (one row a block, `row` bytes) and the map (i32, the id space). */
+int ref_kv_store_streamed_rows_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M   = gi(p, n_p, "M", 0);
+    const int64_t hd  = gi(p, n_p, "head_dim", 0);
+    const int64_t kvh = gi(p, n_p, "n_head_kv", 0);
+    const int64_t bs  = gi(p, n_p, "block_size", 0);
+    if (M <= 0 || hd <= 0 || kvh <= 0 || bs <= 0 || M > bs) return RAD_E_UNSUPPORTED;
+    const uint32_t kv = dt_parse(gs(p, n_p, "kv_dtype"));
+    const uint32_t KV = kv == (uint32_t)RAD_DT_INVALID ? (uint32_t)RAD_F8E4M3 : kv;
+    const int64_t row = kvh * bs * 2 * hd * (KV == (uint32_t)RAD_BF16 ? 2 : 1);
+
+    Opd o;
+    o.t((uint32_t)RAD_BF16, { M, kvh, hd });                       /* k */
+    o.t((uint32_t)RAD_BF16, { M, kvh, hd });                       /* v */
+    o.t_idx({ M }, bs, -1, (uint32_t)RAD_OPD_F_IDX_UNIQUE);        /* slot_mapping, one block */
+    o.t(KV, { 1, kvh, bs, 2 * hd });                               /* kv_cache, INOUT */
+    o.t_idx({ 1 }, 1, -1, 0);                                      /* res -- resident in slot 0 */
+    o.t((uint32_t)RAD_U8, { 1, row });                             /* plane, INOUT: the row's bytes */
+    o.t_idx({ 1 }, 1, -1, 0);                                      /* host_row: the block's row, or -1 */
+    return o.finish("kv_store_streamed_rows", operand, out);
+}
 
 int ref_rope_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M   = gi(p, n_p, "M", 0);
