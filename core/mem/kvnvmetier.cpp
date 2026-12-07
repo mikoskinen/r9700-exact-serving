@@ -676,6 +676,34 @@ int KVNvmeTier::complete_blocks(const int32_t* blocks, int64_t n, int64_t* queue
     std::vector<int32_t> todo(blocks, blocks + n);
     std::sort(todo.begin(), todo.end());
     todo.erase(std::unique(todo.begin(), todo.end()), todo.end());
+    /* PIN THIS COMMIT'S ROWED BLOCKS until every completion write has landed (07.12., cell E).
+     * The write half gathers each extent from the block's ROW (S6's row-first source) and nothing
+     * pinned those rows between the mark above and the gather -- only a sequence's TAIL row is
+     * pinned -- so a reuse/eviction in between left a FINAL block with neither row nor extent
+     * (`completed 0`, then a fetch `absent`). The destructor restores the previous pin states on
+     * every return. */
+    std::vector<std::pair<int32_t, uint8_t>> pinned_now;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (int32_t b : todo) {
+            if (b < 0 || (int64_t)b >= blocks_) continue;
+            const int32_t r = row_map_[(size_t)b];
+            if (r >= 0 && !row_[(size_t)r].pinned) {
+                pinned_now.emplace_back(r, row_[(size_t)r].pinned);
+                row_[(size_t)r].pinned = 1;
+            }
+        }
+    }
+    struct Unpin {
+        KVNvmeTier* t;
+        std::vector<std::pair<int32_t, uint8_t>>* v;
+        ~Unpin() {
+            if (v->empty()) return;
+            std::lock_guard<std::mutex> lk(t->mu_);
+            for (auto& pr : *v) t->row_[(size_t)pr.first].pinned = pr.second;
+        }
+    } unpin_guard{this, &pinned_now};
+
     for (int64_t base = 0; base < (int64_t)todo.size(); base += kTranche) {
         const int64_t hi = std::min<int64_t>((int64_t)todo.size(), base + kTranche);
         std::vector<int32_t> batch;
@@ -694,6 +722,14 @@ int KVNvmeTier::complete_blocks(const int32_t* blocks, int64_t n, int64_t* queue
                  * (the store knows a block id, not the allocator's incarnation); skipping it would
                  * leave the store serving another block's bytes. Claiming the tag again returns the
                  * old extent and publishes the payload the mirror holds now. */
+                if (mirror_ph_ && row_of(b) < 0) {
+                    /* (b) THE ALARM: a completed block whose row is gone has no source under
+                     * NOMIRROR -- fail by name here, never leave it FINAL with no extent. */
+                    RAD_ERR("nvme kv tier: completed block %d has no row to write its extent from "
+                            "(NOMIRROR): the completion cannot publish it, so the step fails by name",
+                            b);
+                    return RAD_E_STATE;
+                }
                 const int rc = store_block(b, /*force=*/true);
                 if (rc != RAD_OK) return rc;   /* every extent still writing: the step is refused */
                 batch.push_back(b);
