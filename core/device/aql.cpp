@@ -4398,6 +4398,12 @@ int a_event_dma(RadEvent re, RadStream rs, uint32_t** word) {
     return RAD_OK;
 }
 
+int64_t a_xp_depth(int ord) {
+    DmaQueue* dq = (ord >= 0 && ord < kMaxDevices) ? &g_dma_xp[ord] : nullptr;
+    if (!dq || !dq->tried.load(std::memory_order_acquire) || !dq->ok) return 0;
+    return (int64_t)(kDmaRingBytes / 4);
+}
+
 int64_t a_xp_behind(int ord) {
     DmaQueue* dq = (ord >= 0 && ord < kMaxDevices) ? &g_dma_xp[ord] : nullptr;
     if (!dq || !dq->tried.load(std::memory_order_acquire) || !dq->ok) return 0;
@@ -5543,6 +5549,7 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.ride_release = a_ride_release;
         g_aql.xp_list = a_xp_list;
         g_aql.xp_behind = a_xp_behind;
+        g_aql.xp_depth  = a_xp_depth;
         g_aql.alloc_uncached = a_alloc_uncached;
         g_aql.free_uncached = a_free_uncached;
         g_aql.dma_lane = a_dma_lane;

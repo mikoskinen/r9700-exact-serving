@@ -198,6 +198,8 @@ extern "C" int     rad_xp_list(int device, void* mark, int n, const uint64_t* sr
                                const uint64_t* bytes, uint32_t* done, uint32_t done_val,
                                unsigned flags);
 extern "C" int64_t rad_xp_behind(int device);
+/* The prefetch/KV DMA ring's depth in dwords (0: no queue). */
+extern "C" int64_t rad_xp_depth(int device);
 extern "C" void*   rad_dev_alloc_uncached(int64_t bytes);
 extern "C" void    rad_dev_free_uncached(void* p);
 
@@ -412,6 +414,7 @@ struct DeviceBackend {
     int     (*xp_list)(int device, void* mark, int n, const uint64_t* src, const uint64_t* dst,
                        const uint64_t* bytes, uint32_t* done, uint32_t done_val, unsigned flags);
     int64_t (*xp_behind)(int device);
+    int64_t (*xp_depth)(int device);   /* the ring's dword depth, 0 without a DMA queue */
     void*   (*alloc_uncached)(int64_t bytes);
     void    (*free_uncached)(void* p);
 

@@ -837,8 +837,8 @@ const DeviceBackend g_host = {
     nullptr, nullptr,            /* no device code to register */
     nullptr, nullptr,            /* not integrated graphics; one address space */
     nullptr, nullptr, nullptr,   /* no PCI address, runtime or DMA engine */
-    /* No expert prefetch. */
-    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    /* No expert prefetch (xp_list, xp_behind, xp_depth, ...). */
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
 
     h_stream_gate, h_gate_open, h_gate_room,
     nullptr,                     /* event_dma: no DMA queue */

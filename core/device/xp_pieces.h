@@ -42,5 +42,27 @@ inline int xp_copy_section(int n, const uint64_t* src, const uint64_t* dst, cons
     return 0;
 }
 
+/* One ungated COPY packet's dwords (an xp_copy_section segment): 7. A list also carries a poll,
+ * a fence and the finish word; the batch planner leaves kXpListSlack of those. */
+constexpr int64_t kXpCopyDwords = 7;
+constexpr int64_t kXpListSlack   = 64;
+
+/* How many segments one list may carry for a ring of `ring_dwords`: the ring minus the slack,
+ * one COPY a segment. At least 1 (a single segment is the smallest list there is). */
+inline int64_t xp_seg_max(int64_t ring_dwords) {
+    const int64_t room = ring_dwords - kXpListSlack;
+    return room >= kXpCopyDwords ? room / kXpCopyDwords : 1;
+}
+
+/* The batches a fill of `n_segs` needs at `max_segs` a list (>= 1): the batch count, or 0 when n
+ * is not positive. The caller submits this many bounded lists and waits for each before the next:
+ * a list longer than the ring would block the submitting thread inside the engine's room check
+ * while the engine waits for that list's own arm. */
+inline int64_t xp_batches(int64_t n_segs, int64_t max_segs) {
+    if (n_segs <= 0) return 0;
+    if (max_segs < 1) max_segs = 1;
+    return (n_segs + max_segs - 1) / max_segs;
+}
+
 }  // namespace kvx
 }  // namespace rad

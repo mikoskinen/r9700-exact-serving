@@ -112,6 +112,17 @@ int main() {
         if (cb >= 2 && decode(m2, busy, &rc, &pc, &cc, &mc, &ec) && !same(ra, rc)) ++ctl2;
         ++cases;
     }
+    /* the batch planner (the stage fill's bounded lists): a list of max+1 descriptors is TWO
+     * batches, and the batch arithmetic never leaves the last batch empty */
+    {
+        const int64_t cap = rad::kvx::kXpCopyDwords + rad::kvx::kXpListSlack;   /* one segment's room */
+        const int64_t mx = rad::kvx::xp_seg_max(cap * 4 + 4 * rad::kvx::kXpListSlack);
+        CHECK(mx >= 1, "planner: at least one segment a list (%lld)", (long long)mx);
+        CHECK(rad::kvx::xp_batches((int64_t)mx, mx) == 1, "planner: exactly max fits in one list");
+        CHECK(rad::kvx::xp_batches((int64_t)mx + 1, mx) == 2, "planner: depth+1 needs two lists");
+        CHECK(rad::kvx::xp_batches((int64_t)3 * mx, mx) == 3, "planner: 3*max needs three lists");
+        CHECK(rad::kvx::xp_batches(0, mx) == 0, "planner: none, no list");
+    }
     std::printf("kvx_pieces_test: %d cases, %d checks, %d FAIL; %.2f GB of ranges; controls caught: short piece %d, swapped pieces %d\n",
                 cases, g_checks, g_fail, tot / 1e9, ctl1, ctl2);
     const bool ctl_ok = ctl1 > 0 && ctl2 > 0;

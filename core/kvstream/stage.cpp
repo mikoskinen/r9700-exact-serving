@@ -9,6 +9,7 @@
 #include "kvstream/plan.h"
 #include "runtime/fn4_switch.h"
 #include "runtime/wtab.h"
+#include "device/xp_pieces.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -20,7 +21,7 @@ namespace {
 thread_local int g_last_layer = -1;
 /* What the pass staged, reported at the next pass's start. */
 struct PassStage {
-    uint64_t layers = 0, bytes = 0;
+    uint64_t layers = 0, bytes = 0, batches = 0, descs = 0;
     int64_t  tokens = 0, ctx = 0, live_row = 0;   /* live_row: the history one layer reads */
     int64_t  bound_blocks = 0;                    /* blocks a layer's copy covers, the gaps it joins included */
     int64_t  runs = 0;                            /* ranges a layer's list carries */
@@ -46,6 +47,9 @@ void report_pass() {
              (unsigned long long)g_pass.layers, (double)g_pass.bytes / (1024.0 * 1024.0),
              live / (1024.0 * 1024.0), live > 0.0 ? (double)g_pass.bytes / live : 0.0,
              (long long)g_pass.bound_blocks, (long long)g_pass.runs);
+    RAD_INFO("kv streaming: stage pass DMA: %llu list(s), %llu descriptor(s)%s",
+             (unsigned long long)g_pass.batches, (unsigned long long)g_pass.descs,
+             g_pass.live_row > 0 ? "" : "");
 }
 }  /* namespace */
 
@@ -474,8 +478,86 @@ bool arm_and_submit(Ctx* c, int group, int layer, const StageSrc& s, void* mark)
                  kvt ? "gated on the SDMA-AR busy word a 1-MiB piece" : "not gated");
         kvx_last = (kvx ? 1 : 0) + (kvt ? 2 : 0);
     }
-    if (rad_xp_list(c->device(), mark, (int)s.len.size(), s.src.data(), s.dst.data(), s.len.data(),
-                    word, 0, RAD_XP_NO_YIELD | (kvx ? RAD_XP_ENGINE0 : 0u) | (kvt ? RAD_XP_GATE_AR : 0u)) != RAD_OK)
+    /* BOUNDED BATTLES (07.12 gate C, the 1M DMA jam): a list longer than the ring's room would
+     * block this thread inside the engine's room check while the engine waits for that same
+     * list's arm. Split the fill into lists of xp_seg_max(ring depth) segments, submit them in
+     * order and WAIT for each before the next (its arm was patched on the stream before its list,
+     * so the wait is ordered after the list that writes its word); the last keeps today's pipe
+     * protocol. A single segment larger than the ring, or more batches than the ceiling, fails
+     * the step by name -- never a wait. */
+    static const int64_t kMaxBatches = 4096;
+    const int64_t ring = rad_xp_depth(c->device());
+    const int64_t seg_max = ring > 0 ? kvx::xp_seg_max(ring) : (int64_t)s.len.size();
+    const int64_t nseg = (int64_t)s.len.size();
+    const int64_t batches = kvx::xp_batches(nseg, seg_max);
+    if (nseg > 0 && ring <= 0) return false;
+    for (size_t k = 0; k < s.len.size(); ++k)
+        if ((int64_t)s.len[k] > ring * 4) {
+            rad_step_fail(c, "kv streaming: a stage range is larger than the DMA ring; the fill "
+                             "cannot be issued (the step fails by name, it never waits)");
+            return false;
+        }
+    if (batches > kMaxBatches) {
+        rad_step_fail(c, "kv streaming: the stage fill needs more DMA batches than the ceiling "
+                         "(4096); the step fails by name rather than wait");
+        return false;
+    }
+    if (batches > 1) {
+        static std::atomic<int> said{0};
+        if (!(said.fetch_or(1) & 1))
+            RAD_INFO("kv streaming: the stage fill is split into bounded DMA lists: ring %lld "
+                     "dwords -> %lld segments a list; this fill %lld segments in %lld list(s)",
+                     (long long)ring, (long long)seg_max, (long long)nseg, (long long)batches);
+        g_pass.batches += (uint64_t)batches;
+        g_pass.descs   += (uint64_t)nseg;
+    } else {
+        g_pass.batches += 1;
+        g_pass.descs   += (uint64_t)nseg;
+    }
+    int64_t done = 0;
+    while (done + seg_max < nseg) {
+        const int64_t take = seg_max;
+        RadEvent ev = nullptr;
+        uint32_t* w2 = nullptr;
+        if (rad_event_create_local(&ev) < 0 || rad_event_dma(ev, c->stream(), &w2) < 0 || !w2) {
+            if (ev) rad_event_destroy(ev);
+            return false;
+        }
+        /* the same arm first, on the stream, so the list's poll and this wait are both after it */
+        WtabPatch a2;
+        a2.n = 1;
+        a2.dst[0] = (void**)(void*)w2;
+        a2.val[0] = (void*)(uintptr_t)1;
+        if (wtab_patch(a2, c->stream()) < 0) { rad_event_destroy(ev); return false; }
+        void* mk = nullptr;
+        const int rc_ride = rad_ride(c->stream(), &mk);
+        const int rc = rc_ride == RAD_OK
+            ? rad_xp_list(c->device(), mk, (int)take, s.src.data() + done, s.dst.data() + done,
+                          s.len.data() + done, w2, 0, RAD_XP_NO_YIELD | (kvx ? RAD_XP_ENGINE0 : 0u) | (kvt ? RAD_XP_GATE_AR : 0u))
+            : RAD_E_STATE;
+        if (mk) rad_ride_release(mk, nullptr, 0);
+        if (rc != RAD_OK) { rad_event_destroy(ev); return false; }
+        /* host wait, bounded: 1 (the arm) then 0 (the list's end). The ring must drain before the
+         * next list is written; a batch that does not complete in 20 s fails the step by name. */
+        const auto t0 = std::chrono::steady_clock::now();
+        while (*(volatile uint32_t*)w2 != 1u &&
+               std::chrono::steady_clock::now() - t0 < std::chrono::seconds(20))
+            std::this_thread::yield();
+        while (*(volatile uint32_t*)w2 != 0u &&
+               std::chrono::steady_clock::now() - t0 < std::chrono::seconds(20))
+            std::this_thread::yield();
+        const bool ok = *(volatile uint32_t*)w2 == 0u;
+        rad_event_destroy(ev);
+        if (!ok) {
+            rad_step_fail(c, "kv streaming: a bounded DMA batch of the stage fill did not complete "
+                             "within 20 s; the step fails by name (the fill never waits forever)");
+            return false;
+        }
+        done += take;
+    }
+    /* the tail (and, unsplit, the whole fill) on the pipe's own word: today's protocol */
+    if (rad_xp_list(c->device(), mark, (int)(nseg - done), s.src.data() + done,
+                    s.dst.data() + done, s.len.data() + done, word, 0, RAD_XP_NO_YIELD | (kvx ? RAD_XP_ENGINE0 : 0u) | (kvt ? RAD_XP_GATE_AR : 0u)) != RAD_OK)
         return false;
     g_pipe.inflight = layer;
     g_pipe.group = group;
