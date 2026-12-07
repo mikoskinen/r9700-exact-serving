@@ -21,7 +21,8 @@
   `qwen-base-q4g1kvc3` carries core+libref+libavx in lib/ and the scripts mount them
   (`run-base-q4g1kvc3mirY.sh`, `-3aY.sh`; `gatec-fixed.sh` runs the two fast cells).
 - BRACKET TABLE (one lib ca5dae5a, one kit, mirror fast cell, KVS_CTX 5,592,404):
-  b41c5a13 PASS | 430806f3 PASS | 78d00e08 WEDGE | 84b2ff3c WEDGE | 053f5948 (all fixes) WEDGE.
+  b41c5a13 PASS | 430806f3 PASS | **4f097f07 (6af9bfd8) WEDGE** | 78d00e08 WEDGE | 84b2ff3c WEDGE |
+  053f5948 (all fixes) WEDGE. Midpoint result: the wedge is in {1de8a2af, 70c392ad, 7a6afd4f, e3601863}.
   The AR wedge is `r4dchain_ar_hc_write_wide` (053f5948, 29-set arm) and
   `r4d_ar_twoshot_hcw2_kernel` (84b2ff3c), devices 1-3, `device: nothing has advanced in the 5 s`.
 - CORRECTION (07.12. 17:4x): the fn4-lead was a misattribution -- the PASSING arm c-b41c5a13's own
@@ -37,10 +38,11 @@
   deferred frees (NOMIRROR-gated), 42330eb1's is_final hook (rows mode), 70c392ad/4f097f07 (BLKDBG).
 
 ## IN FLIGHT (07.12. 17:5x)
-Bisect arm 1 (midpoint): core built from /tmp/s5-4f09 (worktree at **4f097f07**) in container b4f09
-(`ninja bin/radiance` -> strip -> `bld-core-qnvme/radiance.stripped`, md5 printed in /tmp/b4f09.out).
-Cell: `bash gatec-bisect.sh <core> <md5> b-4f097f07` (mirror fast cell). PASS -> wedge in
-{798f90de, 42330eb1}; WEDGE -> in {1de8a2af, 70c392ad, 7a6afd4f, e3601863}. Then the next midpoint.
+Bisect arm 1 DONE: core 6af9bfd8 (the worktree at **4f097f07**) WEDGES in the mirror fast cell
+(kfd waits at the join) -> the wedge is in {1de8a2af, 70c392ad, 7a6afd4f, e3601863}. Next midpoint:
+build **7a6afd4f** (worktree /tmp/s5-4f09 can be moved: `git -C ... checkout 7a6afd4f`), then
+`bash gatec-bisect.sh bld-core-qnvme/radiance.stripped <md5> b-7a6afd4f`. PASS -> wedge = e3601863
+(the DMA split; read its mark/event protocol against the AR signalling); WEDGE -> next 70c392ad.
 Prime suspect if the later half: e3601863's mark/event protocol vs the AR kernel's signalling
 (read arm_and_submit's wait order against the AR launch); earlier half: 7a6afd4f, then 70c392ad/1de8a2af.
 
