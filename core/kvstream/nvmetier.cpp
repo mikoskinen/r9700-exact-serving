@@ -185,7 +185,8 @@ int nvmetier_fetch(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t
             s.n_sink = (int64_t)feed->sink.size();
             s.local = feed->local.empty() ? nullptr : feed->local.data();
             s.n_local = (int64_t)feed->local.size();
-            s.local_per_seq = true;   /* the feed already holds cfg.local complete blocks a sequence */
+            s.sink_per_seq  = true;   /* the feed already holds every sequence's sink */
+            s.local_per_seq = true;   /* ...and the last cfg.local complete blocks of every sequence */
         }
         rc = e->tier.hot_step(s, &f, missing);
     } else {

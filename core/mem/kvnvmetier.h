@@ -251,14 +251,16 @@ public:
      * id space are ignored, a repeat is one id. `local` is oldest to newest (the last `cfg.local` are
      * kept); `sel` is a selection that has already run; `next` is the caller's prediction for the
      * step after this one (the previous selection, whose churn is slow) and is only prefetched.
-     * `local_per_seq` is S4's feed: the caller has already taken the last `cfg.local` COMPLETE blocks
-     * of every sequence (one sequence's block table after another), so every id in `local` is
-     * pinned as given -- the tail clamp below would keep only the last sequence's. */
+     * `sink_per_seq` / `local_per_seq` are S4's feed: the caller has already taken every sequence's
+     * sink and the last `cfg.local` COMPLETE blocks of every sequence (one block table after
+     * another), so every id in `sink` / `local` is pinned as given -- the counts' clamps below would
+     * keep only the first / last sequence's. */
     struct HotSet {
         const int32_t* sink = nullptr;  int64_t n_sink = 0;
         const int32_t* local = nullptr; int64_t n_local = 0;
         const int32_t* sel = nullptr;   int64_t n_sel = 0;
         const int32_t* next = nullptr;  int64_t n_next = 0;
+        bool sink_per_seq = false;      /* sink is already every sequence's and fully pinned */
         bool local_per_seq = false;     /* local is already per-sequence and fully pinned */
     };
     int  hot_cfg(const HotCfg& c);    /* arm the policy; KVHotCfg::from_env() is the switch family */

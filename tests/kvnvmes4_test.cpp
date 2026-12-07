@@ -344,6 +344,7 @@ TEST(the_sink_and_local_feed_is_the_block_tables) {
     s.sink = multi.sink.empty() ? nullptr : multi.sink.data();   s.n_sink = (int64_t)multi.sink.size();
     s.local = multi.local.empty() ? nullptr : multi.local.data(); s.n_local = (int64_t)multi.local.size();
     s.sel = sel; s.n_sel = 1;
+    s.sink_per_seq = true;
     s.local_per_seq = true;
     REQUIRE_EQ(f.tier.hot_step(s), RAD_OK);
     CHECK_EQ(f.tier.pinned_rows(), int64_t{7});   /* 10, 20; 13, 14, 22, 23; 30 */

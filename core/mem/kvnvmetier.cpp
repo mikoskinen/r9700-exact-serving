@@ -557,9 +557,10 @@ int KVNvmeTier::hot_step(const HotSet& s, int64_t* fetched, int64_t* missing) {
             hot_ids_.push_back(b);
         }
     };
-    mark(s.sink, s.n_sink, hot_.sink, false);
-    /* S4's block-table feed has already taken the last cfg.local COMPLETE blocks of every sequence,
-     * so its list is pinned whole; a caller that states one sequence's local list gets the tail. */
+    /* S4's block-table feed has already taken every sequence's sink and the last cfg.local COMPLETE
+     * blocks of every sequence, so its lists are pinned whole; a caller that states one list gets
+     * the head (sink) / tail (local) by the configured counts. */
+    mark(s.sink, s.n_sink, s.sink_per_seq ? -1 : hot_.sink, false);
     mark(s.local, s.n_local, s.local_per_seq ? -1 : hot_.local, true);
     mark(s.sel, s.n_sel, -1, false);
 
