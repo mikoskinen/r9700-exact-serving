@@ -17,6 +17,7 @@
 #include "format/radfile.h"
 #include "gen_config.h"
 #include "kvstream/cst.h"
+#include "kvstream/nvmetier.h"
 #include "kvstream/plan.h"
 #include "kvstream/stage.h"
 #include "sample/accept.h"
@@ -2126,6 +2127,46 @@ int Engine::stream_probe_issue(const RadBatch* b) {
             return RAD_E_STATE;
         }
     }
+    /* The NVMe KV tier's fetch driver (RADIANCE_KV_NVME, core/kvstream/nvmetier.h): each streamed
+     * group's ring contents (slot_block) land beside the counters, on the same stream, and the commit
+     * hands them to the group's tier -- the blocks this step's resolve placed become rows, so the
+     * NEXT step reads them from there. Nothing here predicts a selection: the tier only moves bytes
+     * of a selection that has already run, so a step's own reads never depend on it. */
+    if (nvmetier_on()) {
+        int64_t stride = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const RadKVStream* sv = b->kv[i].stream;
+            if (!sv || !sv->slot_block || sv->slots <= 0 || sv->host_layer_stride <= 0) continue;
+            const int64_t w = sv->slots * (sv->host_bytes / sv->host_layer_stride);
+            if (w > stride) stride = w;
+        }
+        if (stride > 0 && (stream_sel_stride_ < stride || stream_sel_n_ < n)) {
+            if (stream_sel_p_) rad_dev_free(stream_sel_p_, RAD_MEM_HOST_PINNED);
+            stream_sel_n_ = 0;
+            stream_sel_stride_ = 0;
+            stream_sel_p_ = static_cast<int32_t*>(
+                rad_dev_alloc((int64_t)n * stride * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED));
+            if (!stream_sel_p_) {
+                RAD_ERR("kv streaming: no pinned host memory for the NVMe tier's fetch driver");
+                return RAD_E_NOMEM;
+            }
+            std::memset(stream_sel_p_, 0, n * (size_t)stride * sizeof(int32_t));
+            stream_sel_n_ = n;
+            stream_sel_stride_ = stride;
+        }
+        if (stream_sel_stride_ > 0) {
+            for (size_t i = 0; i < n && i < stream_sel_n_; ++i) {
+                const RadKVStream* sv = b->kv[i].stream;
+                if (!sv || !sv->slot_block || sv->slots <= 0 || sv->host_layer_stride <= 0) continue;
+                const int64_t w = sv->slots * (sv->host_bytes / sv->host_layer_stride);
+                if (rad_memcpy_async(stream_sel_p_ + i * stream_sel_stride_, sv->slot_block, w * 4, st) < 0) {
+                    RAD_ERR("kv streaming: the ring's contents could not be copied to the host: %s",
+                            rad_dev_last_error());
+                    return RAD_E_STATE;
+                }
+            }
+        }
+    }
     return RAD_OK;
 }
 
@@ -2177,6 +2218,25 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
             RAD_ERR("%s", overflow_why.c_str());
         }
         stream_prev_[i] = r;
+        /* The tier's fetch driver, S2's read path (RADIANCE_KV_NVME, core/kvstream/nvmetier.h): the
+         * blocks the ring holds get a row now. A payload the store refuses marks its block bad and
+         * logs it by name; the block never gets a row, so no step can read it from one. */
+        if (nvmetier_on() && sv->slot_block && stream_sel_stride_ > 0 && (int64_t)i < (int64_t)stream_sel_n_) {
+            const int64_t w = sv->host_layer_stride > 0
+                                  ? sv->slots * (sv->host_bytes / sv->host_layer_stride) : 0;
+            if (w > 0 && w <= stream_sel_stride_) {
+                int64_t f = 0;
+                /* A refused payload is logged by name inside nvmetier_fetch, and the block is left
+                 * with no row, so no launch can read it from one. */
+                (void)nvmetier_fetch(sv, stream_sel_p_ + i * stream_sel_stride_, w, &f);
+                stream_tier_fetched_ += f;
+            }
+        }
+    }
+    if (stream_tier_fetched_ > 0 && (request_end || prefill_done)) {
+        RAD_INFO("nvme kv tier: %lld block(s) fetched into host rows since the last report; %s",
+                 (long long)stream_tier_fetched_, rad::nvmetier_report().c_str());
+        stream_tier_fetched_ = 0;
     }
     if (overflowed) {
         (void)lsched().fail_prefilling(overflow_why.c_str());

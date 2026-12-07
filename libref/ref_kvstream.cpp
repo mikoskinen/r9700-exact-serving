@@ -117,8 +117,15 @@ int64_t row_bytes(const RadTensor* t, int64_t* dense) {
 
 }  /* namespace */
 
-int ref_kv_resolve(const RadArgs* a, RadStream) {
-    if (!have(a, 8)) return RAD_E_INVAL;
+/* The body of both forms (docs/OPS.md "kv_resolve"; the tier's form is the same call with a row cache
+ * as the copy's source, design 1206 S2): `rowmap` is an i32 [blocks] map of block -> row and `plane`
+ * this layer's rows ([rows][block_bytes]); a launch without them passes null and copies from the host
+ * mirror, which is what a block's row holds anyway (the tier fills a row from the store's CRC-checked
+ * extent or from the mirror itself). One index, no other difference: the epoch, the claims, the
+ * canonical miss order, the CLOCK, the maps, the counters and the rewritten selection are shared. */
+static int ref_kv_resolve_impl(const RadArgs* a, const int32_t* rowmap, const uint8_t* plane,
+                               int64_t rows, int want) {
+    if (!have(a, want)) return RAD_E_INVAL;
     const RadTensor *sel = &a->t[0], *nsel = &a->t[1], *res = &a->t[2], *sblk = &a->t[3];
     const RadTensor *sst = &a->t[4], *ctl = &a->t[5], *host = &a->t[6], *pool = &a->t[7];
     const int64_t M = p_int(a, "M", 0), blocks = p_int(a, "blocks", 0);
@@ -272,7 +279,10 @@ int ref_kv_resolve(const RadArgs* a, RadStream) {
     uint8_t* const pb = (uint8_t*)pool->data;
     for (int64_t k = 0; k < placed; ++k) {
         const int32_t b = miss[(size_t)k];
-        std::memcpy(pb + (int64_t)R[b] * bbytes, hb + (int64_t)b * bbytes, (size_t)bbytes);
+        const int32_t r = rowmap ? rowmap[b] : -1;
+        const uint8_t* const src = (r >= 0 && (int64_t)r < rows) ? plane + (int64_t)r * bbytes
+                                                                 : hb + (int64_t)b * bbytes;
+        std::memcpy(pb + (int64_t)R[b] * bbytes, src, (size_t)bbytes);
     }
 
     /* ---- 7. the rewrite: every valid entry becomes the slot holding its block ---- */
@@ -303,4 +313,26 @@ int ref_kv_resolve(const RadArgs* a, RadStream) {
     ctr[1] += (uint64_t)lookups;
     ctr[2] += 1u;
     return RAD_OK;
+}
+
+int ref_kv_resolve(const RadArgs* a, RadStream) {
+    return ref_kv_resolve_impl(a, nullptr, nullptr, 0, 8);
+}
+
+int ref_kv_resolve_rows(const RadArgs* a, RadStream) {
+    if (!have(a, 10)) return RAD_E_INVAL;
+    /* Operands 8 and 9 are the tier's: this layer's rows (a byte plane, one row a block) and the i32
+     * block -> row map over the whole id space. */
+    const RadTensor* plane = &a->t[8];
+    const RadTensor* map   = &a->t[9];
+    const int64_t bbytes = p_int(a, "block_bytes", 0), blocks = p_int(a, "blocks", 0);
+    if (bbytes <= 0 || blocks <= 0) return RAD_E_SHAPE;
+    if (map->dtype != RAD_I32 || numel(map) < blocks || map->stride[0] != 1) return RAD_E_SHAPE;
+    int64_t hdense = 0;
+    if (plane->rank < 2 || row_bytes(plane, &hdense) != bbytes ||
+        hdense * rad_dtype_bytes(plane->dtype, 1) != bbytes)
+        return RAD_E_STRIDE;
+    if (plane->shape[0] <= 0) return RAD_E_SHAPE;
+    return ref_kv_resolve_impl(a, (const int32_t*)map->data, (const uint8_t*)plane->data,
+                               plane->shape[0], 10);
 }

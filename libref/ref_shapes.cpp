@@ -2211,6 +2211,31 @@ int ref_kv_resolve_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
     return o.finish("kv_resolve", operand, out);
 }
 
+/* The NVMe KV tier's form (design 1206 S2): kv_resolve's operands, then the layer's row plane (one
+ * row a block, as the mirror is) and the i32 block -> row map over the id space. The plane is sized
+ * at `blocks` rows -- the most a tier could hold, since the op's parameters do not carry the start's
+ * geometry -- and the map starts with every block absent (-1), so a cold run resolves from the
+ * mirror, which is what a row holds anyway. */
+int ref_kv_resolve_rows_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0), blocks = gi(p, n_p, "blocks", 0);
+    const int64_t slots = gi(p, n_p, "slots", 0), pitch = gi(p, n_p, "sel_pitch", 0);
+    const int64_t bbytes = gi(p, n_p, "block_bytes", 0), rows = blocks;
+    if (M <= 0 || blocks <= 0 || slots <= 0 || pitch <= 0 || bbytes <= 0 || rows <= 0)
+        return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.t_idx({ M, pitch }, blocks, -1, 0);         /* sel -- one block id an entry */
+    o.t_idx({ M }, pitch + 1, -1, 0);             /* nsel -- 0 .. sel_pitch */
+    o.t_idx({ blocks }, slots, -1, 0);            /* res -- every block resident, no -2 */
+    o.t_idx({ slots }, blocks, -1, 0);            /* slot_block -- the reverse map */
+    o.t_idx({ slots, 2 }, 2, 0, 0);               /* slot_state -- cold: epoch 0, no reference */
+    o.t_idx({ 16 }, 2, 0, 0);                     /* ctl -- cold: epoch 0, hand 0 */
+    o.t((uint32_t)RAD_U8, { blocks, bbytes });    /* host -- the layer's mirror, a block a row */
+    o.t((uint32_t)RAD_U8, { slots, bbytes });     /* kv_cache -- the layer's ring, a block a row */
+    o.t((uint32_t)RAD_U8, { rows, bbytes });      /* plane -- the tier's rows, a block (a row) each */
+    o.t_idx({ blocks }, rows - 1, -1, 0);         /* host_row -- block -> row, -1 absent */
+    return o.finish("kv_resolve_rows", operand, out);
+}
+
 /* `delta` is described as the whole [T, 2 * taps * NG] coefficient projection, of which the op
  * reads the first taps * NG columns at the row pitch: the form the architecture issues, and the
  * pitch libr4d requires. */

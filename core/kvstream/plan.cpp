@@ -97,7 +97,9 @@ KVStreamOps kvstream_ops(const Program& prog, const KVGroupInfo* group) {
         /* A declaration with no kernel issues nothing (a packed cache layout has no streamed store
          * row); counting it would stream a group whose mirror is never written. */
         if (!resolved(op)) continue;
-        const bool is_resolve = op.op == "kv_resolve";
+        /* The NVMe KV tier's form (design 1206 S2) is a resolve launch with a row cache: it states
+         * the same block_bytes / sel_pitch and needs the same ring. */
+        const bool is_resolve = op.op == "kv_resolve" || op.op == "kv_resolve_rows";
         const bool is_store   = op.op == "kv_store_streamed" ||
                                 op.op == "qk_norm_rope_gate_kv_store_streamed";
         if (!is_resolve && !is_store) continue;

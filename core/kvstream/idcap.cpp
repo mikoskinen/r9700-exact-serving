@@ -59,7 +59,7 @@ const char* kvstream_idcap_check(const Program& prog, const KVManager& kv, int32
     const int64_t lbb = p->layer_bytes_per_block();
     for (const OpInfo& o : prog.ops) {
         if (why) break;
-        if (o.op != "kv_resolve") continue;
+        if (o.op != "kv_resolve" && o.op != "kv_resolve_rows") continue;   /* S2: the tier's form too */
         long long stated = 0, blocks = 0;
         if (!o.base.get_i("block_bytes", &stated) || stated != lbb) continue;   /* another group's resolve */
         bool resolved = false;

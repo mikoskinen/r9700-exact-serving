@@ -10225,12 +10225,18 @@ enum { kKvNob = 0xEE };
 struct KVF {
     const int64_t M, blocks, slots, pitch, bbytes;
     T sel, nsel, res, sblk, sst, ctl, host, pool;
+    /* The NVMe KV tier's form (design 1206 S2): a row a block, and the i32 block -> row map. A
+     * fixture that never calls call_rows() leaves the map at -1, which is the mirror's source. */
+    T plane, rowmap;
 
     KVF(int64_t M_, int64_t blocks_, int64_t slots_, int64_t pitch_, int64_t bbytes_)
         : M(M_), blocks(blocks_), slots(slots_), pitch(pitch_), bbytes(bbytes_),
           sel(RAD_I32, {M, pitch}), nsel(RAD_I32, {M}), res(RAD_I32, {blocks_}),
           sblk(RAD_I32, {slots_}), sst(RAD_I32, {slots_, 2}), ctl(RAD_I32, {16}),
-          host(RAD_U8, {blocks_, bbytes_}), pool(RAD_U8, {slots_, bbytes_}) {}
+          host(RAD_U8, {blocks_, bbytes_}), pool(RAD_U8, {slots_, bbytes_}),
+          plane(RAD_U8, {blocks_, bbytes_}), rowmap(RAD_I32, {blocks_}) {
+        for (int64_t b = 0; b < blocks; ++b) st_int(rowmap.t.dtype, rowmap.t.data, b, -1);
+    }
 
     void fill_host() {
         for (int64_t b = 0; b < blocks; ++b)
@@ -10251,6 +10257,21 @@ struct KVF {
             .i("block_bytes", bbytes);
         return run("kv_resolve", a);
     }
+    /* The tier's form: the same operands, then the layer's rows and the block -> row map. */
+    int call_rows() {
+        A a; a.t(sel).t(nsel).t(res).t(sblk).t(sst).t(ctl).t(host).t(pool).t(plane).t(rowmap)
+            .i("M", M).i("blocks", blocks).i("slots", slots).i("sel_pitch", pitch)
+            .i("block_bytes", bbytes);
+        return run("kv_resolve_rows", a);
+    }
+    /* Row `r` holds block `blk`'s bytes, exactly as the mirror has them (the bytes a fetch scatters),
+     * and the map names it. `from` picks which block's bytes to copy, so a control can put another
+     * block's bytes in the row. */
+    void put_row(int64_t r, int64_t blk, int64_t from = -1) {
+        const int64_t src = from >= 0 ? from : blk;
+        std::memcpy(plane.mem.data() + r * bbytes, host.mem.data() + src * bbytes, (size_t)bbytes);
+        st_int(rowmap.t.dtype, rowmap.t.data, blk, r);
+    }
     int64_t slot(int64_t s, int64_t i) const { return pool.mem[(size_t)(s * bbytes + i)]; }
 };
 
@@ -10267,6 +10288,50 @@ struct KVF {
         for (size_t i_ = 0; i_ < want_.size(); ++i_) CHECK_EQ((T).iat((int64_t)i_), want_[i_]);   \
     } while (0)
 }  /* namespace */
+
+/* The tier's form (design 1206 S2, op kv_resolve_rows) is the same launch, rule A at the seam: the
+ * same fixture resolved as today and the same one resolved through the row cache -- every selected
+ * block resident in a row that holds exactly the mirror's bytes -- leaves the ring, both maps, ctl
+ * and the rewritten selection identical, byte for byte. The control then puts ANOTHER block's bytes
+ * in block 6's row: the ring must change, so the comparison has teeth. */
+TEST(kv_resolve_rows_serves_the_mirrors_bytes_and_leaves_the_same_state) {
+    KVF a(2, 8, 4, 4, 8), b(2, 8, 4, 4, 8), c(2, 8, 4, 4, 8);
+    for (KVF* f : { &a, &b, &c }) {
+        f->fill_host();
+        f->put(0, 2); f->put(3, 5); f->clear_slot(1); f->clear_slot(2);
+        f->res.n({ -1, -1, 0, -1, -1, 3, -1, -1 });
+        f->sblk.n({ 2, -1, -1, 5 });
+        f->sst.n({ 0, 1, 0, 0, 0, 0, 0, 0 });
+        f->ctl.n({ 0, 0, 0, 0 });
+        f->sel.n({ 2, 5, 6, -1, 2, 4, -1, -1 });
+        f->nsel.n({ 3, 2 });
+    }
+    /* B and C hold every selection block's bytes in a row of its own (block -> its own row). */
+    for (KVF* f : { &b, &c }) {
+        f->put_row(2, 2); f->put_row(5, 5);
+        f->put_row(6, 6);
+        f->put_row(4, 4);
+    }
+    /* The control's row 6 holds block 5's bytes: nothing is allowed to make that the same call. */
+    c.put_row(6, 6, /*from=*/5);
+
+    REQUIRE_EQ(a.call(), RAD_OK);
+    REQUIRE_EQ(b.call_rows(), RAD_OK);
+    /* Identical state. */
+    CHECK_EQ(std::memcmp(a.res.mem.data(), b.res.mem.data(), a.res.mem.size()), 0);
+    CHECK_EQ(std::memcmp(a.sblk.mem.data(), b.sblk.mem.data(), a.sblk.mem.size()), 0);
+    CHECK_EQ(std::memcmp(a.sst.mem.data(), b.sst.mem.data(), a.sst.mem.size()), 0);
+    CHECK_EQ(std::memcmp(a.ctl.mem.data(), b.ctl.mem.data(), a.ctl.mem.size()), 0);
+    CHECK_EQ(std::memcmp(a.sel.mem.data(), b.sel.mem.data(), a.sel.mem.size()), 0);
+    CHECK_EQ(std::memcmp(a.pool.mem.data(), b.pool.mem.data(), a.pool.mem.size()), 0);
+    CHECK_SLOT_HOLDS(b, 1, 4);
+    CHECK_SLOT_HOLDS(b, 2, 6);
+    /* The control: the same maps and slots, and the ring's copy of block 6 is block 5's bytes. */
+    REQUIRE_EQ(c.call_rows(), RAD_OK);
+    CHECK(c.res.mem == b.res.mem && c.sblk.mem == b.sblk.mem && c.sel.mem == b.sel.mem);
+    CHECK(std::memcmp(c.pool.mem.data() + 2 * c.bbytes, a.pool.mem.data() + 2 * c.bbytes,
+                      (size_t)c.bbytes) != 0);
+}
 
 /* Blocks 2 and 5 are resident; the selection names them (hits), then 6 and 4 (misses). The epoch
  * reaches the hit slots, the two misses are claimed once each and placed in ascending block order

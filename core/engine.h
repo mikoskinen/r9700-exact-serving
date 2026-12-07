@@ -727,6 +727,14 @@ private:
     /* Pinned landing area for the copies: [n_kv_groups][16] i32, grown on first use. */
     int32_t*                stream_ctl_p_ = nullptr;
     size_t                  stream_ctl_n_ = 0;
+    /* The NVMe KV tier's fetch driver (RADIANCE_KV_NVME=1, core/kvstream/nvmetier.h): each streamed
+     * group's ring contents (slot_block: `slots` x layers i32) land in pinned memory with the
+     * counters, and the commit hands them to the group's tier, which makes those blocks resident in
+     * host rows. The next step's resolve then reads them from a row; nothing here predicts a
+     * selection, so no byte a step reads depends on this. [n_kv_groups][stream_sel_stride_] i32. */
+    int32_t*                stream_sel_p_ = nullptr;
+    int64_t                 stream_sel_stride_ = 0;   /* i32 a group in stream_sel_p_ */
+    int64_t                 stream_tier_fetched_ = 0; /* rows the tier filled since the last report */
     int  stream_probe_issue(const RadBatch* b);
     int  stream_probe_take(const RadBatch* b, bool prefill_done, bool request_end);
     void stream_report(const char* when, const StreamRead& r, const StreamRead& prev);

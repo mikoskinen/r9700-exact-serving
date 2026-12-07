@@ -721,6 +721,9 @@ int r4d_rad_qsa_select_part (const RadArgs*, RadStream);
 int r4d_rad_qsa_select_merge(const RadArgs*, RadStream);
 int r4d_rad_kv_resolve      (const RadArgs*, RadStream);
 int64_t r4d_rad_kv_resolve_scratch(const RadArgs*);
+/* The NVMe KV tier's form (design 1206 S2): a missed block read from its host row (r4d_rows.cpp's
+ * kv_resolve_rows schema), the same placement and maps. */
+int r4d_rad_kv_resolve_rows (const RadArgs*, RadStream);
 int r4d_rad_kv_store_streamed(const RadArgs*, RadStream);
 int r4d_rad_qsa_tail_store  (const RadArgs*, RadStream);
 int r4d_rad_qsa_work        (const RadArgs*, RadStream);

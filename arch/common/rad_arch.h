@@ -1223,6 +1223,89 @@ inline void kv_stage_next(RadCtx* c, rad_kvgroup group, int layer) {
     (void)rad_kv_stage_next(c, group, layer);
 }
 
+/* ============================================================== the NVMe KV tier (design 1206 S2)
+ *
+ * RADIANCE_KV_NVME=1 puts a streamed group's KV blocks on NVMe with a cache of block ROWS in pinned
+ * host memory (core/mem/kvnvmetier.h, core/kvstream/nvmetier.h). The resolve is the one place the
+ * sparse path names a block's bytes, so the tier reaches the engine here, as a SECOND FORM of the
+ * same op: `kv_resolve_rows` is `kv_resolve` word for word -- the same epoch, the same claims, the
+ * same canonical miss order, the same CLOCK, the same maps and counters -- except that a missed
+ * block is copied from its ROW when the group has one and from the host mirror when it has none.
+ *
+ * One index is the whole difference. `host_row` is an i32 [blocks] map (row, or -1) and `plane` is
+ * the layer's rows ([rows][block_bytes], layer-major by rows, core/mem/kvnvmetier.h), so the copy's
+ * source is
+ *
+ *     row_map[b] >= 0  ?  plane + row_map[b] * block_bytes  :  host + b * block_bytes
+ *
+ * -- today's expression, and today's bytes: the row holds the bytes the mirror held, because the
+ * tier fills it from the store's extent (CRC-32C checked on every read) or from the mirror itself.
+ * No stride changes, no new pitch, no placement difference, so rule A holds by construction: the
+ * same selection reaches the same ring slot with the same bytes (docs/OPS.md "kv_resolve", and bks.h's
+ * argument for slots, which is the same one). With the switch off the old op is declared and issued,
+ * byte for byte; the old starts keep the old op.
+ *
+ * The hooks are weak: a core without core/kvstream/nvmetier.cpp answers off and nothing changes. */
+extern "C" int            rad_kv_nvme_on(void) __attribute__((weak));
+extern "C" const int32_t* rad_kv_nvme_rows(const void* st, long long layer, long long* rows,
+                                           const void** plane) __attribute__((weak));
+/* Read once: the resolve's form is fixed at declare, so it must not change under a live program. */
+inline bool kv_resolve_rows_on() {
+    static const bool on = rad_kv_nvme_on != nullptr && rad_kv_nvme_on() == 1;
+    return on;
+}
+/* Whether the declare armed the rows form for this program: the issue follows the declare, so the two
+ * can never disagree about which op a launch belongs to. */
+inline bool& kv_resolve_rows_armed() {
+    static bool armed = false;
+    return armed;
+}
+/* The layer's row map and row plane for a group (`st` is its RadKVStream); null when the tier is off
+ * or a group it cannot describe. `rows` is the row count (the plane's extent). */
+inline const int32_t* kv_resolve_rows_view(const RadKVStream* st, int64_t layer, int64_t* rows,
+                                           const uint8_t** plane) {
+    if (rows) *rows = 0;
+    if (plane) *plane = nullptr;
+    if (!kv_resolve_rows_on() || !rad_kv_nvme_rows || !st) return nullptr;
+    const void* pl = nullptr;
+    long long n = 0;
+    const int32_t* m = rad_kv_nvme_rows((const void*)st, (long long)layer, &n, &pl);
+    if (rows) *rows = n;
+    if (plane) *plane = (const uint8_t*)pl;
+    return m;
+}
+
+/* The `kv_resolve_rows` a streamed group's block declares under the switch: today's declaration with
+ * the tier's name. A start without the switch keeps `kv_resolve`. */
+inline rad_op kv_resolve_rows_declare(RadBuilder* b, const Geom& g, rad_kvgroup kv, rad_buf sel,
+                                      rad_buf nsel, int64_t sel_pitch) {
+    if (!rad_op_declared(b, "kv_resolve_rows") || !sel || !nsel || sel_pitch <= 0) return 0;
+    const int64_t bs     = rad_kv_block_size(b, kv);
+    const int64_t bbytes = rad_kv_layer_bytes(b, kv);
+    int64_t blocks = bs > 0 ? g.max_seqs * ((g.max_ctx + bs - 1) / bs) : 0;
+    if (bs > 0) {
+        static const int64_t kvs_ctx = [] { const char* e = std::getenv("RADIANCE_FN4_KVS_CTX");
+                                            const long long t = e && *e ? std::atoll(e) : 0; return t > 0 ? (int64_t)t : (int64_t)0; }();
+        const int64_t one = (g.max_ctx + bs - 1) / bs;
+        if (kvs_ctx > 0) { int64_t c = (kvs_ctx + bs - 1) / bs; if (c < one) c = one; if (c < blocks) blocks = c; }
+    }
+    if (bs <= 0 || bbytes <= 0 || blocks <= 0) return 0;
+    const int64_t ring  = g.kv_resident > 0 ? (g.kv_resident + bs - 1) / bs : 0;
+    const int64_t step  = g.max_seqs * (1 + (g.max_spec > 0 ? g.max_spec : 0)) * sel_pitch;
+    const int64_t want  = ring > 0 && step > ring ? step : ring;
+    const int64_t slots = want > 0 && want < blocks ? want : blocks;
+    const rad_op op = RAD_OP(b, "kv_resolve_rows",
+                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("blocks", blocks),
+                                        RAD_INT("slots", slots), RAD_INT("sel_pitch", sel_pitch),
+                                        RAD_INT("block_bytes", bbytes)),
+                             RAD_NOWEIGHTS);
+    if (!op) return 0;
+    const rad_buf rd[2] = { sel, nsel };
+    rad_op_reads(b, op, rd, 2);
+    rad_op_writes(b, op, &sel, 1);
+    return op;
+}
+
 /* The `kv_resolve` a streamed group's block declares. None of its geometry is free:
  *
  *   blocks      the block-id space a selection can name: max_seqs sequences of the context;
@@ -1240,6 +1323,17 @@ inline void kv_stage_next(RadCtx* c, rad_kvgroup group, int layer) {
  * nothing to address. */
 inline rad_op kv_resolve_declare(RadBuilder* b, const Geom& g, rad_kvgroup kv, rad_buf sel,
                                  rad_buf nsel, int64_t sel_pitch) {
+    /* Under the tier's switch the group resolves through the rows form instead (this file's
+     * "the NVMe KV tier"): the SAME placement with one index between the copy and its source. The
+     * arm is recorded so the issue picks the form the declare made, never a different one. */
+    if (kv_resolve_rows_on()) {
+        const rad_op rows_op = kv_resolve_rows_declare(b, g, kv, sel, nsel, sel_pitch);
+        if (rows_op) { kv_resolve_rows_armed() = true; return rows_op; }
+        static std::atomic<int> said{0};
+        if (!(said.fetch_or(1) & 1))
+            std::fprintf(stderr, "radiance: nvme kv tier: RADIANCE_KV_NVME=1 but this plugin has no "
+                                 "kv_resolve_rows: the group resolves as today (the mirror)\n");
+    }
     if (!rad_op_declared(b, "kv_resolve") || !sel || !nsel || sel_pitch <= 0) return 0;
     const int64_t bs     = rad_kv_block_size(b, kv);
     const int64_t bbytes = rad_kv_layer_bytes(b, kv);
@@ -1378,6 +1472,24 @@ inline void kv_resolve_issue(RadCtx* c, rad_op op, const KVStreamLayer& L, RadOp
             std::fprintf(stderr, "radiance: kv_resolve: lever K3B: layer index %lld outside the group's %lld occupancy words -- that "
                                  "layer resolves as without the lever\n", (long long)L.li, (long long)L.layers);
         }
+    }
+    /* The tier's form (this file's "the NVMe KV tier"), when the declare armed it: today's operands
+     * plus the layer's row map and its rows. */
+    if (kv_resolve_rows_armed()) {
+        int64_t n_rows = 0;
+        const uint8_t* plane = nullptr;
+        const int32_t* rowmap = kv_resolve_rows_view(L.st, L.li, &n_rows, &plane);
+        if (!rowmap || !plane || n_rows <= 0) {
+            (void)rad_step_fail(c, "nvme kv tier: RADIANCE_KV_NVME=1 and this streamed group has no "
+                                   "rows (its store did not open): the step cannot read its KV blocks");
+            return;
+        }
+        RAD_ISSUE_N(c, op, rows, sel, nsel, praw(L.res, RAD_I32, L.blocks),
+                    praw(L.slot_block, RAD_I32, L.slots), praw2(L.slot_state, RAD_I32, L.slots, 2),
+                    praw(L.st->ctl, RAD_I32, ctl_n), praw2(L.host, RAD_U8, L.blocks, L.bbytes),
+                    ring ? kv_cache_ring(group, layer) : kv_cache(group, layer),
+                    praw2(plane, RAD_U8, n_rows, L.bbytes), praw(rowmap, RAD_I32, L.blocks));
+        return;
     }
     RAD_ISSUE_N(c, op, rows, sel, nsel, praw(L.res, RAD_I32, L.blocks),
                 praw(L.slot_block, RAD_I32, L.slots), praw2(L.slot_state, RAD_I32, L.slots, 2),

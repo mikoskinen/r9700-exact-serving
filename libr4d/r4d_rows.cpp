@@ -1678,6 +1678,24 @@ static const RadOperandSpec oKvResolve[] = {
     { "kv_cache",   RAD_OPD_INOUT, 0 },
 };
 
+/* `kv_resolve_rows` (design 1206 S2, core/mem/kvnvmetier.h): `kv_resolve`'s operands and parameters,
+ * with the NVMe KV tier's cache: `plane` is this layer's rows ([rows][block_bytes], a block to a row,
+ * dense) and `host_row` an i32 [blocks] map of block -> row, -1 for a block with none. A missed block
+ * is copied from its row, or from `host` when the map names none -- the same bytes, the same
+ * placement, the same maps and counters. */
+static const RadOperandSpec oKvResolveRows[] = {
+    { "sel",        RAD_OPD_INOUT, 0 },
+    { "nsel",       RAD_OPD_IN,    0 },
+    { "res",        RAD_OPD_INOUT, 0 },
+    { "slot_block", RAD_OPD_INOUT, 0 },
+    { "slot_state", RAD_OPD_INOUT, 0 },
+    { "ctl",        RAD_OPD_INOUT, 0 },
+    { "host",       RAD_OPD_IN,    0 },
+    { "kv_cache",   RAD_OPD_INOUT, 0 },
+    { "plane",      RAD_OPD_IN,    0 },
+    { "host_row",   RAD_OPD_IN,    0 },
+};
+
 /* `qsa_score`, a new op whose schema this plugin fixes: the indexer's score of each compressed
  * block of key history for one query.
  *
@@ -4241,6 +4259,13 @@ static const RadOpSchema kSchemas[] = {
            "blocks, never a fabricated slot, so the caller must refuse the step. The maps, the "
            "epoch, the hand and the heat counters keep state across launches, so the row is not "
            "concurrent; the miss list is the row's scratch (2 * slots i32), not an operand."),
+    SCHEMA("kv_resolve_rows", pKvResolve, oKvResolveRows,
+           "kv_resolve with the NVMe KV tier's row cache as the copy's source: a missed block's bytes "
+           "come from its ROW (plane, [rows][block_bytes], block to a row) when host_row names one and "
+           "from the host mirror when it does not. The placement, the epoch, the maps, the counters "
+           "and the rewritten selection are kv_resolve's, launch for launch; only the copy's source "
+           "index differs, and a row holds the bytes the mirror held (the tier fills it from the "
+           "store's CRC-checked extent or from the mirror)."),
     SCHEMA("qsa_score", pQsaScore, oQsaScore,
            "score[m][b] = (sum over heads of relu(q[m][h] . bk[bt[m][b]])) / sqrt(n). THE RELU IS "
            "PER (BLOCK, HEAD) AND THE SUM IS OVER HEADS, in that order -- four independent votes, "
@@ -10208,6 +10233,19 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cKvResolve), NOTUNE,
   nullptr, nullptr, r4d_rad_kv_resolve, r4d_rad_kv_resolve_scratch, nullptr, nullptr,
+  r4d_shape_kv_resolve },
+/* The tier's form of the same launch (design 1206 S2): identical placement, with a missed block's
+ * bytes read from its row when the row map names one. A start without RADIANCE_KV_NVME keeps
+ * kv_resolve_i32 and this row is never selected. */
+{ "kv_resolve_rows_i32", "kv_resolve_rows", "attn",
+  "kv_resolve with the NVMe KV tier's host rows as the copy's source",
+  "as kv_resolve: any block count, ring depth and block byte extent; the row plane is one row a "
+  "block of the layer and the row map the id space's",
+  "i32 selection and residency maps, u8 host mirror and row plane, the group's KV cache; the "
+  "selection and both maps are rewritten in place, exactly as kv_resolve's",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cKvResolve), NOTUNE,
+  nullptr, nullptr, r4d_rad_kv_resolve_rows, r4d_rad_kv_resolve_scratch, nullptr, nullptr,
   r4d_shape_kv_resolve },
 
 /* The indexer's score. One workgroup per query, one wave per block: a lane owns n/32 consecutive

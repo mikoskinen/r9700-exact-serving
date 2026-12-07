@@ -704,7 +704,8 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
      * contexts, at most RADIANCE_FN4_KVS_CTX's blocks), the core carves the lifted id space, so the declaration of the group
      * whose layer block bytes it states takes the carve's value before it resolves (the start checks every resolve:
      * kvstream_idcap_check). Unset or not engaged: nothing changes. */
-    if (kvstream_idcap() && std::strcmp(opname, "kv_resolve") == 0) {
+    if (kvstream_idcap() && (std::strcmp(opname, "kv_resolve") == 0 ||
+                             std::strcmp(opname, "kv_resolve_rows") == 0)) {
         long long blocks = 0, lbb = 0;
         if (base.get_i("blocks", &blocks) && base.get_i("block_bytes", &lbb)) {
             const int64_t v = kvstream_idcap_decl_blocks(prog_.kv_groups, (int64_t)blocks, (int64_t)lbb, prog_.ctx.max_ctx,

@@ -16,6 +16,8 @@ static const char* const kStreamOnlyOps[] = {
     "kv_store_streamed",
     "qk_norm_rope_gate_kv_store_streamed",
     "kv_resolve",
+    /* the NVMe KV tier's form of the same op (design 1206 S2) */
+    "kv_resolve_rows",
 };
 
 bool kvstream_op_gated(const RadBuildCtx& ctx, const char* op) {
