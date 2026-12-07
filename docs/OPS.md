@@ -3500,6 +3500,22 @@ One call:
 - **The caller brings the state up**: `res` and `slot_block` filled with `-1`, `slot_state` and `ctl`
   zeroed (lever K3B: the occupancy words too, at every reset of the maps). There is no reset op.
 
+### `kv_resolve_rows`
+
+`kv_resolve` with the NVMe KV tier's row cache as the copy's source (design/NVME-KV-DESIGN-1206.md §2,
+stage S2; `RADIANCE_KV_NVME=1`). The same parameters and the same first eight operands, plus:
+
+- **`plane`** -- bytes `[rows, block_bytes]`, in: this layer's rows, one row a block, laid out as the
+  mirror is (row r at `plane + r * block_bytes`; core/mem/kvnvmetier.h).
+- **`host_row`** -- `i32 [blocks]`, in: block -> row, or `-1` for a block with none.
+
+Only step 6 differs: a missed block is copied from `plane + host_row[b] * block_bytes` when
+`host_row[b] >= 0`, and from `host + b * block_bytes` otherwise -- the mirror, today's source. The
+epoch, the claims, the ascending miss order, the CLOCK, both maps, `ctl` and the rewritten selection
+are `kv_resolve`'s, launch for launch, so a row and the mirror give the same bytes and the tier
+changes no output. A row is filled from the store's extent (the payload's CRC-32C is checked on every
+read, so a torn or foreign extent reads absent) or from the mirror, so it holds the bytes written.
+
 ### `qsa_tail_store`
 
 Parks the raw index keys of the tokens that have not completed a block yet:

@@ -631,6 +631,13 @@ static const RadParamSpec pKvResolve[] = { P_INT("M"), P_INT("blocks"), P_INT("s
 static const RadOperandSpec oKvResolve[] = { INOUT("sel"), OPD("nsel"), INOUT("res"),
                                              INOUT("slot_block"), INOUT("slot_state"),
                                              INOUT("ctl"), OPD("host"), INOUT("kv_cache") };
+/* The NVMe KV tier's form of the same op (design 1206 S2, ref_kvstream.cpp): kv_resolve's operands
+ * and parameters, plus the layer's row plane (one row a block, as `host` is) and the i32
+ * block -> row map the copy's source is read through. */
+static const RadOperandSpec oKvResolveRows[] = { INOUT("sel"), OPD("nsel"), INOUT("res"),
+                                                 INOUT("slot_block"), INOUT("slot_state"),
+                                                 INOUT("ctl"), OPD("host"), INOUT("kv_cache"),
+                                                 OPD("plane"), OPD("host_row") };
 
 /* DFlash2's grouped convolution, libr4d's schema exactly. */
 static const RadParamSpec pDflashConv[] = { P_INT("T"), P_INT("hidden_size"), P_INT("taps"),
@@ -1849,6 +1856,12 @@ static const RadOpSchema kSchemas[] = {
   "the attention's length, are unchanged. The ring must hold the call's distinct blocks; a call "
   "that cannot place every miss latches ctl[3] and leaves those entries naming blocks, never a "
   "fabricated slot." },
+{ "kv_resolve_rows", ARR(pKvResolve), ARR(oKvResolveRows),
+  "kv_resolve with the NVMe KV tier's row cache as the copy's source: each missed block's bytes come "
+  "from its ROW (plane, [rows][block_bytes], one row a block) when host_row names one and from the "
+  "host mirror when it does not. The epoch, the claims, the canonical miss order, the CLOCK, both "
+  "maps, the counters and the rewritten selection are kv_resolve's, launch for launch -- only the "
+  "copy's source index differs, because a row holds the bytes the mirror held." },
 { "dflash_conv", ARR(pDflashConv), ARR(oDflashConv),
   "DFlash2's grouped dynamic depthwise convolution: out[t][h] = sum over taps j, j == 0 or "
   "t % block_size >= j, of (base[j][h] + delta[t][j][h / group_size]) * x[t - j][h]." },
