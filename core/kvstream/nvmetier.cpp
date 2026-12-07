@@ -9,10 +9,13 @@
  */
 #include "kvstream/nvmetier.h"
 
+#include "kvstream/tierfit.h"
+#include "mem/kv.h"
 #include "mem/kvnvmetier.h"
 #include "mem/pools.h"
 #include "rad_internal.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <map>
 #include <memory>
@@ -89,6 +92,7 @@ Entry* entry_locked(const RadKVStream* st, const Geom& g) {
     c.rows       = rows;
     c.generation = 1;
     c.allow_buffered = env_on("RADIANCE_KV_NVME_BUFFERED");
+    c.nomirror   = KVNvmeTier::nomirror_on();
     int rc = e->tier.open(c);
     if (rc == RAD_OK) {
         e->plane_bytes = e->tier.plane_bytes();
@@ -108,13 +112,14 @@ Entry* entry_locked(const RadKVStream* st, const Geom& g) {
         const KVNvmeTier::HotCfg hc = KVNvmeTier::HotCfg::from_env();
         (void)e->tier.hot_cfg(hc);
         RAD_INFO("nvme kv tier: group at %p: %lld blocks, %lld layers x %lld B a block, %lld rows "
-                 "(%lld MiB), %lld extents of %lld B at %s%s%s%s",
+                 "(%lld MiB), %lld extents of %lld B at %s%s%s%s%s",
                  (const void*)st, (long long)g.blocks, (long long)g.n_layers, (long long)g.block_bytes,
                  (long long)e->tier.rows(), (long long)(e->plane_bytes >> 20),
                  (long long)e->tier.store().extents(), (long long)e->tier.store().pitch(),
                  c.path.c_str(), e->tier.store().direct() ? "" : " (buffered)",
                  e->tier.hot_on() ? "; hot policy: selection pinned, rest LRU" : "",
-                 e->tier.hot_on() && hc.prefetch ? ", prefetch on" : "");
+                 e->tier.hot_on() && hc.prefetch ? ", prefetch on" : "",
+                 e->tier.nomirror() ? "; NOMIRROR: the store is the authority (a block in neither a row nor an extent fails the step)" : "");
     } else {
         e->failed = true;
         e->why = fmt("the NVMe KV tier could not open %s (%lld GiB, %lld blocks): %s",
@@ -130,6 +135,8 @@ Entry* entry_locked(const RadKVStream* st, const Geom& g) {
 }  /* namespace */
 
 bool nvmetier_on() { return KVNvmeTier::switch_on(); }
+
+bool nvmetier_nomirror() { return KVNvmeTier::switch_on() && KVNvmeTier::nomirror_on(); }
 
 bool nvmetier_ready(const RadKVStream* st) {
     if (!nvmetier_on()) return false;
@@ -155,7 +162,7 @@ NVMeTierView nvmetier_view(const RadKVStream* st, int64_t layer) {
 }
 
 int nvmetier_fetch(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t* fetched,
-                   int64_t* missing) {
+                   int64_t* missing, const NVMeTierFeed* feed) {
     if (fetched) *fetched = 0;
     if (missing) *missing = 0;
     if (!nvmetier_on()) return RAD_OK;
@@ -167,13 +174,19 @@ int nvmetier_fetch(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t
     int64_t f = 0;
     int rc;
     if (e->tier.hot_on()) {
-        /* S3: the ring's ids are the step's hot set and its only prediction (see the header). The
-         * sink and local lists are the caller's to state; this branch has no source for them yet
-         * (S4 gives the tier the sequences' block tables), and the policy runs on the rest as it is
-         * specified: the selection pinned, everything else LRU. */
+        /* S3: the ring's ids are the step's selection and its prediction. S4 adds the caller's feed
+         * -- each sequence's sink and last complete blocks from the scheduler's block tables -- which
+         * the tier pins with the selection. */
         KVNvmeTier::HotSet s;
         s.sel  = ids; s.n_sel  = n;
         s.next = ids; s.n_next = n;
+        if (feed) {
+            s.sink  = feed->sink.empty()  ? nullptr : feed->sink.data();
+            s.n_sink = (int64_t)feed->sink.size();
+            s.local = feed->local.empty() ? nullptr : feed->local.data();
+            s.n_local = (int64_t)feed->local.size();
+            s.local_per_seq = true;   /* the feed already holds cfg.local complete blocks a sequence */
+        }
         rc = e->tier.hot_step(s, &f, missing);
     } else {
         int64_t m = 0;
@@ -182,13 +195,47 @@ int nvmetier_fetch(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t
     }
     if (fetched) *fetched = f;
     if (rc != RAD_OK) {
-        RAD_ERR("nvme kv tier: a block's payload was refused (%s): rows %lld from store %lld, "
-                "from mirror %lld, bad %lld, io_fail %lld -- the step must not run on it",
+        RAD_ERR("nvme kv tier: a block could not be served (%s): rows %lld from store %lld, "
+                "from mirror %lld, bad %lld, absent %lld, io_fail %lld -- the step must not run on it",
                 rad_strerror(rc), (long long)e->tier.row_hits.load(),
                 (long long)e->tier.from_store.load(), (long long)e->tier.from_mirror.load(),
-                (long long)e->tier.bad_blocks.load(), (long long)e->tier.io_fail.load());
+                (long long)e->tier.bad_blocks.load(), (long long)e->tier.absent.load(),
+                (long long)e->tier.io_fail.load());
     }
     return rc;
+}
+
+NVMeTierHotCfg nvmetier_hot_cfg() {
+    /* Read once: the family is a start-time knob (KVNvmeTier::HotCfg::from_env). */
+    static const KVNvmeTier::HotCfg hc = KVNvmeTier::HotCfg::from_env();
+    NVMeTierHotCfg out;
+    out.on    = hc.on;
+    out.sink  = hc.sink;
+    out.local = hc.local;
+    return out;
+}
+
+void nvmetier_feed_seq(const std::vector<int32_t>& table, int64_t block_tokens, int64_t seq_tokens,
+                       int64_t first_block_pos, int64_t want_sink, int64_t want_local,
+                       NVMeTierFeed* feed) {
+    if (!feed || table.empty() || block_tokens <= 0) return;
+    /* COMPLETE blocks only: the partial block a decode step is still writing is never pinned as a
+     * local id, and the block at position 0 (the sink) is pinned only once it is complete -- a
+     * pinned row is a clean copy and must not be a snapshot of a block still being written. */
+    const int64_t about = seq_tokens - first_block_pos;
+    const int64_t complete = about > 0 ? about / block_tokens : 0;
+    /* The sink: block at absolute position 0, i.e. table[0] while the table still starts there (a
+     * FULL group's does; a window group's recycled prefix does not, and the tier does not stream it).
+     * `want_sink` is the count still to take (the caller passes cfg.sink less the ids already in
+     * feed->sink), so any positive value admits this sequence's sink. */
+    if (want_sink > 0 && complete >= 1 && first_block_pos == 0 && table[0] >= 0)
+        feed->sink.push_back(table[0]);
+    /* The local tail: the last want_local of the complete blocks. */
+    const int64_t n = std::min<int64_t>(complete, (int64_t)table.size());
+    if (want_local <= 0 || n <= 0) return;
+    const int64_t first = n - std::min<int64_t>(want_local, n);
+    for (int64_t i = first; i < n; ++i)
+        if (table[(size_t)i] >= 0) feed->local.push_back(table[(size_t)i]);
 }
 
 std::string nvmetier_report() {
@@ -198,6 +245,47 @@ std::string nvmetier_report() {
         if (kv.second->failed) { out += kv.second->why; out += '\n'; continue; }
         out += kv.second->tier.report();
         out += '\n';
+    }
+    return out;
+}
+
+std::string nvmetier_fit_report(const KVManager& kv) {
+    if (!nvmetier_on()) return std::string();
+    const int64_t unit = 1000000;   /* the kit's "1M" (hostfit multiplies by 1e6 / 1048576) */
+    const int64_t store_bytes = envi("RADIANCE_KV_NVME_GIB", 8) << 30;
+    const bool nomirror = KVNvmeTier::nomirror_on();
+    std::string out;
+    for (const KVGroupPlan& p : kv.plans()) {
+        if (!p.streamed() || p.block_size <= 0 || p.bytes_per_block <= 0) continue;
+        const RadKVStream* sv = kv.stream_view(p.index);
+        const int64_t slots = sv && sv->slots > 0 ? sv->slots : p.n_slots;
+        int64_t rows = envi("RADIANCE_KV_NVME_ROWS", slots > 0 ? slots + 128 : 0);
+        if (rows <= 0) rows = p.n_blocks < 1024 ? p.n_blocks : 1024;   /* KVNvmeTier::open's default */
+        if (rows > p.n_blocks) rows = p.n_blocks;
+        KVTierFitIn in;
+        in.token_unit  = unit;
+        in.block_tokens = p.block_size;
+        in.pitch       = KVNvmeStore::row_pitch(p.bytes_per_block);
+        in.row_bytes   = p.bytes_per_block;
+        in.store_bytes = store_bytes;
+        in.rows        = rows;
+        in.mirror      = !nomirror;
+        const KVTierFitOut f = kv_tier_fit(in);
+        out += fmt("nvme kv tier fit: group '%s', mirror %s; block %lld tokens, pitch %lld B "
+                   "(a row %lld B); TIER_CACHE %.3f GiB (rows %lld x %lld B + index %lld B x %lld ids), "
+                   "store %lld GiB -> %lld blocks = %lld tokens (%.2f x 1M; %.3f GiB a 1M)%s\n",
+                   p.name.c_str(),
+                   in.mirror ? "on -- the tier is a cache; the kit keeps its mirror term"
+                             : "off -- the host term loses the mirror and gains TIER_CACHE",
+                   (long long)p.block_size, (long long)in.pitch, (long long)in.row_bytes,
+                   (double)f.cache_bytes / (double)((int64_t)1 << 30),
+                   (long long)in.rows, (long long)in.row_bytes,
+                   (long long)in.index_bytes_per_id, (long long)f.blocks,
+                   (long long)(store_bytes >> 30), (long long)f.blocks, (long long)f.tokens_store,
+                   (double)f.tokens_store / (double)unit,
+                   (double)f.store_bytes_per_1m / (double)((int64_t)1 << 30),
+                   in.mirror ? " (the store bound is informational until NOMIRROR)"
+                             : "; the kit: KVS_CTX <= the store's tokens, host term fixed at TIER_CACHE");
     }
     return out;
 }

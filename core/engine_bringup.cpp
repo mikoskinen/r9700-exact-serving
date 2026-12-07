@@ -31,6 +31,7 @@ using IqrGpuRelayout = int (*)(const void*, void*, int64_t, int64_t, uint32_t, u
 #include "rad_plugin.h"
 #include "mem/vram_budget.h"
 #include "kvstream/bringup.h"
+#include "kvstream/nvmetier.h"
 #include "kvstream/plan.h"
 #include "runtime/arena.h"
 #include "runtime/fn4_switch.h"
@@ -4875,6 +4876,12 @@ int Engine::configure_kv() {
 
     RAD_INFO("kv: %s", ranks_[0]->kv.report().c_str());
     kvstream_report(stream, stream_host, (int)ranks_.size());
+    /* S4: the fit with the NVMe tier on, one line a streamed group, for the kit's hostfit to size
+     * KVS_CTX against the store instead of the mirror (core/kvstream/tierfit.h). Off: empty. */
+    if (nvmetier_on()) {
+        const std::string fit = nvmetier_fit_report(ranks_[0]->kv);
+        if (!fit.empty()) RAD_INFO("%s", fit.c_str());
+    }
     /* The prefix cache's report: on or off, groups covered and skipped. It names the two things
      * that silently disable caching on a hybrid model: a windowed group cannot be served a prefix,
      * and a linear model with no checkpoint interval replays from zero. */

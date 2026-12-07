@@ -28,17 +28,35 @@
  *
  * The two hooks the architecture calls are extern "C" and weak on its side (arch/common/rad_arch.h),
  * so a core without this file still builds and links: the switch then answers off.
+ *
+ * S4 adds three things:
+ *   RADIANCE_KV_NVME_NOMIRROR=1   the store is the read authority: no mirror fallback in the tier,
+ *                                 and a block with neither row nor extent fails loudly (see
+ *                                 core/mem/kvnvmetier.h, "S4"). Off by default.
+ *   the hot set's feed           each sequence's sink block and its last N complete blocks, read
+ *                                 from the scheduler's own block tables (KVManager::block_table,
+ *                                 seq_tokens, first_block_pos) at the step's commit -- the smallest
+ *                                 correct source, no scheduler change.
+ *   the fit                      nvmetier_fit_report(): the TIER_CACHE and the store's id-space
+ *                                 bound, as one start line (core/kvstream/tierfit.h is the rule).
  */
 #pragma once
 #include "rad_runtime.h"
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace rad {
 
+class KVManager;
+
 /* The switch, read once per process. */
 bool nvmetier_on();
+/* RADIANCE_KV_NVME_NOMIRROR=1 with the tier on: the store is the read authority, so a fetch the
+ * tier could not serve must fail the step (there is no mirror fallback to make it exact). False
+ * whenever the tier is off. */
+bool nvmetier_nomirror();
 
 /* One layer's view of a group's tier: the i32 row map over the id space (what the resolve's copy
  * step indexes) and the layer's row plane ([rows][block_bytes]). Empty (null) when the tier is off
@@ -63,9 +81,43 @@ bool         nvmetier_ready(const RadKVStream* st);
  * next one, so the prefetch fills what they do not already have in a row. `ids` comes from the
  * probe's copy of slot_block (`slots` x layers, -1 for a free slot; a repeat is one block). A block
  * whose payload the store refuses fails the call (RAD_E_STATE) -- a step must never run on bytes the
- * store did not vouch for. */
+ * store did not vouch for; with NOMIRROR a block the store does not hold at all fails it too (there
+ * is no mirror fallback).
+ *
+ * `feed` (S4, optional) is the caller's sink and local ids, off the scheduler's block tables; the
+ * policy pins them with the selection. It is ignored when the policy is off or the tier is off. */
+struct NVMeTierFeed {
+    std::vector<int32_t> sink;   /* each sequence's block at position 0 (the first `HotCfg.sink`) */
+    std::vector<int32_t> local;  /* each sequence's last `HotCfg.local` COMPLETE blocks, oldest first */
+};
 int nvmetier_fetch(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t* fetched = nullptr,
-                   int64_t* missing = nullptr);
+                   int64_t* missing = nullptr, const NVMeTierFeed* feed = nullptr);
+
+/* The policy's sizes (KVNvmeTier::HotCfg::from_env(), read once), for the caller that builds a feed:
+ * `on` false means sink / local are not used. */
+struct NVMeTierHotCfg {
+    bool    on = false;
+    int64_t sink = 0;
+    int64_t local = 0;
+};
+NVMeTierHotCfg nvmetier_hot_cfg();
+
+/* S4's feed rule, pure: append to `feed` the sink id and the last `want_local` COMPLETE blocks of ONE
+ * sequence's block table. `seq_tokens` is the sequence's committed length, `first_block_pos` the
+ * position `table[0]` covers (0 for a full group), `block_tokens` the group's page. Complete blocks
+ * are `table[0 .. (seq_tokens - first_block_pos)/block_tokens)`; a partial tail is never pinned. The
+ * sink (the block at position 0) is pinned once it is complete. A table entry below 0 or outside the
+ * group's id space is skipped by the tier. `want_sink` is the count still to take (the caller passes
+ * cfg.sink less the ids already in feed->sink), `want_local` the per-sequence tail length. */
+void nvmetier_feed_seq(const std::vector<int32_t>& table, int64_t block_tokens, int64_t seq_tokens,
+                       int64_t first_block_pos, int64_t want_sink, int64_t want_local,
+                       NVMeTierFeed* feed);
+
+/* S4's fit, as one start line per streamed group (design §4 S4; the rule is core/kvstream/tierfit.h):
+ * TIER_CACHE (rows x pitch + the store's 32 B an id), the store's id space and what it holds in
+ * tokens, and the store's GiB a 1M tokens. The kit's hostfit reads it; empty when the tier is off or
+ * the rank has no streamed group. */
+std::string nvmetier_fit_report(const KVManager& kv);
 
 /* One line a group, and every group's counters, for the engine's report. */
 std::string nvmetier_report();
