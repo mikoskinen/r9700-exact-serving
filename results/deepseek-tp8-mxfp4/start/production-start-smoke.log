@@ -1,0 +1,9 @@
+  c1     0.5 s,   24 tokens, slowest   0.5 s, 0 failed
+  c2     0.3 s,   48 tokens, slowest   0.3 s, 0 failed
+  c4     0.3 s,   80 tokens, slowest   0.3 s, 0 failed
+  c8     0.7 s,  153 tokens, slowest   0.7 s, 0 failed; 1 empty answer(s) (the model ended at once): [(4, 'finish stop', 'tokens 1')]
+  c16    0.8 s,  312 tokens, slowest   0.8 s, 0 failed; 1 empty answer(s) (the model ended at once): [(4, 'finish stop', 'tokens 1')]
+  c24    0.9 s,  466 tokens, slowest   0.9 s, 0 failed; 2 empty answer(s) (the model ended at once): [(4, 'finish stop', 'tokens 1'), (20, 'finish stop', 'tokens 1')]
+  c32    1.0 s,  643 tokens, slowest   1.0 s, 0 failed; 2 empty answer(s) (the model ended at once): [(4, 'finish stop', 'tokens 1'), (20, 'finish stop', 'tokens 1')]
+  batch invariance: 24 prompts ran at >= 2 concurrencies, 0 with different texts
+SMOKE PASS: 7 bursts (c 1,2,4,8,16,24,32), 4.7 s in all

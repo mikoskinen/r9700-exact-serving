@@ -1,0 +1,24 @@
+2026-12-07 17:25:30 1206h start words: PRB [RADIANCE_PP_PRB=1 RADIANCE_PP_PRB_INFLIGHT=1 RADIANCE_PP_PRB_LATE=1] as -e in both blocks; the leader POST {"dspark_conf_rows": 10001, "think_reclose": 32, "pp_cold_bg": 17, "ds41_sphc_attn": 195, "pp_prb_x": 1298110331, "heat_min_gain_x100": 250}; ARM 58 keys; no RADIANCE_LOG_STEP_HOST
+2026-12-07 17:31:37 GATE switches-state: PASS -- leader 162 keys = OFXE2; the stack's 8 new switch(es) all 0; peer 91 keys = OFXE2; the stack's 4 new switch(es) all 0; pending {}
+2026-12-07 17:31:38 GATE container-env: PASS -- leader 230 words = OFXE2; follower 196 words = OFXE2 (leader: OFXE2 minus RADIANCE_DRAFT_FORCE_AL + RADIANCE_SPEC_DECODE_METRICS; both nodes + the PRB words {"RADIANCE_PP_PRB": "1", "RADIANCE_PP_PRB_INFLIGHT": "1", "RADIANCE_PP_PRB_LATE": "1"}; RADIANCE_IMAGE_ID = the image id of the node)
+2026-12-07 17:31:38 GATE start-tables: PASS -- leader 47 option + 208 env lines = OFXE2's but --host 0.0.0.0 and no FORCE_AL / SPEC_DECODE_METRICS; follower 39 + 174 lines = OFXE2's
+2026-12-07 17:31:38 GATE cards-link: PASS -- ranks leader:r0=c4,r1=83,r2=48,r3=03, follower:r0=c4,r1=83,r2=48,r3=03, | KV capped on both nodes before the carve at 27892736 tokens|two-node pipeline: the follower of W(10,31) is ready; link LEADER_RDMA:29517 (verbs)|two-node pipeline: the leader of W(10,31) is ready; link FOLLOWER_RDMA:29517 (verbs)| (OFXE2: KV capped at 15309824 tokens)
+2026-12-07 17:31:40 GATE errors: PASS -- engine error lines: leader 0 follower 0 | F71 planning lines (classified, not errors): leader 0 follower 0 
+2026-12-07 17:31:40 GATE prb-pri: PASS -- lever PRI lines leader 1 follower 1; detector first-late-read lines (information) leader 0 follower 0
+2026-12-07 17:31:45 smoke:   c1     0.5 s,   24 tokens, slowest   0.5 s, 0 failed
+2026-12-07 17:31:45 smoke:   c2     0.3 s,   48 tokens, slowest   0.3 s, 0 failed
+2026-12-07 17:31:45 smoke:   c4     0.3 s,   80 tokens, slowest   0.3 s, 0 failed
+2026-12-07 17:31:45 smoke:   c8     0.7 s,  153 tokens, slowest   0.7 s, 0 failed; 1 empty answer(s) (the model ended at once): [(4, 'finish stop', 'tokens 1')]
+2026-12-07 17:31:45 smoke:   c16    0.8 s,  312 tokens, slowest   0.8 s, 0 failed; 1 empty answer(s) (the model ended at once): [(4, 'finish stop', 'tokens 1')]
+2026-12-07 17:31:45 smoke:   c24    0.9 s,  466 tokens, slowest   0.9 s, 0 failed; 2 empty answer(s) (the model ended at once): [(4, 'finish stop', 'tokens 1'), (20, 'finish stop', 'tokens 1')]
+2026-12-07 17:31:45 smoke:   c32    1.0 s,  643 tokens, slowest   1.0 s, 0 failed; 2 empty answer(s) (the model ended at once): [(4, 'finish stop', 'tokens 1'), (20, 'finish stop', 'tokens 1')]
+2026-12-07 17:31:45 smoke:   batch invariance: 24 prompts ran at >= 2 concurrencies, 0 with different texts
+2026-12-07 17:31:45 smoke: SMOKE PASS: 7 bursts (c 1,2,4,8,16,24,32), 4.7 s in all
+2026-12-07 17:31:46 GATE smoke: PASS -- SMOKE PASS: 7 bursts (c 1,2,4,8,16,24,32), 4.7 s in all; batch invariance: 24 prompts ran at >= 2 concurrencies, 0 with different texts; error lines after [leader 0 follower 0 ]
+2026-12-07 17:32:00 GATE identity: PASS -- a1 (reset HTTP 200, 20 answers) | vs mxw4AT:rton: IDENTICAL: 20 of 20 answers | vs mxqsOFXE2:a1-ik: IDENTICAL: 20 of 20 answers
+2026-12-07 17:32:00 GATE health: PASS -- http://LEADER:8090/health HTTP 200, /v1/models [deepseek-v4.1-flash]
+2026-12-07 17:32:01 GATE switches-end: PASS -- KEPT arm 58 keys on the leader; the follower view OK; pending {}; draft_fal 0 think_reclose 32 up250_fix 3 client_tokens 1 ds41_e2 13795 / peer 13793
+2026-12-07 17:32:01 PRB detector after the smoke + identity (information, log only): first-late-read lines leader 0 follower 0
+2026-12-07 17:32:03 GATE errors-end: PASS -- engine error lines leader 0 follower 0 | F71 leader 0 follower 0 | both containers running
+2026-12-07 17:32:04 GATE shm-keeper: PASS -- keepers leader 1 follower 1; /dev/shm/ds41ng leader [ngram-4be8ccbf0bd6a670.tab ngram-4be8ccbf0bd6a670.tab.lock ngram-d694b6ede0dda1bb.tab ngram-d694b6ede0dda1bb.tab.lock ] follower [ngram-bc03f40b416a58f0.tab ngram-bc03f40b416a58f0.tab.lock ngram-fbca59492152c13b.tab ngram-fbca59492152c13b.tab.lock ]
+2026-12-07 17:32:04 ALL GATES PASS: the pair SERVES form 1206h at http://LEADER:8090/v1 (model deepseek-v4.1-flash, max-model-len 1048576, KEPT kept-t-nf + pp_cold_bg 17 + ds41_sphc_attn 195 + pp_prb_x 1298110331 + heat_min_gain_x100 250 in force, PRB + PRI on)
