@@ -355,8 +355,15 @@ TEST(completion_publishes_before_a_selection_can_name_the_block) {
      * store knows a block id, not the allocator's incarnation, so "it is already there" is not a
      * reason to skip a completion write. The store then serves the NEW bytes, never the old
      * incarnation's (which still had a matching CRC of their own). */
-    for (int64_t l = 0; l < kLayers; ++l)
+    /* S6: the completion's extent comes from the block's ROW (the device writes it at every store
+     * pass), so the fixture stands in for the device and writes the row too -- the mirror alone is
+     * the pre-S6 source. */
+    const int32_t row5 = f.tier.row_of(5);
+    REQUIRE(row5 >= 0);
+    for (int64_t l = 0; l < kLayers; ++l) {
         fill(f.mirror.bytes.data() + l * kLayerStride + 5 * kBbytes, kBbytes, uint64_t{999});
+        fill(f.tier.plane_layer(l) + (int64_t)row5 * kBbytes, kBbytes, uint64_t{999});
+    }
     queued = 0;
     REQUIRE_EQ(f.tier.complete_blocks(one, 1, &queued, &failed), RAD_OK);
     CHECK_EQ(queued, int64_t{1});
@@ -717,9 +724,12 @@ TEST(a_freed_and_reused_block_id_gets_no_row_from_the_old_block) {
         for (int32_t b : others) REQUIRE_EQ(f.tier.ensure(b), RAD_OK);
         const int32_t extra[1] = { 4 };
         REQUIRE_EQ(f.tier.complete_blocks(extra, 1), RAD_OK);
-        CHECK_EQ(f.tier.ensure(4), RAD_E_NOMEM);
-        CHECK_EQ(f.tier.rows_full.load(), int64_t{1});
-        /* The next per-commit call re-hands the parked row: (4) now has one. */
+        /* THE GUARD's duration: the row parked by forget_block is re-handed at the NEXT
+         * per-commit call, and complete_blocks(others, 3) above is one -- so by now the plane
+         * holds 1/2/3 and the re-handed fourth row, and (4) takes it. */
+        CHECK_EQ(f.tier.ensure(4), RAD_OK);
+        CHECK_EQ(f.tier.rows_full.load(), int64_t{0});
+        /* The plane is full (4 of 4); the next per-commit call has nothing parked to re-hand. */
         REQUIRE_EQ(f.tier.complete_blocks(nullptr, 0), RAD_OK);
         REQUIRE_EQ(f.tier.ensure(4), RAD_OK);
         CHECK_EQ(f.mismatch(4), int64_t{0});

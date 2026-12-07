@@ -172,6 +172,16 @@ int KVNvmeTier::open(const Cfg& c) {
     n_layers_     = c.n_layers;
     nomirror_     = c.nomirror;
     wac_          = c.write_at_completion;
+    /* VERIFY needs the mirror as the truth; under NOMIRROR the map's mirror is S6's one-block
+     * PLACEHOLDER, whose strides are still the id space's, so comparing against it would read far
+     * past it. The combination is refused by name rather than silently ignored. */
+    if (c.verify && c.nomirror) {
+        RAD_ERR("RADIANCE_KV_NVME_VERIFY=1 with RADIANCE_KV_NVME_NOMIRROR=1 is refused: the mirror is the "
+                "tier's one-block placeholder under NOMIRROR, so there is no true payload to verify a store "
+                "fill against (the absent / stale extent counters are the NOMIRROR gates)");
+        store_.close();
+        return RAD_E_INVAL;
+    }
     verify_       = c.verify;
     layer_stride_ = 0;   /* bind_mirror() */
     plane_        = nullptr;
