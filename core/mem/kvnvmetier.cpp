@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <unordered_map>
 
 namespace rad {
 
@@ -93,6 +94,17 @@ bool KVNvmeTier::write_at_completion_on() {
     return on;
 }
 
+int KVNvmeTier::read_pool_threads() {
+    /* Consulted only by open(): the readers are built there and live for the tier's lifetime, so this
+     * is a start-time knob in practice. Read fresh (not cached in a static) so a host test can open a
+     * pool-off tier and a pool-on tier side by side in one process and compare their served bytes. */
+    const char* e = std::getenv("RADIANCE_KV_NVME_READ_POOL");
+    if (!e || !*e) return 0;
+    const long long v = std::atoll(e);
+    if (v <= 0) return 0;
+    return (int)(v > 64 ? 64 : v);
+}
+
 KVNvmeTier::~KVNvmeTier() { close(); }
 
 int KVNvmeTier::open(const Cfg& c) {
@@ -153,12 +165,35 @@ int KVNvmeTier::open(const Cfg& c) {
     hot_mark_.clear();
     hot_ids_.clear();
     retiring_.clear();
+    /* The O_DIRECT read pool: a start that armed RADIANCE_KV_NVME_READ_POOL builds its readers now,
+     * over this store, with the store's own pitch and the group's payload. A pool that cannot be made
+     * (no memory, no threads) leaves the tier on the sequential path -- the switch is an accelerator,
+     * never a precondition -- and says so once; an unset / 0 switch builds nothing. */
+    pool_.reset();
+    {
+        int want = c.read_threads >= 0 ? c.read_threads : read_pool_threads();
+        if (want > 64) want = 64;
+        if (want > 0) {
+            std::unique_ptr<KVDirectReadPool> p(new KVDirectReadPool());
+            const int prc = p->open(&store_, want, store_.pitch(), block_bytes_ * n_layers_);
+            if (prc == RAD_OK) {
+                pool_ = std::move(p);
+                RAD_INFO("kv nvme: read pool armed (%d threads, %lld B a read)", want,
+                         (long long)store_.pitch());
+            } else {
+                RAD_WARN("kv nvme: read pool not built (%d threads): %s; the read path stays sequential",
+                         want, rad_strerror(prc));
+            }
+        }
+    }
     open_         = true;
     return RAD_OK;
 }
 
 void KVNvmeTier::close() {
     if (!open_) return;
+    /* Stop the readers before the store they read through and the buffers they own go away. */
+    pool_.reset();
     flush();
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -592,6 +627,8 @@ int KVNvmeTier::ensure_ids(const int32_t* ids, int64_t n, int64_t* fetched, int6
     if (fetched) *fetched = 0;
     if (missing) *missing = 0;
     if (!open_) return RAD_OK;
+    /* The read pool is a BATCH accelerator: one id is the sequential path's own synchronous read. */
+    if (pool_ && pool_->enabled() && n > 1) return ensure_ids_pooled(ids, n, fetched, missing);
     int64_t f = 0, m = 0;
     for (int64_t i = 0; i < n; ++i) {
         const int32_t b = ids[i];
@@ -605,6 +642,200 @@ int KVNvmeTier::ensure_ids(const int32_t* ids, int64_t n, int64_t* fetched, int6
     if (fetched) *fetched = f;
     if (missing) *missing = m;
     return RAD_OK;
+}
+
+int KVNvmeTier::ensure_ids_pooled(const int32_t* ids, int64_t n, int64_t* fetched,
+                                  int64_t* missing) {
+    if (fetched) *fetched = 0;
+    if (missing) *missing = 0;
+
+    /* One drain for the batch. The sequential loop drains once per id; a drain applies the writer's
+     * completions (it frees a write-back buffer and counts a refused write) and changes no served
+     * byte -- an extent written from the mirror holds the mirror's bytes -- so fewer drains change
+     * only when a block first shows as resident, never what a row receives. */
+    drain();
+
+    /* An ordered plan: one entry a usable id, in the caller's id order. The reserve pass below runs
+     * singly (it is choose_row()'s order); only the store reads between the passes run in parallel. */
+    enum Act : uint8_t { ActHit = 0, ActMirror = 1, ActExt = 2, ActSkip = 3 };
+    struct Plan {
+        Act     act;
+        int32_t block;
+        int32_t row;   /* the reserved row (Hit: the row it already has; Skip: -1) */
+        int32_t job;   /* ActExt: the index into jobs; else -1 */
+    };
+    std::vector<Plan> plan;
+    plan.reserve((size_t)(n > 0 ? n : 0));
+    std::vector<KVDirectReadPool::Job> jobs;
+    jobs.reserve((size_t)(n > 0 ? n : 0));
+    /* The ids this pass reserved a row for, by block: a selection names a block at most a handful of
+     * times, so this is the batch's own small set, not the id space (a 7.86 M-entry vector a step
+     * would be worse than the scan it replaces). */
+    std::unordered_map<int32_t, int32_t> reserved;
+    reserved.reserve((size_t)(n > 0 ? n : 0));
+
+    int rc = RAD_OK;   /* a hard error found while reserving: the id that stops the pass */
+    /* One lock for the whole batch. The reserve pass owns the plan and the reservations; the pool's
+     * scatter writes disjoint rows (it takes no tier lock, and none is needed); the publish pass reads
+     * the plan unchanged. The tier's calls are the step thread's, one at a time, so holding the lock
+     * across the reads waits on nothing this thread is not itself doing. */
+    std::lock_guard<std::mutex> lk(mu_);
+    for (int64_t i = 0; i < n; ++i) {
+        const int32_t b = ids[i];
+        if (b < 0) continue;                     /* a free slot names no block */
+        if (b >= (int32_t)blocks_) continue;     /* not this group's id: nothing it can hold */
+        if (bad_[(size_t)b]) { ++fills_failed; rc = RAD_E_STATE; break; }
+
+        const int32_t have = row_map_[(size_t)b];
+        if (have >= 0) { plan.push_back(Plan{ActHit, b, have, -1}); continue; }
+
+        /* The selection may name one block twice; the sequential loop's second visit is a HIT of
+         * the row which the first visit made (row_map is not published yet here, so this pass's own
+         * set answers). A block whose first visit was a Skip is not in it: the second visit is a Skip
+         * too, and counts `not_final` again, exactly as two ensure() calls would. */
+        const auto dup = reserved.find(b);
+        if (dup != reserved.end()) { plan.push_back(Plan{ActHit, b, dup->second, -1}); continue; }
+
+        if (!is_final(b)) {
+            /* No row, no copy, no error (the caller reads the mirror); NOMIRROR makes a selection
+             * of a non-final block a bug and fails the step, exactly as ensure() does. `not_final`
+             * is counted here for the failing id (ensure() counts it before it fails); every other
+             * counter of a skip is taken in the publish pass, which stops in id order. */
+            if (nomirror_) { ++not_final; ++absent; ++fills_failed; rc = RAD_E_STATE; break; }
+            plan.push_back(Plan{ActSkip, b, -1, -1});
+            continue;
+        }
+
+        const int32_t row = choose_row(b);
+        if (row < 0) { ++rows_full; ++fills_failed; rc = RAD_E_NOMEM; break; }
+
+        const int32_t ext = store_.extent_of((uint64_t)b);
+        if (ext >= 0) {
+            const int32_t job = (int32_t)jobs.size();
+            jobs.push_back(KVDirectReadPool::Job{ext, (uint64_t)b, row, b});
+            plan.push_back(Plan{ActExt, b, row, job});
+            reserved.emplace(b, row);
+        } else if (nomirror_) {
+            /* A final block with neither row nor extent under NOMIRROR: absent, RAD_E_STATE. */
+            free_rows_.push_back(row);
+            ++absent;
+            ++fills_failed;
+            rc = RAD_E_STATE;
+            break;
+        } else {
+            if (!mirror_ || layer_stride_ <= 0) {
+                /* No extent and no mirror to copy from: sequential fill_row answers RAD_E_STATE. */
+                free_rows_.push_back(row);
+                ++fills_failed;
+                rc = RAD_E_STATE;
+                break;
+            }
+            plan.push_back(Plan{ActMirror, b, row, -1});
+            reserved.emplace(b, row);
+        }
+    }
+
+    /* PHASE B -- read every extent on the pool. A successful read scatters the payload straight into
+     * its reserved row's plane (disjoint rows: one a job); nothing is published yet. */
+    std::vector<int>     jrc;
+    std::vector<int64_t> jbytes;
+    if (!jobs.empty()) {
+        jrc.assign(jobs.size(), RAD_E_STATE);
+        jbytes.assign(jobs.size(), 0);
+        const KVDirectReadPool::Scatter scatter =
+            [this](int32_t row, const uint8_t* payload, int64_t /*bytes*/) {
+                scatter_row(row, payload);
+            };
+        pool_->run(jobs.data(), (int64_t)jobs.size(), scatter, jrc.data(), jbytes.data());
+        pool_batches.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    /* PHASE C -- publish in plan order: the same rows, the same clock stamps, the same counters the
+     * sequential loop would leave, and the same error at the same position. `rc` already holds a hard
+     * error found while reserving (the plan holds only the ids before it); a store read that failed
+     * EARLIER in the order wins, exactly as a sequential fill_row would report it. */
+    const int64_t payload = block_bytes_ * n_layers_;
+    int64_t f = 0;
+    int64_t m = 0;
+    int64_t fail_at = -1;   /* the plan index a read failure stopped publishing at */
+    for (size_t k = 0; k < plan.size(); ++k) {
+        const Plan& p = plan[k];
+        if (p.act == ActSkip) {
+            ++not_final;
+            continue;
+        }
+        if (p.act == ActHit) {
+            KVNvmeRow& r = row_[(size_t)p.row];
+            r.lru = ++clock_;
+            if (r.kind == (uint8_t)KVRowKind::Prefetched) {
+                r.kind = (uint8_t)KVRowKind::Selected;
+                ++prefetch_hit;
+            }
+            ++row_hits;
+            continue;
+        }
+        if (p.act == ActMirror) {
+            for (int64_t l = 0; l < n_layers_; ++l) {
+                const uint8_t* src = mirror_ + l * layer_stride_ + (int64_t)p.block * block_bytes_;
+                uint8_t* dst = plane_layer(l);
+                if (dst) std::memcpy(dst + (int64_t)p.row * block_bytes_, src, (size_t)block_bytes_);
+            }
+            row_[(size_t)p.row].block = p.block;
+            row_[(size_t)p.row].kind  = (uint8_t)KVRowKind::Selected;
+            row_[(size_t)p.row].lru   = ++clock_;
+            std::atomic_thread_fence(std::memory_order_release);   /* bytes, then the presence word */
+            row_map_[(size_t)p.block] = p.row;
+            ++from_mirror;
+            ++f;
+            continue;
+        }
+        /* ActExt: the pool already scattered the row on success; publish it, or report the failure. */
+        if (jrc[(size_t)p.job] == RAD_OK && jbytes[(size_t)p.job] == payload) {
+            row_[(size_t)p.row].block = p.block;
+            row_[(size_t)p.row].kind  = (uint8_t)KVRowKind::Selected;
+            row_[(size_t)p.row].lru   = ++clock_;
+            std::atomic_thread_fence(std::memory_order_release);
+            row_map_[(size_t)p.block] = p.row;
+            ++from_store;
+            ++f;
+            ++pool_fetched;
+        } else if (jrc[(size_t)p.job] == RAD_E_IO) {
+            free_rows_.push_back(p.row);   /* the driver refused: no verdict on the bytes */
+            ++io_fail;
+            ++fills_failed;
+            rc = RAD_E_IO;
+            fail_at = (int64_t)k;
+            break;
+        } else {
+            /* RAD_E_STATE: absent, or a payload the store's CRC refused -- a block the tier must never
+             * serve. Marked bad (as fill_row does for a real read) and the step fails by name. */
+            free_rows_.push_back(p.row);
+            bad_[(size_t)p.block] = 1;
+            ++bad_blocks;
+            ++fills_failed;
+            rc = RAD_E_STATE;
+            fail_at = (int64_t)k;
+            break;
+        }
+    }
+
+    /* A row a plan reserved after the failure was never published: give it back. Sequential never
+     * took it. (The control flow above never publishes past fail_at, so only ActMirror/ActExt rows
+     * after it are outstanding, and their row_.block is still -1 -- nothing names them.) */
+    if (fail_at >= 0) {
+        for (size_t k = (size_t)fail_at + 1; k < plan.size(); ++k) {
+            if (plan[k].act == ActMirror || plan[k].act == ActExt) free_rows_.push_back(plan[k].row);
+        }
+    }
+
+    /* The outputs on an error are the SEQUENTIAL driver's: it returns before it assigns `fetched` /
+     * `missing`, so they stay 0 however many rows the ids before the failing one published. The step
+     * is refused either way; a caller's counter must not depend on which read path ran. */
+    if (rc == RAD_OK) {
+        if (fetched) *fetched = f;
+        if (missing) *missing = m;
+    }
+    return rc;
 }
 
 int KVNvmeTier::evict(int32_t block) {
@@ -882,6 +1113,14 @@ std::string KVNvmeTier::report() const {
                       (long long)hot_unpins.load(), (long long)hot_evictions.load(),
                       (long long)hot_missing.load(), (long long)prefetch_issued.load(),
                       (long long)prefetch_hit.load(), (long long)prefetch_drop.load());
+        out += b;
+    }
+    if (pool_) {
+        std::snprintf(b, sizeof(b),
+                      "\nnvme kv tier read pool: %d threads, %lld batches, %lld reads (%lld failed), "
+                      "%lld rows from the store",
+                      pool_->threads(), (long long)pool_batches.load(), (long long)pool_->reads.load(),
+                      (long long)pool_->read_fail.load(), (long long)pool_fetched.load());
         out += b;
     }
     return out;

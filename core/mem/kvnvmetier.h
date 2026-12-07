@@ -52,6 +52,14 @@
  * docs/OPS.md "kv_resolve"; the ordering argument, and what is still missing for the ahead-issued
  * step, are stated in the S5 commit and in the engine's stream_complete_blocks).
  *
+ * READ POOL -- RADIANCE_KV_NVME_READ_POOL=<n> -- overlaps a step's store reads on n reader threads
+ * (core/mem/kvnvmepool.h) instead of paying one pread latency after another on the step thread. Off
+ * (0 / unset) is the sequential fetch driver, byte for byte. It moves bytes only: the same store
+ * reads (index check and CRC), the same rows reserved in choose_row()'s order, the same publication
+ * of the row map and the clock, so a pooled run leaves the tier in the state the sequential loop
+ * would -- same served bytes (rule A), same rows for a given batch (rule B) -- and the host test
+ * compares a pool-off tier against a pool-on one over one fixture.
+ *
  * INCARNATION -- why a row may hold a block at all (the 07.12 gate A exactness defect). A row is a
  * COPY of a block's bytes, and rows are keyed by block id; an id is handed out again when its block
  * is freed, and the engine fills rows for the ids the ring still holds (which include blocks that
@@ -88,6 +96,7 @@
  */
 #pragma once
 #include "mem/kvnvme.h"
+#include "mem/kvnvmepool.h"
 
 #include <atomic>
 #include <cstdint>
@@ -127,6 +136,10 @@ public:
         bool write_at_completion = false;  /* RADIANCE_KV_NVME_WRITE_AT_COMPLETION=1: a complete block
                                             * is written to the store at its completion (see
                                             * complete_blocks) instead of only at its eviction */
+        int  read_threads = -1;  /* the O_DIRECT read pool (core/mem/kvnvmepool.h): -1 reads the
+                                  * start-time switch RADIANCE_KV_NVME_READ_POOL (0 / unset = off, the
+                                  * sequential path byte for byte); 0 is off; n in [1, 64] is n
+                                  * readers. A pure accelerator: it changes no geometry and no byte. */
     };
 
     KVNvmeTier() = default;
@@ -146,6 +159,16 @@ public:
      * exactly as S2/S3/S4 fed it. */
     static bool write_at_completion_on();
 
+    /* RADIANCE_KV_NVME_READ_POOL=<n>: with the tier on, ensure_ids() reads a step's extents on a pool
+     * of n reader threads (core/mem/kvnvmepool.h) instead of one synchronous pread a block on the step
+     * thread. 0 (or unset) is the sequential path, byte for byte; a value outside [1, 64] is clamped.
+     * Consulted by open() (the readers are built there and live for the tier's lifetime), so it is a
+     * start-time knob in practice; it is read fresh so a host test can open a pool-off tier and a
+     * pool-on tier in one process and compare what they serve. The pool moves bytes only -- the same
+     * store reads, the same rows in the same order, the same publication -- so the switch changes
+     * speed, never a served byte (rule A identity, rule B batch invariance). */
+    static int read_pool_threads();
+
     /* Open the store and the plane's geometry. The plane itself is bound by the caller
      * (bind_plane: pinned host memory in the engine, a plain buffer in a test). Off by default:
      * open() is only called by a caller that saw switch_on(). */
@@ -156,6 +179,8 @@ public:
     bool nomirror() const { return nomirror_; }
     /* Whether this tier writes a block at its completion (Cfg::write_at_completion). */
     bool write_at_completion() const { return wac_; }
+    /* Whether this tier's read path runs on the O_DIRECT read pool (RADIANCE_KV_NVME_READ_POOL). */
+    bool read_pool_armed() const { return pool_ != nullptr; }
 
     /* The group's host mirror: the byte authority of S2 (a fetch with no extent copies from here) and
      * the source of a write-back. `layer_stride` is RadKVStream::host_layer_stride; layer l's block b
@@ -408,6 +433,11 @@ private:
     void    forget_row(int32_t row);
     /* Re-hand the rows parked since the previous call (THE GUARD's delay). Caller holds mu_. */
     void    release_parked();
+    /* ensure_ids() on the read pool: reserve the batch's rows in id order, read every extent on the
+     * pool, then publish in id order. Leaves the tier in exactly the state the sequential loop would
+     * (same rows, same clock, same counters); a failure is reported at the same position in the id
+     * order. Used only when pool_ is armed and the batch has more than one id. */
+    int     ensure_ids_pooled(const int32_t* ids, int64_t n, int64_t* fetched, int64_t* missing);
 
     KVNvmeStore store_;
     bool open_ = false;
@@ -437,6 +467,12 @@ private:
     uint64_t               clock_ = 0;
     int64_t                pending_ = 0;
     uint8_t*               stage_ = nullptr;   /* pitch bytes, 4 KiB-aligned: one extent */
+
+    /* The O_DIRECT read pool (RADIANCE_KV_NVME_READ_POOL). Null when off: every read path line is the
+     * sequential one. Built in open() with the store's pitch; destroyed in close() before the store. */
+    std::unique_ptr<KVDirectReadPool> pool_;
+    std::atomic<int64_t> pool_batches{0};   /* ensure_ids batches that ran on the pool */
+    std::atomic<int64_t> pool_fetched{0};   /* rows the pool's store reads filled */
 };
 
 }  /* namespace rad */
