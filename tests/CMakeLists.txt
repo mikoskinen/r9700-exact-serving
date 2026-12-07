@@ -407,8 +407,11 @@ endif()
 
 # arch_test and nemotronh_test read libref's vocabulary from $RADIANCE_HOME/kernels to check that
 # each architecture declares on it, and glm5next_test the loaded libraries' op schemas, so libref is
-# built before them.
-foreach(t arch_test glm5next_test nemotronh_test)
+# built before them. ref_test is the same case: it links rad_core only and dlopen's libref's table
+# (tests/ref_test.cpp's "reaching the plugin"), so without this a new row or schema in libref is
+# invisible until someone happens to build the plugin -- the test then reports ops missing that the
+# source registers.
+foreach(t arch_test glm5next_test nemotronh_test ref_test)
   if(TARGET libref AND TARGET ${t})
     add_dependencies(${t} libref)
   endif()
