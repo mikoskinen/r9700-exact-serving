@@ -146,7 +146,15 @@ int KVStreamStore::alloc(const std::vector<KVGroupPlan>& plans, int64_t max_ctx,
          * row-first) and the start has refused every plugin that could not meet that
          * (kvstream_configure). Only a PLACEHOLDER is allocated: the map keeps the geometry
          * (host_bytes / host_layer_stride) every declare reads, and the pointer is never dereferenced. */
-        if (nvmetier_rows_mode()) {
+        /* BISECT (diagnostic, R4D_AR_DBG's sibling): RADIANCE_KV_NVME_CARVE=1 keeps the FULL mirror
+         * allocation under NOMIRROR (today's carve, same geometry and size) while strict resolve,
+         * the stage-from-rows fill and write-at-completion stay on -- it separates the carve skip
+         * from the rest of S6 in one start. Unset or 0 = the skip, today's behavior. */
+        static const bool carve_kept = [] {
+            const char* e = std::getenv("RADIANCE_KV_NVME_CARVE");
+            return e && *e && std::atoi(e) > 0;
+        }();
+        if (nvmetier_rows_mode() && !carve_kept) {
             m.host = static_cast<uint8_t*>(host_alloc.alloc(m.block_bytes, RAD_MEM_HOST_MAPPED));
             if (!m.host) {
                 RAD_ERR("KV group '%s': the NVMe tier's mirror placeholder could not be allocated", p.name.c_str());
