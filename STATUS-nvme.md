@@ -1,7 +1,7 @@
 # NVMe KV tier — status (updated 07.12. 16:58; rewrite at EVERY stop)
 
 ## State
-- Branch `build1206nvme/s5` @ **0bcb4648** (+ 76d8647f B2, 059c6ff0 B1/M1/M2, b3b7c945 B3, 0bcb4648 loud
+- Branch `build1206nvme/s5` @ **61413a21** (+ 76d8647f B2, 059c6ff0 B1/M1/M2, b3b7c945 B3, 0bcb4648 loud
   failure path), tree clean. Host: nine suites green (six tier + kvcst + kvx_pieces + kvnvmegroup),
   `ref_test`'s new op test green (ref_test's op_vocabulary 274 vs 282 / sweep-geometry / rope_rows are
   pre-existing tree drift, untouched).
@@ -20,13 +20,23 @@
 - Fixed core built: **053f5948** (radiance.stripped), libref **3de0540b**, libavx babee687. Kit
   `qwen-base-q4g1kvc3` carries core+libref+libavx in lib/ and the scripts mount them
   (`run-base-q4g1kvc3mirY.sh`, `-3aY.sh`; `gatec-fixed.sh` runs the two fast cells).
-- Card cells running now (gatec-fixed): arm M = mirror SMOKE (must pass), arm N = NOMIRROR 32 GiB
-  SMOKE (must pass or fail BY NAME). Results land in `runs/fx-mir.out`, `runs/fx-nm32.out`.
+- Card, fixed core 053f5948 (gatec-fixed arm M, mirror, KVS_CTX 5,592,404): STILL WEDGES, and NOT in
+  the DMA stage: the live queue dump names `r4d_ar_twoshot_hcw2_kernel` on devices 1-3 (`device: nothing
+  has advanced in the 5 s`). M1/M2/B1/B2/B3 are therefore not the mirror wedge's cause. The bracket
+  already pinned the core (b41c5a13 SMOKE rc 0 vs 78d00e08/84b2ff3c wedges), and the NEW named suspect
+  is a CORE-SIDE fn4 default change between those builds: the effective switch line differs hugely
+  (passing core: ar_fence=29, ar_laneblocks=8, arw_rows=1054, sp_route=18918920, ar_sdma=1,
+  sched_bi_chunk=5; wedging cores: ar_fence=1, ar_laneblocks=12, arw_rows=30, sp_route=44544,
+  ar_xpush=1, hc_sp=2, sched_bi_chunk=6) with the same kit env and plugins -- the plugin then picks a
+  different AR form. Bisect the core's fn4 defaults (core/runtime/fn4_switch.cpp) or the start's
+  env/defaults.env effective set, not the tier code.
 
 ## ONE open item
-Confirm the fixed core on the two fast cells (mirror green, NOMIRROR d1 green or named), then run the
-gate C chain once on it (cells i–vi). Nothing else starts before that; F1 multi-queue, F2 submit/
-finish batch and F3 the pool cell come only after (TODO.md 16:35 item).
+The AR wedge's core-side cause: bisect the core's fn4 defaults between b41c5a13 (passes) and 78d00e08
+(wedges) at the mirror fast cell -- `gatec-core2.sh` runs core 430806f3 (the 15:2x core the TODO records
+as mirror-identical) and splits the range. Fix the default (or pin the FORM's value) and re-run the
+mirror cell; then the NOMIRROR d1 cell, then the gate C chain (cells i–vi). F1/F2/F3 only after
+(TODO.md 16:35 item).
 
 ## Next command
 ```
