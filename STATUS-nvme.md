@@ -164,6 +164,25 @@ char -1), c1 served True (ttft 3.865 s, cached 1,038,336), QNP-shard audit 4 ran
 mark and complete on their own DMA word. Remaining: the cell's c4 phase and then the chain's D
 (64 GiB + AgentX c32), C (32 GiB + AgentX c32), E (pool) on core 11d3c003, for the full table.
 
+## NIGHT CHAIN 8: THREE ITEMS (07.12./08.12.)
+(3) POOL ARM -- FIXED (commit 234e880e, core c3b09e80): ensure_ids_pooled failed a NON-final id under
+NOMIRROR while ensure() answers it as a cache event; it now takes the same ActSkip, counters in the
+publish pass (pool fixture on == off green). Pool d1 cell e-fix running now.
+(2) AGENTX c32 32 GiB: `the strict resolve refused block 15276 with no row` at step 14684. NEXT: read
+block 15276's BLKDBG history in runs/c8-nm32ax/CB/engine.log.gz (reserve/fill/forget/evict actors);
+the class is a FINAL block whose row was taken before the resolve -- check the completion's pin vs
+the deferred free vs the resolve's pre-check, in that order.
+(1) ROWS SIZING (recommendation from the code): the per-step WRITE set is bounded small -- the
+builder's chunk is max-num-batched-tokens/block_size + n_seq tails (~2080 blocks at 8192 tokens), so
+per-step headroom is not the issue. What fills the plane is the ACCUMULATED live set: a block keeps
+its row from its build until forget (sequence end / prefix retire), so a 1M session holds ~262k rows;
+10 sessions = ~2.6M blocks ~ 56 GiB across 4 ranks. Non-owner ranks cannot refetch under NOMIRROR,
+so their plane must hold the whole live set. Recommend: price RADIANCE_KV_NVME_ROWS per admitted
+session in the kit's hostfit (rows = sessions x ctx_blocks + ring slack, and subtract rows x pitch
+from the host term), cap admission at rows/(ctx blocks a session), OR -- the structural fix -- the
+S3 row policy (evictable selected rows + fetch on miss). 540k rows is only ~2 sessions' worth; it
+cannot carry a 10x1M AgentX plan without the policy.
+
 ## ONE open item
 Fix e3601863's host-spin wait in `arm_and_submit` (mechanism above), rerun the mirror fast cell, the
 NOMIRROR d1 cell, then the gate C chain (cells i–vi); F1/F2/F3 only after.
