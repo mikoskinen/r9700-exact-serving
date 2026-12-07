@@ -110,6 +110,8 @@ Entry* entry_locked(const RadKVStream* st, const Geom& g) {
     c.generation = 1;
     c.allow_buffered = env_on("RADIANCE_KV_NVME_BUFFERED");
     c.nomirror   = KVNvmeTier::nomirror_on();
+    /* the engine's NOMIRROR binds the carve-skip placeholder as `host`, never a payload source */
+    c.mirror_placeholder = c.nomirror;
     c.write_at_completion = KVNvmeTier::write_at_completion_on();
     c.verify      = KVNvmeTier::verify_on();
     int rc = e->tier.open(c);

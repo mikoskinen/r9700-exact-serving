@@ -172,6 +172,7 @@ int KVNvmeTier::open(const Cfg& c) {
     n_layers_     = c.n_layers;
     nomirror_     = c.nomirror;
     wac_          = c.write_at_completion;
+    mirror_ph_    = c.mirror_placeholder;
     /* VERIFY needs the mirror as the truth; under NOMIRROR the map's mirror is S6's one-block
      * PLACEHOLDER, whose strides are still the id space's, so comparing against it would read far
      * past it. The combination is refused by name rather than silently ignored. */
@@ -471,7 +472,7 @@ void KVNvmeTier::release_row(int32_t row) {
 int KVNvmeTier::write_back(int32_t block) {
     if (!open_) return RAD_OK;
     if (block < 0 || (int64_t)block >= blocks_) return RAD_E_INVAL;
-    if (!mirror_ || layer_stride_ <= 0) return RAD_E_STATE;   /* S2's authority is the mirror */
+    if (mirror_ph_ || !mirror_ || layer_stride_ <= 0)   /* B3: the placeholder is no source */ return RAD_E_STATE;   /* S2's authority is the mirror */
     std::lock_guard<std::mutex> lk(mu_);
     return store_block(block);
 }
@@ -861,7 +862,7 @@ int KVNvmeTier::fill_row(int32_t row, int32_t block, int64_t* fetched, bool prob
      * copy is the same bytes the resolve reads from the mirror today, so the row is exact by
      * construction. Its extent is written by the caller's evict() (write-on-eviction), never here: a
      * block may still be the sequence's partial tail, and a partly written extent would be stale. */
-    if (!mirror_ || layer_stride_ <= 0) return RAD_E_STATE;
+    if (mirror_ph_ || !mirror_ || layer_stride_ <= 0)   /* B3: the placeholder is no source */ return RAD_E_STATE;
     for (int64_t l = 0; l < n_layers_; ++l) {
         const uint8_t* src = mirror_ + l * layer_stride_ + (int64_t)block * block_bytes_;
         uint8_t* dst = plane_layer(l);
@@ -1024,7 +1025,7 @@ int KVNvmeTier::ensure_ids_pooled(const int32_t* ids, int64_t n, int64_t* fetche
             rc = RAD_E_STATE;
             break;
         } else {
-            if (!mirror_ || layer_stride_ <= 0) {
+            if (mirror_ph_ || !mirror_ || layer_stride_ <= 0) {   /* B3: the placeholder is no source */
                 /* No extent and no mirror to copy from: sequential fill_row answers RAD_E_STATE. */
                 free_rows_.push_back(row);
                 ++fills_failed;
@@ -1142,7 +1143,7 @@ int KVNvmeTier::ensure_ids_pooled(const int32_t* ids, int64_t n, int64_t* fetche
              * current bytes replace it and the row is published (the sequential fill_row's fall-through). */
             ++stale_extent;
             if (vfail) ++verify_fail;
-            if (!mirror_ || layer_stride_ <= 0) {
+            if (mirror_ph_ || !mirror_ || layer_stride_ <= 0) {   /* B3: the placeholder is no source */
                 free_rows_.push_back(p.row);
                 ++fills_failed;
                 rc = RAD_E_STATE;

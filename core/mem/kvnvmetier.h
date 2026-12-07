@@ -140,6 +140,10 @@ public:
         uint32_t generation = 1; /* this process's store generation: a restart never reuses an extent */
         bool allow_buffered = false;  /* tests on tmpfs; the served form must get O_DIRECT */
         bool nomirror = false;   /* RADIANCE_KV_NVME_NOMIRROR=1: the store is the read authority */
+        /* The bound host mirror is the NOMIRROR carve-skip PLACEHOLDER, not a payload source
+         * (07.12. B3): the engine's NOMIRROR path sets it; a host test with a real mirror
+         * leaves it false. */
+        bool mirror_placeholder = false;
         bool verify = false;     /* RADIANCE_KV_NVME_VERIFY=1: compare every store fill with the
                                   * mirror (the truth in this stage) and count/log a mismatch */
         bool write_at_completion = false;  /* RADIANCE_KV_NVME_WRITE_AT_COMPLETION=1: a complete block
@@ -468,7 +472,13 @@ private:
      * S6), else from the host mirror. False when neither exists. Caller holds mu_ (or the tier is
      * quiescent). */
     bool    gather_block(int32_t block, uint8_t* payload) const;
-    bool    has_payload_source(int32_t block) const { return row_of(block) >= 0 || mirror_ != nullptr; }
+    /* B3 (07.12. review): under NOMIRROR the ENGINE binds the carve-skip PLACEHOLDER (one block),
+     * so the mirror is no payload source there: reading it copies bytes past the placeholder into a
+     * row and publishes them as the block's. Cfg::mirror_placeholder says so (the module sets it
+     * from the switch); a direct caller that binds a real mirror keeps the arms. */
+    bool    has_payload_source(int32_t block) const {
+        return row_of(block) >= 0 || (!mirror_ph_ && mirror_ != nullptr);
+    }
     void    release_row(int32_t row);
     /* Make sure `block`'s bytes are in the store (write-on-eviction): RAD_OK when they are or a write
      * was queued. Shared by evict() and the policy's lowering. `force` writes even when the store
@@ -543,6 +553,7 @@ private:
     std::vector<Ev> ev_;
     uint64_t        ev_seq_ = 0;
     bool            blkdbg_ = false;
+    bool            mirror_ph_ = false;   /* Cfg::mirror_placeholder: the host pointer is the NOMIRROR carve skip */
     void note_ev(const char* act, int32_t block, int32_t row, int64_t a = 0, int64_t b = 0);
 public:
     void dump_block(int32_t block) const;
