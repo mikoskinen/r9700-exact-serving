@@ -102,6 +102,15 @@ dir), strip, mirror fast cell each. Clean 7a6afd4f PASS + clean 4f097f07 WEDGE r
 e3601863 boundary; anything else -> the axis is build provenance, not the commit, and the next
 step is a clean build of the tip vs b41c5a13 with a diff of the object set.
 
+## CELL E'S NAMED ERROR AND THE WAC FIX (07.12. 19:2x, commit on top of the chain report)
+Cell E (`a block could not be served ... absent 1`, `completed 0, partials 4`, WAC on): complete_blocks
+marked a block FINAL and the write half gathers the extent from the block's ROW, but nothing pinned
+those rows between mark and gather -> a reuse/eviction left a FINAL block with neither row nor
+extent. Fix: the write half pins the commit's rowed blocks until the writes land (scope guard
+restores on every return) and a completed block with no row under NOMIRROR fails BY NAME. Nine host
+suites green; core **b513f532**. NEXT: re-run cells A/C/D/E on this core (the 1M colds should pass
+or fail by name), then the mirror cell (must stay 7/7).
+
 ## ONE open item
 Fix e3601863's host-spin wait in `arm_and_submit` (mechanism above), rerun the mirror fast cell, the
 NOMIRROR d1 cell, then the gate C chain (cells i–vi); F1/F2/F3 only after.
