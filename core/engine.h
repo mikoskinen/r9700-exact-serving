@@ -734,6 +734,7 @@ private:
      * selection, so no byte a step reads depends on this. [n_kv_groups][stream_sel_stride_] i32. */
     int32_t*                stream_sel_p_ = nullptr;
     int64_t                 stream_sel_stride_ = 0;   /* i32 a group in stream_sel_p_ */
+    int64_t                 stream_sel_n_ = 0;        /* groups in stream_sel_p_ (a selection that needs more is re-allocated) */
     int64_t                 stream_tier_fetched_ = 0; /* rows the tier filled since the last report */
     int  stream_probe_issue(const RadBatch* b);
     int  stream_probe_take(const RadBatch* b, bool prefill_done, bool request_end);
