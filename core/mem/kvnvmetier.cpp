@@ -556,13 +556,16 @@ int KVNvmeTier::forget_block(int32_t block) {
                      block, row, (int)final_[(size_t)block],
                      row >= 0 ? (int)row_[(size_t)row].pinned : -1,
                      row >= 0 ? (int)row_[(size_t)row].kind : -1);
-    /* S6, the ahead-issued step (07.12 gate C): the NEXT step's plan reserves its rows before this
-     * step's commit, and a commit that rolls a draft back frees those ids again. A row the plan
-     * RESERVED belongs to the in-flight write (its device store has not run yet), so the free is
-     * DEFERRED one commit: it is applied after the recorded step has read the row, and a later
-     * re-reservation of the id (a newer res_epoch) cancels it. Without rows nothing is ever
-     * Reserved (reserve_rows is the only site), so the mirror mode's rule stands unchanged. */
-    if (row >= 0 && row_[(size_t)row].kind == (uint8_t)KVRowKind::Reserved) {
+    /* S6, the ahead-issued step (07.12 gate C): a free can arrive while a step that is already
+     * recorded still names the block, so under NOMIRROR EVERY free of a rowed block is DEFERRED one
+     * commit -- not only a row the plan marked Reserved: the hot policy re-pins a reserved row as
+     * Pinned (its own class) between the reservation and the free, and the gate's refused block was
+     * exactly such a row (qbase-q4g1kvc2-hist: block 5111, forget at kind Pinned, resolve refused).
+     * The clear is applied at the next complete_blocks, after that step has read the row; a later
+     * re-reservation of the id (a newer res_epoch) cancels it, so a reused id's newer row is never
+     * cleared by its older incarnation's free. Without rows (mirror mode) nomirror_ is false and
+     * the rule stands unchanged. */
+    if (nomirror_ && row >= 0) {
         defer_next_.emplace_back(block, row_[(size_t)row].res_epoch);
         note_ev("forget->defer", block, row, (int64_t)row_[(size_t)row].res_epoch, 0);
         return RAD_OK;
