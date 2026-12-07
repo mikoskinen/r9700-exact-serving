@@ -103,12 +103,18 @@ Entry* entry_locked(const RadKVStream* st, const Geom& g) {
     }
     if (rc == RAD_OK) {
         e->tier.bind_mirror(st->host, st->host_layer_stride);
+        /* The policy and the prefetch (S3): armed by the switch family, read once at the group's
+         * open, so a live program's policy cannot change under it. */
+        const KVNvmeTier::HotCfg hc = KVNvmeTier::HotCfg::from_env();
+        (void)e->tier.hot_cfg(hc);
         RAD_INFO("nvme kv tier: group at %p: %lld blocks, %lld layers x %lld B a block, %lld rows "
-                 "(%lld MiB), %lld extents of %lld B at %s%s",
+                 "(%lld MiB), %lld extents of %lld B at %s%s%s%s",
                  (const void*)st, (long long)g.blocks, (long long)g.n_layers, (long long)g.block_bytes,
                  (long long)e->tier.rows(), (long long)(e->plane_bytes >> 20),
                  (long long)e->tier.store().extents(), (long long)e->tier.store().pitch(),
-                 c.path.c_str(), e->tier.store().direct() ? "" : " (buffered)");
+                 c.path.c_str(), e->tier.store().direct() ? "" : " (buffered)",
+                 e->tier.hot_on() ? "; hot policy: selection pinned, rest LRU" : "",
+                 e->tier.hot_on() && hc.prefetch ? ", prefetch on" : "");
     } else {
         e->failed = true;
         e->why = fmt("the NVMe KV tier could not open %s (%lld GiB, %lld blocks): %s",
@@ -148,16 +154,32 @@ NVMeTierView nvmetier_view(const RadKVStream* st, int64_t layer) {
     return v;
 }
 
-int nvmetier_fetch(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t* fetched) {
+int nvmetier_fetch(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t* fetched,
+                   int64_t* missing) {
     if (fetched) *fetched = 0;
+    if (missing) *missing = 0;
     if (!nvmetier_on()) return RAD_OK;
     const Geom g = geom_of(st);
     if (g.blocks <= 0) return RAD_OK;
     std::lock_guard<std::mutex> lk(g_mu);
     Entry* e = entry_locked(st, g);
     if (!e) return RAD_E_STATE;
-    int64_t f = 0, missing = 0;
-    const int rc = e->tier.ensure_ids(ids, n, &f, &missing);
+    int64_t f = 0;
+    int rc;
+    if (e->tier.hot_on()) {
+        /* S3: the ring's ids are the step's hot set and its only prediction (see the header). The
+         * sink and local lists are the caller's to state; this branch has no source for them yet
+         * (S4 gives the tier the sequences' block tables), and the policy runs on the rest as it is
+         * specified: the selection pinned, everything else LRU. */
+        KVNvmeTier::HotSet s;
+        s.sel  = ids; s.n_sel  = n;
+        s.next = ids; s.n_next = n;
+        rc = e->tier.hot_step(s, &f, missing);
+    } else {
+        int64_t m = 0;
+        rc = e->tier.ensure_ids(ids, n, &f, &m);
+        if (missing) *missing = m;
+    }
     if (fetched) *fetched = f;
     if (rc != RAD_OK) {
         RAD_ERR("nvme kv tier: a block's payload was refused (%s): rows %lld from store %lld, "

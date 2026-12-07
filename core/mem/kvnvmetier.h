@@ -33,9 +33,15 @@
  * a fetch that finds neither row nor extent still has the authority to copy from; S4 is the stage
  * that shrinks the mirror and makes this path the only one.
  *
- * Not here, by design: the hot-cache policy and the prefetch from the PIN row (S3), the scheduler's
- * capacity accounting (S4). Rows are handed out lowest-free-first and taken back by explicit evict()
- * or by the caller's own policy; `rows_pinned` rows are never evicted by this file.
+ * S3 (this file's "the hot-cache policy" below) adds the half the caller should not have to write: a
+ * hot set -- the caller's sink and local ids plus the selection that just ran, pinned -- an LRU over
+ * everything else in the plane, and a prefetch of the prediction into free rows, so the plane keeps
+ * the blocks the next steps will read instead of filling once and answering RAD_E_NOMEM for ever.
+ * Off unless RADIANCE_KV_NVME_HOT=1; off, every line of this file runs as S2's.
+ *
+ * Not here, by design: the scheduler's capacity accounting (S4). Rows are handed out lowest-free-first
+ * and taken back by explicit evict(); `rows_pinned` rows are never evicted by this file, and an evicted
+ * row is never re-handed while a launch could still name it (see "the hot-cache policy").
  */
 #pragma once
 #include "mem/kvnvme.h"
@@ -55,6 +61,7 @@ struct KVNvmeRow {
     int32_t block = -1;        /* -1: free */
     uint8_t pinned = 0;        /* the caller's: never evicted by choose_victim() */
     uint64_t lru = 0;          /* the last use, for the victim choice */
+    uint8_t kind = 0;          /* KVRowKind: the policy's class (S3); Free when no block */
 };
 
 class KVNvmeTier {
@@ -160,12 +167,91 @@ public:
     std::atomic<int64_t> row_hits{0};          /* ensure() found a row */
     std::atomic<int64_t> from_store{0};        /* a row filled from an extent (CRC checked) */
     std::atomic<int64_t> from_mirror{0};       /* a row filled from the host mirror */
-    std::atomic<int64_t> evictions{0};         /* rows given back by evict() or a victim choice */
+    std::atomic<int64_t> evictions{0};         /* rows given back by evict() (the policy's own victims are on the hot line) */
     std::atomic<int64_t> write_backs{0};       /* extents queued from a row */
     std::atomic<int64_t> bad_blocks{0};        /* payloads the store refused: a step must fail */
     std::atomic<int64_t> io_fail{0};           /* the driver refused a read */
     std::atomic<int64_t> fills_failed{0};      /* ensure() calls that returned an error */
     std::atomic<int64_t> rows_full{0};         /* ensure() found no free row (the caller must evict) */
+
+    /* ================================================== the hot-cache policy (design §4 S3)
+     *
+     * THE RULE, in the caller's terms. The caller states one STEP's hot set at a QUIESCE point -- a
+     * point where every launch that could have named ANY row of an earlier step has completed (the
+     * engine's commit reads the copies enqueued behind the step's last resolve). One call a step:
+     *
+     *   hot_step():  sink + local + the selection that just ran   -> pinned  (never chosen as a victim)
+     *                the prediction for the next step               -> prefetched into FREE rows, unpinned
+     *                every other resident row                       -> Selected, LRU
+     *   a hot id with no row     -> filled now (store's CRC-checked read, or the mirror)
+     *   a hot id with no room    -> counted `hot_missing`, served by S2's path (store or mirror); it is
+     *                               NOT an error, and ensure() keeps answering RAD_E_NOMEM as in S2
+     *   the plane full           -> a victim is TAKEN from the LRU (unpinned rows only) and reused at
+     *                               the NEXT hot_step, never in this one (THE GUARD, below)
+     *
+     * THE GUARD -- how this file knows a row may be rewritten. S2's contract is that a row comes back
+     * into circulation only through the caller's statement that nothing reads its block any more. S3's
+     * statement is the quiesce point, and one more condition this file keeps for itself:
+     *
+     *   a row lowered from the map at hot_step(e) (rowmap[b] = -1, published with a release fence) is
+     *   re-handed no earlier than hot_step(e+1).
+     *
+     * Why that is enough. A launch can only be torn by a row if it read rowmap[b] = r BEFORE the row
+     * was lowered and reads row r's bytes AFTER another block was scattered into r. The only launches
+     * that can have read the pre-lowering value are those issued before hot_step(e); the caller's
+     * quiesce at hot_step(e+1) proves they have completed (in the engine, the next commit's probe
+     * copy is enqueued behind the step's last resolve and the commit waits for it before hot_step
+     * runs). A launch issued after hot_step(e) reads the map at or after the lowering -- pinned host
+     * memory is coherent over the link, the assumption the mirror itself is read under (design §2
+     * "I/O path") -- so it serves the block from the mirror: the same bytes. A row FILLED at hot_step
+     * has its bytes written before its presence word with the release fence S2 publishes them with, so
+     * a launch sees either -1 (the mirror) or a complete row. Rows of the CURRENT hot set are pinned,
+     * so they are never lowered. Nothing here waits on the card: the guard is an ordering statement,
+     * not a synchronization, and the one-step lag is the whole price of it.
+     *
+     * What it costs: a block whose row was taken is read from the mirror for exactly one step. What it
+     * cannot do: rewrite a row a launch in flight may name -- the only rows S3 ever takes are unpinned
+     * rows of an earlier hot set, one step after their block left the map. A prefetched-but-unused row
+     * is not a correctness problem (its bytes are the mirror's or the store's); a used-but-not-
+     * prefetched block is fetched on demand, S2's path.
+     */
+    struct HotCfg {
+        bool    on = false;          /* RADIANCE_KV_NVME_HOT=1: the policy runs */
+        bool    prefetch = false;    /* RADIANCE_KV_NVME_PREFETCH=1: fill free rows with the prediction */
+        int64_t sink = 1;            /* RADIANCE_KV_NVME_SINK: sink ids a step kept pinned (0 = none) */
+        int64_t local = 8;           /* RADIANCE_KV_NVME_LOCAL: the MOST RECENT local ids kept pinned */
+        int64_t prefetch_max = 512;  /* RADIANCE_KV_NVME_PREFETCH_MAX: rows a step prefetch may fill */
+        static HotCfg from_env();    /* the five switches above; all off by default */
+    };
+    /* One step's hot set, in block ids. Every list may be null or overlap another: ids outside the
+     * id space are ignored, a repeat is one id. `local` is oldest to newest (the last `cfg.local` are
+     * kept); `sel` is a selection that has already run; `next` is the caller's prediction for the
+     * step after this one (the previous selection, whose churn is slow) and is only prefetched. */
+    struct HotSet {
+        const int32_t* sink = nullptr;  int64_t n_sink = 0;
+        const int32_t* local = nullptr; int64_t n_local = 0;
+        const int32_t* sel = nullptr;   int64_t n_sel = 0;
+        const int32_t* next = nullptr;  int64_t n_next = 0;
+    };
+    int  hot_cfg(const HotCfg& c);    /* arm the policy; KVHotCfg::from_env() is the switch family */
+    bool hot_on() const { return hot_on_; }
+    /* One step, at a quiesce point (the block above). RAD_OK, or RAD_E_STATE when a HOT id's payload
+     * the store refuses (the caller must refuse the step, as with ensure()); a refused PREFETCH id is
+     * skipped and never fails the call. `*fetched` is the rows this call filled, `*missing` the hot
+     * ids that have no row when it returns. */
+    int  hot_step(const HotSet& s, int64_t* fetched = nullptr, int64_t* missing = nullptr);
+    /* The policy's view, for the tests and the report: the rows a launch can read because they are
+     * pinned, and a block's row class (KVRowKind::Free when it has no row). */
+    int64_t pinned_rows() const;
+    uint8_t kind_of(int32_t block) const;
+
+    std::atomic<int64_t> hot_pins{0};          /* rows the policy pinned */
+    std::atomic<int64_t> hot_unpins{0};        /* ...and released to the LRU */
+    std::atomic<int64_t> hot_evictions{0};     /* rows the LRU gave up (reused at the NEXT step) */
+    std::atomic<int64_t> hot_missing{0};       /* hot ids that had no row (served by the mirror) */
+    std::atomic<int64_t> prefetch_issued{0};   /* rows the prefetch filled */
+    std::atomic<int64_t> prefetch_hit{0};      /* prefetched rows a read adopted (promoted) */
+    std::atomic<int64_t> prefetch_drop{0};     /* prefetched rows the LRU took without a read */
 
     std::string report() const;
 
@@ -179,6 +265,20 @@ private:
     void    scatter_row(int32_t row, const uint8_t* payload);   /* one extent -> the row's layers */
     void    gather_block(int32_t block, uint8_t* payload) const; /* the mirror's layers -> one extent */
     void    release_row(int32_t row);
+    /* Make sure `block`'s bytes are in the store (write-on-eviction): RAD_OK when they are or a write
+     * was queued. Shared by evict() and the policy's lowering. */
+    int     store_block(int32_t block);
+    /* Fill `row` with `block`: the store's CRC-checked extent first, the mirror otherwise. RAD_OK,
+     * RAD_E_IO (driver refused), RAD_E_STATE (payload refused / no mirror). Publishes the presence
+     * word with the release fence S2 uses. `probe` (the prefetch) reports a refused payload without
+     * marking the block bad: only the step that actually reads a block may condemn it. Caller holds
+     * mu_ and has already taken the row. */
+    int     fill_row(int32_t row, int32_t block, int64_t* fetched, bool probe = false);
+    /* The policy's victim: the least recently used row that is not pinned, or -1. */
+    int32_t victim_row() const;
+    /* Lower a row from the map (the reuse-delay half of THE GUARD): store the block, drop its
+     * presence word, and park the row until the next hot_step. Caller holds mu_. */
+    void    lower_row(int32_t row);
 
     KVNvmeStore store_;
     bool open_ = false;
@@ -186,6 +286,14 @@ private:
     const uint8_t* mirror_ = nullptr;
     uint8_t* plane_ = nullptr;
     int64_t  plane_bytes_ = 0;
+
+    /* The policy's state: inert unless hot_on_. */
+    HotCfg   hot_;
+    bool     hot_on_ = false;
+    uint64_t hot_epoch_ = 0;
+    std::vector<uint32_t> hot_mark_;   /* by block: the epoch that last named it (a step dedupes) */
+    std::vector<int32_t>  hot_ids_;    /* the step's hot set, in pin order (sink, local, selection) */
+    std::vector<int32_t>  retiring_;   /* rows lowered at the last step: free at this one */
 
     mutable std::mutex mu_;
     std::vector<KVNvmeRow> row_;      /* by row */

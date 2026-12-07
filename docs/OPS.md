@@ -3516,6 +3516,27 @@ are `kv_resolve`'s, launch for launch, so a row and the mirror give the same byt
 changes no output. A row is filled from the store's extent (the payload's CRC-32C is checked on every
 read, so a torn or foreign extent reads absent) or from the mirror, so it holds the bytes written.
 
+#### The tier's hot-cache policy and prefetch (`RADIANCE_KV_NVME_HOT=1`)
+
+Host-side only: no launch, no operand and no counter of `kv_resolve_rows` changes, so the op above is
+the whole device-side story. The policy decides which blocks the group's rows hold and when one is
+reused (core/mem/kvnvmetier.h, "the hot-cache policy"; design §4 S3). One call a step, at a quiesce
+point -- the engine's commit, which has just read the copies enqueued behind the step's last resolve:
+
+- **hot set** = the caller's sink ids, the most recent `RADIANCE_KV_NVME_LOCAL` local ids and the
+  selection that just ran (`slot_block`'s contents). Those rows are pinned: never a victim.
+- everything else resident becomes LRU; a new hot id takes the least recently used unpinned row.
+- **prefetch** (`RADIANCE_KV_NVME_PREFETCH=1`, at most `RADIANCE_KV_NVME_PREFETCH_MAX` ids a step):
+  the caller's prediction for the next step is fetched into FREE rows, unpinned and marked
+  prefetched; the read that uses it promotes it, an unused one is the LRU's first candidate. It moves
+  bytes earlier and nothing else -- the attention still reads the real selection.
+- **the guard**: a row lowered at a step is re-handed no earlier than the next step's call, and the
+  only rows ever lowered are unpinned rows of an earlier hot set. A hot id with no row is read from
+  the mirror (or the store), never served from a row another launch may name, and a full plane still
+  answers `RAD_E_NOMEM` to `ensure()` as in S2.
+
+All of it is off by default: with either switch unset the tier runs S2's path.
+
 ### `qsa_tail_store`
 
 Parks the raw index keys of the tokens that have not completed a block yet:

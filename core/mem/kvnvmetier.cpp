@@ -6,7 +6,9 @@
  * attention waits for the real selection"). The resolve reads row_map() through the kernel without
  * this lock: a block's row id is written once and then stays until that row is given back, and a
  * given-back row is never re-handed to another block while a launch could still name it (the caller
- * evicts only rows nothing of the step that just ran reads). S3's read pool and prefetch widen both.
+ * evicts only rows nothing of the step that just ran reads). S3's policy is the same statement made
+ * once a step instead of once a row: see "the hot-cache policy" in the header, and lower_row() /
+ * hot_step() for the reuse delay that makes it hold.
  */
 #include "mem/kvnvmetier.h"
 
@@ -32,7 +34,33 @@ uint8_t* aligned_new(int64_t n) {
     return (uint8_t*)p;
 }
 
+int64_t envi(const char* k, int64_t d) {
+    const char* e = std::getenv(k);
+    if (!e || !*e) return d;
+    const long long v = std::atoll(e);
+    return v >= 0 ? (int64_t)v : d;
+}
+
+bool env_on(const char* k) {
+    const char* e = std::getenv(k);
+    return e && *e && std::atoi(e) > 0;
+}
+
 }  /* namespace */
+
+KVNvmeTier::HotCfg KVNvmeTier::HotCfg::from_env() {
+    HotCfg c;
+    /* The family: RADIANCE_KV_NVME=1 arms the tier (S2); RADIANCE_KV_NVME_HOT=1 arms this policy on
+     * top of it; RADIANCE_KV_NVME_PREFETCH=1 arms the prefetch (a policy behaviour: ignored without
+     * the policy). The sizes are the three knobs below. All off by default: a start that sets none of
+     * them runs S2's path, line for line. */
+    c.on           = env_on("RADIANCE_KV_NVME_HOT");
+    c.prefetch     = env_on("RADIANCE_KV_NVME_PREFETCH");
+    c.sink         = envi("RADIANCE_KV_NVME_SINK", 1);
+    c.local        = envi("RADIANCE_KV_NVME_LOCAL", 8);
+    c.prefetch_max = envi("RADIANCE_KV_NVME_PREFETCH_MAX", 512);
+    return c;
+}
 
 bool KVNvmeTier::switch_on() {
     /* Read once: the switch is a start-time knob, and the arch declares a different resolve op under it
@@ -79,6 +107,12 @@ int KVNvmeTier::open(const Cfg& c) {
     clock_        = 0;
     pending_      = 0;
     wb_.clear();
+    hot_          = HotCfg{};   /* the policy is armed by hot_cfg(), never by open() */
+    hot_on_       = false;
+    hot_epoch_    = 0;
+    hot_mark_.clear();
+    hot_ids_.clear();
+    retiring_.clear();
     open_         = true;
     return RAD_OK;
 }
@@ -93,6 +127,11 @@ void KVNvmeTier::close() {
         row_map_.clear();
         bad_.clear();
         free_rows_.clear();
+        hot_mark_.clear();
+        hot_ids_.clear();
+        retiring_.clear();
+        hot_on_ = false;
+        hot_epoch_ = 0;
     }
     std::free(stage_);
     stage_ = nullptr;
@@ -191,8 +230,9 @@ int32_t KVNvmeTier::choose_row(int32_t /*block*/) {
     /* A FREE row only. The tier never reuses a row on its own: the engine issues a step ahead, so a
      * launch still in flight on the card may be reading any row this side still maps, and re-scattering
      * one under it would serve another block's bytes (the hazard bks.h's slot rule names for slots).
-     * The only statement that nothing reads a block any more is the caller's evict(), which is what
-     * puts its row back here; the hot-cache policy that decides WHEN to evict is S3. */
+     * The statement that nothing reads a block any more is the caller's: evict() for one row, and a
+     * quiesce point (hot_step, this file's "the hot-cache policy") for the policy's LRU -- which is
+     * why the policy's victims go through lower_row() and come back one step later, never here. */
     if (free_rows_.empty()) return -1;
     const int32_t r = free_rows_.back();   /* lowest first */
     free_rows_.pop_back();
@@ -206,6 +246,7 @@ void KVNvmeTier::release_row(int32_t row) {
     row_[(size_t)row].block = -1;
     row_[(size_t)row].pinned = 0;
     row_[(size_t)row].lru = 0;
+    row_[(size_t)row].kind = (uint8_t)KVRowKind::Free;
     free_rows_.push_back(row);
     ++evictions;
 }
@@ -215,8 +256,15 @@ int KVNvmeTier::write_back(int32_t block) {
     if (block < 0 || (int64_t)block >= blocks_) return RAD_E_INVAL;
     if (!mirror_ || layer_stride_ <= 0) return RAD_E_STATE;   /* S2's authority is the mirror */
     std::lock_guard<std::mutex> lk(mu_);
-    if (store_.extent_of((uint64_t)block) >= 0) return RAD_OK;   /* already there */
-    /* One aligned pitch buffer per write in flight: the store reads it until done() reports it. */
+    return store_block(block);
+}
+
+int KVNvmeTier::store_block(int32_t block) {
+    /* Write-on-eviction, shared by evict() and the policy's lowering: a row about to be reused first
+     * makes sure its block's bytes are in the store. A block already there costs nothing (the rows
+     * are clean copies). */
+    if (store_.extent_of((uint64_t)block) >= 0) return RAD_OK;
+    if (!mirror_ || layer_stride_ <= 0) return RAD_OK;   /* S2/S3: the mirror still holds the bytes */
     Wb w;
     w.block = block;
     w.buf.reset(aligned_new(store_.pitch()));
@@ -230,11 +278,66 @@ int KVNvmeTier::write_back(int32_t block) {
     wb_.push_back(std::move(w));
     ++pending_;
     ++write_backs;
-    if (ev != KVNvmeStore::kNoneTag) {
-        /* The store's ring dropped this block's extent. Its row still holds the bytes, so nothing is
-         * lost: the row stays valid and a later eviction writes the block back again (extent_of is
-         * -1 then). */
+    (void)ev;   /* the store's ring dropped a block's extent: that block's row still holds the bytes */
+    return RAD_OK;
+}
+
+int KVNvmeTier::fill_row(int32_t row, int32_t block, int64_t* fetched, bool probe) {
+    if (fetched) *fetched = 0;
+    /* The extent first: the store checks the payload's CRC on every read, so a torn or foreign
+     * extent is absent and this falls through to the mirror -- never a wrong row. */
+    const int32_t ext = store_.extent_of((uint64_t)block);
+    if (ext >= 0) {
+        int64_t bytes = store_.pitch();
+        std::memset(stage_, 0, (size_t)store_.pitch());
+        const int rc = store_.read(ext, (uint64_t)block, stage_, &bytes);
+        if (rc == RAD_OK && bytes == block_bytes_ * n_layers_) {
+            scatter_row(row, stage_);
+            row_[(size_t)row].block = block;
+            row_[(size_t)row].kind  = (uint8_t)KVRowKind::Selected;
+            row_[(size_t)row].lru   = ++clock_;
+            /* The row's bytes are visible before the word that names them: the resolve reads
+             * row_map[block] over the link and then the row (design §2 "I/O path"). */
+            std::atomic_thread_fence(std::memory_order_release);
+            row_map_[(size_t)block] = row;
+            ++from_store;
+            if (fetched) *fetched = 1;
+            return RAD_OK;
+        }
+        if (rc == RAD_E_IO) {
+            /* The driver refused the transfer: the store's bytes are unread, which is not a verdict on
+             * them. The caller gives the row back and reports; its next step retries. */
+            ++io_fail;
+            return RAD_E_IO;
+        }
+        /* RAD_E_STATE: absent, or the payload's CRC did not match. A block whose extent is in the
+         * store's index but whose bytes are not its own is the failure the tier must never serve, so
+         * it is marked bad and the step fails by name. A PROBE (the policy's prefetch) reports the
+         * same verdict without condemning the block: only a step that actually reads it may. */
+        if (!probe) {
+            bad_[(size_t)block] = 1;
+            ++bad_blocks;
+        }
+        return RAD_E_STATE;
     }
+
+    /* No extent yet: the host mirror is where the bytes are (S2 keeps it; S4 removes this arm). The
+     * copy is the same bytes the resolve reads from the mirror today, so the row is exact by
+     * construction. Its extent is written by the caller's evict() (write-on-eviction), never here: a
+     * block may still be the sequence's partial tail, and a partly written extent would be stale. */
+    if (!mirror_ || layer_stride_ <= 0) return RAD_E_STATE;
+    for (int64_t l = 0; l < n_layers_; ++l) {
+        const uint8_t* src = mirror_ + l * layer_stride_ + (int64_t)block * block_bytes_;
+        uint8_t* dst = plane_layer(l);
+        if (dst) std::memcpy(dst + (int64_t)row * block_bytes_, src, (size_t)block_bytes_);
+    }
+    row_[(size_t)row].block = block;
+    row_[(size_t)row].kind  = (uint8_t)KVRowKind::Selected;
+    row_[(size_t)row].lru   = ++clock_;
+    std::atomic_thread_fence(std::memory_order_release);   /* as above: bytes, then the presence word */
+    row_map_[(size_t)block] = row;
+    ++from_mirror;
+    if (fetched) *fetched = 1;
     return RAD_OK;
 }
 
@@ -246,71 +349,25 @@ int KVNvmeTier::ensure(int32_t block, int64_t* fetched) {
     std::lock_guard<std::mutex> lk(mu_);
     if (bad_[(size_t)block]) { ++fills_failed; return RAD_E_STATE; }
     if (row_map_[(size_t)block] >= 0) {
-        row_[(size_t)row_map_[(size_t)block]].lru = ++clock_;
+        KVNvmeRow& r = row_[(size_t)row_map_[(size_t)block]];
+        r.lru = ++clock_;
+        /* A prefetched row that a read adopts is the prefetch's hit: the prediction was right, and
+         * the row is the selection's from now on (design §2: "prefetched, promoted on use"). */
+        if (r.kind == (uint8_t)KVRowKind::Prefetched) {
+            r.kind = (uint8_t)KVRowKind::Selected;
+            ++prefetch_hit;
+        }
         ++row_hits;
         return RAD_OK;
     }
     const int32_t row = choose_row(block);
     if (row < 0) { ++rows_full; ++fills_failed; return RAD_E_NOMEM; }
-
-    /* The extent first: the store checks the payload's CRC on every read, so a torn or foreign
-     * extent is absent and this falls through to the mirror -- never a wrong row. */
-    const int32_t ext = store_.extent_of((uint64_t)block);
-    if (ext >= 0) {
-        int64_t bytes = store_.pitch();
-        std::memset(stage_, 0, (size_t)store_.pitch());
-        const int rc = store_.read(ext, (uint64_t)block, stage_, &bytes);
-        if (rc == RAD_OK && bytes == block_bytes_ * n_layers_) {
-            scatter_row(row, stage_);
-            row_[(size_t)row].block = block;
-            row_[(size_t)row].lru = ++clock_;
-            /* The row's bytes are visible before the word that names them: the resolve reads
-             * row_map[block] over the link and then the row (design §2 "I/O path"). */
-            std::atomic_thread_fence(std::memory_order_release);
-            row_map_[(size_t)block] = row;
-            ++from_store;
-            if (fetched) *fetched = 1;
-            return RAD_OK;
-        }
-        if (rc == RAD_E_IO) {
-            /* The driver refused the transfer: the store's bytes are unread, which is not a verdict on
-             * them. Give the row back and report; the caller's next step retries. */
-            free_rows_.push_back(row);
-            ++io_fail;
-            ++fills_failed;
-            return RAD_E_IO;
-        }
-        /* RAD_E_STATE: absent, or the payload's CRC did not match. A block whose extent is in the
-         * store's index but whose bytes are not its own is the failure the tier must never serve, so
-         * it is marked bad and the step fails by name. */
-        bad_[(size_t)block] = 1;
-        ++bad_blocks;
+    const int rc = fill_row(row, block, fetched);
+    if (rc != RAD_OK) {
+        free_rows_.push_back(row);   /* nothing was written into it: it is free again */
         ++fills_failed;
-        free_rows_.push_back(row);
-        return RAD_E_STATE;
     }
-
-    /* No extent yet: the host mirror is where the bytes are (S2 keeps it; S4 removes this arm). The
-     * copy is the same bytes the resolve reads from the mirror today, so the row is exact by
-     * construction. Its extent is written by the caller's evict() (write-on-eviction), never here: a
-     * block may still be the sequence's partial tail, and a partly written extent would be stale. */
-    if (!mirror_ || layer_stride_ <= 0) {
-        free_rows_.push_back(row);
-        ++fills_failed;
-        return RAD_E_STATE;
-    }
-    for (int64_t l = 0; l < n_layers_; ++l) {
-        const uint8_t* src = mirror_ + l * layer_stride_ + (int64_t)block * block_bytes_;
-        uint8_t* dst = plane_layer(l);
-        if (dst) std::memcpy(dst + (int64_t)row * block_bytes_, src, (size_t)block_bytes_);
-    }
-    row_[(size_t)row].block = block;
-    row_[(size_t)row].lru = ++clock_;
-    std::atomic_thread_fence(std::memory_order_release);   /* as above: bytes, then the presence word */
-    row_map_[(size_t)block] = row;
-    ++from_mirror;
-    if (fetched) *fetched = 1;
-    return RAD_OK;
+    return rc;
 }
 
 int KVNvmeTier::ensure_ids(const int32_t* ids, int64_t n, int64_t* fetched, int64_t* missing) {
@@ -343,22 +400,8 @@ int KVNvmeTier::evict(int32_t block) {
     if (row_[(size_t)row].pinned) return RAD_E_STATE;
     /* Write-on-eviction: the row's bytes go to the store before the row can be reused, so no block is
      * ever lost by a reuse. A block already in the store costs nothing (it is a clean copy). */
-    if (store_.extent_of((uint64_t)block) < 0 && mirror_ && layer_stride_ > 0) {
-        Wb w;
-        w.block = block;
-        w.buf.reset(aligned_new(store_.pitch()));
-        if (!w.buf) return RAD_E_NOMEM;
-        std::memset(w.buf.get(), 0, (size_t)store_.pitch());
-        gather_block(block, w.buf.get());
-        uint64_t ev = KVNvmeStore::kNoneTag;
-        const int32_t ext = store_.claim((uint64_t)block, &ev);
-        if (ext < 0) return RAD_E_STATE;   /* keep the row: the caller retries after drain() */
-        store_.write_async(ext, (uint64_t)block, w.buf.get());
-        wb_.push_back(std::move(w));
-        ++pending_;
-        ++write_backs;
-        (void)ev;
-    }
+    const int wrc = store_block(block);
+    if (wrc != RAD_OK) return wrc;   /* keep the row: the caller retries after drain() */
     release_row(row);
     return RAD_OK;
 }
@@ -389,8 +432,200 @@ void KVNvmeTier::flush() {
     drain();
 }
 
+/* ============================================================ the hot-cache policy (design §4 S3) */
+
+int KVNvmeTier::hot_cfg(const HotCfg& c) {
+    if (!open_ && c.on) return RAD_E_STATE;   /* the plane's geometry comes from open() */
+    std::lock_guard<std::mutex> lk(mu_);
+    hot_       = c;
+    hot_on_    = c.on && open_;
+    hot_epoch_ = 0;
+    hot_ids_.clear();
+    retiring_.clear();
+    if (hot_on_) hot_mark_.assign((size_t)blocks_, 0);
+    else         hot_mark_.clear();
+    return RAD_OK;
+}
+
+int64_t KVNvmeTier::pinned_rows() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    int64_t n = 0;
+    for (const KVNvmeRow& r : row_)
+        if (r.block >= 0 && r.pinned) ++n;
+    return n;
+}
+
+uint8_t KVNvmeTier::kind_of(int32_t block) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (block < 0 || (size_t)block >= row_map_.size()) return (uint8_t)KVRowKind::Free;
+    const int32_t row = row_map_[(size_t)block];
+    return row >= 0 ? row_[(size_t)row].kind : (uint8_t)KVRowKind::Free;
+}
+
+int32_t KVNvmeTier::victim_row() const {
+    /* THE GUARD's other half: only a row that is not pinned is ever a victim -- a pinned row holds a
+     * block the current hot set named, and a launch in flight may be reading it. Among the rest, the
+     * least recently used (lowest stamp) wins. A prefetched row is stamped before the selection's
+     * rows of the same step (the prefetch runs first), so an unused prediction is the first thing the
+     * LRU gives up and a selection row that has been used is the last. */
+    int32_t best = -1;
+    uint64_t best_lru = 0;
+    for (size_t r = 0; r < row_.size(); ++r) {
+        const KVNvmeRow& x = row_[r];
+        if (x.block < 0 || x.pinned) continue;
+        if (best < 0 || x.lru < best_lru) { best = (int32_t)r; best_lru = x.lru; }
+    }
+    return best;
+}
+
+void KVNvmeTier::lower_row(int32_t row) {
+    KVNvmeRow& r = row_[(size_t)row];
+    const int32_t b = r.block;
+    if (b >= 0) {
+        /* The bytes are not lost by the reuse: several layers of the block are gathered into the
+         * store first (write-on-eviction). If the store cannot take them -- every extent still
+         * writing -- the block's bytes are still in the host mirror, which is S2's/S3's authority;
+         * the next fill reads them from there. */
+        (void)store_block(b);
+        /* Lower the presence word AFTER the bytes are safe, with the same release order S2 publishes
+         * them in. The row itself is re-handed no earlier than hot_step(e + 1): THE GUARD, header. */
+        std::atomic_thread_fence(std::memory_order_release);
+        if ((size_t)b < row_map_.size() && row_map_[(size_t)b] == row) row_map_[(size_t)b] = -1;
+    }
+    if (r.kind == (uint8_t)KVRowKind::Prefetched) ++prefetch_drop;
+    r.block  = -1;
+    r.pinned = 0;
+    r.lru    = 0;
+    r.kind   = (uint8_t)KVRowKind::Free;
+    retiring_.push_back(row);   /* free at the NEXT hot_step, never in this one */
+}
+
+int KVNvmeTier::hot_step(const HotSet& s, int64_t* fetched, int64_t* missing) {
+    if (fetched) *fetched = 0;
+    if (missing) *missing = 0;
+    if (!open_ || !hot_on_) return RAD_OK;   /* off: S2's path, and nothing here has a row */
+    drain();
+    std::lock_guard<std::mutex> lk(mu_);
+    const uint64_t e = ++hot_epoch_;
+    int64_t got = 0, miss = 0;
+
+    /* 1. THE GUARD's reuse delay: the rows lowered at the previous step are free only now. A launch
+     * that could still have read their old presence words has completed since (the caller's quiesce
+     * points are one step apart), so nothing in flight can name them. */
+    for (int32_t r : retiring_)
+        if (r >= 0 && (size_t)r < row_.size() && row_[(size_t)r].block < 0) free_rows_.push_back(r);
+    retiring_.clear();
+
+    /* 2. This step's hot set: the sink ids, then the MOST RECENT local ids (the caller lists them
+     * oldest to newest), then the selection that just ran -- deduped, in pin order. */
+    hot_ids_.clear();
+    auto mark = [&](const int32_t* ids, int64_t n, int64_t limit, bool newest) {
+        if (!ids || n <= 0 || limit == 0) return;
+        if (limit < 0 || limit > n) limit = n;
+        const int64_t first = newest ? n - limit : 0;
+        for (int64_t k = 0; k < limit; ++k) {
+            const int32_t b = ids[first + k];
+            if (b < 0 || (int64_t)b >= blocks_) continue;
+            if (hot_mark_[(size_t)b] == (uint32_t)e) continue;   /* one id once, whatever list it came from */
+            hot_mark_[(size_t)b] = (uint32_t)e;
+            hot_ids_.push_back(b);
+        }
+    };
+    mark(s.sink, s.n_sink, hot_.sink, false);
+    mark(s.local, s.n_local, hot_.local, true);
+    mark(s.sel, s.n_sel, -1, false);
+
+    /* 3. Every row this step's hot set does not name goes back to the LRU: unpinned, Selected, its
+     * stamp kept, so the oldest of them is the first victim. A pin the CALLER took (pin()) is left
+     * alone -- this file only gives back what it took. */
+    for (KVNvmeRow& r : row_) {
+        if (r.block < 0 || r.kind != (uint8_t)KVRowKind::Pinned) continue;
+        if (hot_mark_[(size_t)r.block] == (uint32_t)e) continue;
+        r.pinned = 0;
+        r.kind   = (uint8_t)KVRowKind::Selected;
+        ++hot_unpins;
+    }
+
+    /* 4. The prefetch: the caller's prediction for the next step into FREE rows, unpinned and marked
+     * Prefetched, so a prediction that is not read is simply dropped (never a correctness problem:
+     * the row holds the mirror's or the store's CRC-checked bytes). It never evicts, and it never
+     * takes a row the hot set still needs: the rows left over after every hot id without one has its
+     * claim are the most it may fill. Running before the pins are taken is deliberate -- a prefetched
+     * row then carries the earlier stamp of the step, so an unused prediction is the LRU's first
+     * candidate rather than a selection row. A payload the store refuses is skipped here and reported
+     * by the step that actually reads the block. */
+    if (hot_.prefetch && s.next && s.n_next > 0) {
+        int64_t needy = 0;
+        for (int32_t b : hot_ids_)
+            if (row_map_[(size_t)b] < 0 && !bad_[(size_t)b]) ++needy;
+        int64_t room = (int64_t)free_rows_.size() - needy;
+        int64_t issued = 0;
+        for (int64_t i = 0; i < s.n_next && issued < hot_.prefetch_max && issued < room; ++i) {
+            const int32_t b = s.next[i];
+            if (b < 0 || (int64_t)b >= blocks_) continue;
+            if (row_map_[(size_t)b] >= 0 || bad_[(size_t)b]) continue;
+            const int32_t r = choose_row(b);
+            if (r < 0) break;                        /* the plane is full: prefetch takes nothing */
+            int64_t f = 0;
+            if (fill_row(r, b, &f, /*probe=*/true) != RAD_OK) { free_rows_.push_back(r); continue; }
+            row_[(size_t)r].kind   = (uint8_t)KVRowKind::Prefetched;
+            row_[(size_t)r].pinned = 0;
+            ++prefetch_issued;
+            ++issued;
+            got += f;
+        }
+    }
+
+    /* 5. The hot set's rows and pins. A hot id already in a row (the prefetch above may have just
+     * put it there: that is a prefetch hit) is pinned where it is; one without a row is filled now
+     * from the store (CRC checked) or the mirror -- the same bytes the resolve would have read. */
+    int rc = RAD_OK;
+    for (int32_t b : hot_ids_) {
+        if (bad_[(size_t)b]) { rc = RAD_E_STATE; break; }   /* the step must refuse it, as with ensure() */
+        const int32_t have = row_map_[(size_t)b];
+        if (have >= 0) {
+            KVNvmeRow& r = row_[have];
+            r.lru = ++clock_;
+            if (r.kind == (uint8_t)KVRowKind::Prefetched) ++prefetch_hit;
+            r.kind = (uint8_t)KVRowKind::Pinned;
+            if (!r.pinned) { r.pinned = 1; ++hot_pins; }
+            continue;
+        }
+        int32_t r = choose_row(b);
+        if (r < 0) {
+            /* No free row: take the LRU's oldest, which is a row of an EARLIER hot set and, by THE
+             * GUARD, is re-handed only at the next step -- so this hot id has no row this step and is
+             * served by S2's path (the store or the mirror). Not an error: ensure() keeps its
+             * RAD_E_NOMEM for a caller that wants the plane's state, and the policy's answer to a
+             * full plane is "read the mirror", never "rewrite a row a launch may name". */
+            r = victim_row();
+            if (r < 0) { ++hot_missing; ++miss; continue; }   /* every row is pinned: over capacity */
+            lower_row(r);
+            ++hot_evictions;
+            ++hot_missing;
+            ++miss;
+            continue;
+        }
+        int64_t f = 0;
+        const int frc = fill_row(r, b, &f);
+        if (frc != RAD_OK) {
+            free_rows_.push_back(r);
+            if (frc == RAD_E_STATE) { rc = RAD_E_STATE; break; }
+            continue;   /* RAD_E_IO: the driver refused; the block keeps no row and the step retries */
+        }
+        row_[(size_t)r].pinned = 1;
+        row_[(size_t)r].kind   = (uint8_t)KVRowKind::Pinned;
+        ++hot_pins;
+        got += f;
+    }
+
+    if (fetched) *fetched = got;
+    if (missing) *missing = miss;
+    return rc;
+}
+
 std::string KVNvmeTier::report() const {
-    char b[512];
+    char b[1024];
     std::snprintf(b, sizeof(b),
                   "nvme kv tier: %lld rows x %lld B (%lld layers, %lld B a block), id space %lld, "
                   "%lld extents of %lld B; hits %lld, from store %lld, from mirror %lld, evictions %lld, "
@@ -403,7 +638,19 @@ std::string KVNvmeTier::report() const {
                   (long long)write_backs.load(), (long long)bad_blocks.load(),
                   (long long)io_fail.load(), (long long)fills_failed.load(),
                   (long long)rows_full.load());
-    return std::string(b);
+    std::string out(b);
+    if (hot_on_) {
+        std::snprintf(b, sizeof(b),
+                      "\nnvme kv tier hot: sink %lld, local %lld, prefetch %s (%lld a step); pinned %lld, "
+                      "unpinned %lld, lru evictions %lld, missing %lld, prefetch issued %lld hit %lld drop %lld",
+                      (long long)hot_.sink, (long long)hot_.local, hot_.prefetch ? "on" : "off",
+                      (long long)hot_.prefetch_max, (long long)hot_pins.load(),
+                      (long long)hot_unpins.load(), (long long)hot_evictions.load(),
+                      (long long)hot_missing.load(), (long long)prefetch_issued.load(),
+                      (long long)prefetch_hit.load(), (long long)prefetch_drop.load());
+        out += b;
+    }
+    return out;
 }
 
 }  /* namespace rad */

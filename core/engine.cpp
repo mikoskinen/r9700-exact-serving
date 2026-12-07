@@ -2218,33 +2218,40 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
             RAD_ERR("%s", overflow_why.c_str());
         }
         stream_prev_[i] = r;
-        /* The tier's fetch driver, S2's read path (RADIANCE_KV_NVME, core/kvstream/nvmetier.h): the
-         * blocks the ring holds get a row now. A payload the store refuses marks its block bad and
-         * logs it by name; the block never gets a row, so no step can read it from one.
+        /* The tier's fetch driver, S2's read path and S3's hot step (RADIANCE_KV_NVME, and
+         * RADIANCE_KV_NVME_HOT for the policy: core/kvstream/nvmetier.h). The blocks the ring holds
+         * get a row now. A payload the store refuses marks its block bad and logs it by name; the
+         * block never gets a row, so no step can read it from one.
          *
          * THE GUARD (why this cannot corrupt a step that is already in flight, which the engine allows:
          * this commit runs while the card may have issued the next step): the driver only ever fills a
-         * FREE row, and the tier reuses a row ONLY through evict() -- the caller's statement that
-         * nothing reads the block any more. Nothing on the engine's side calls evict() in S2, so no row
-         * a launch can name is ever re-written under it; a plane with no free row answers RAD_E_NOMEM
-         * (counted `plane full`) and the block is simply read from the mirror. S3's policy must keep
-         * that rule: evict a row only when no launch in flight can still name its block. */
+         * FREE row, and a row is reused only on the caller's statement that nothing reads its block.
+         * With the policy off nothing on this side calls evict(), so no row a launch can name is ever
+         * rewritten. With it on, this call IS the statement -- it runs at the quiesce point the tier's
+         * policy requires (all launches that could name a row of an earlier step have completed: the
+         * copies read here were enqueued behind the step's last resolve) -- and the tier re-hands a
+         * lowered row no earlier than its next call, so a plane with no room answers "no row" (the
+         * block is read from the mirror) instead of rewriting a row a launch may name. */
         if (nvmetier_on() && sv->slot_block && stream_sel_stride_ > 0 && (int64_t)i < (int64_t)stream_sel_n_) {
             const int64_t w = sv->host_layer_stride > 0
                                   ? sv->slots * (sv->host_bytes / sv->host_layer_stride) : 0;
             if (w > 0 && w <= stream_sel_stride_) {
-                int64_t f = 0;
+                int64_t f = 0, miss = 0;
                 /* A refused payload is logged by name inside nvmetier_fetch, and the block is left
                  * with no row, so no launch can read it from one. */
-                (void)nvmetier_fetch(sv, stream_sel_p_ + i * stream_sel_stride_, w, &f);
+                (void)nvmetier_fetch(sv, stream_sel_p_ + i * stream_sel_stride_, w, &f, &miss);
                 stream_tier_fetched_ += f;
+                stream_tier_missing_ += miss;
             }
         }
     }
     if (stream_tier_fetched_ > 0 && (request_end || prefill_done)) {
-        RAD_INFO("nvme kv tier: %lld block(s) fetched into host rows since the last report; %s",
-                 (long long)stream_tier_fetched_, rad::nvmetier_report().c_str());
+        RAD_INFO("nvme kv tier: %lld block(s) fetched into host rows since the last report (%lld hot "
+                 "block(s) had no row); %s",
+                 (long long)stream_tier_fetched_, (long long)stream_tier_missing_,
+                 rad::nvmetier_report().c_str());
         stream_tier_fetched_ = 0;
+        stream_tier_missing_ = 0;
     }
     if (overflowed) {
         (void)lsched().fail_prefilling(overflow_why.c_str());

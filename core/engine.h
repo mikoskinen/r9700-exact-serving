@@ -731,11 +731,15 @@ private:
      * group's ring contents (slot_block: `slots` x layers i32) land in pinned memory with the
      * counters, and the commit hands them to the group's tier, which makes those blocks resident in
      * host rows. The next step's resolve then reads them from a row; nothing here predicts a
-     * selection, so no byte a step reads depends on this. [n_kv_groups][stream_sel_stride_] i32. */
+     * selection, so no byte a step reads depends on this. With RADIANCE_KV_NVME_HOT=1 the same call
+     * is the tier's hot step: the ids are pinned (the selection that just ran) and the rest of the
+     * plane is LRU, at the quiesce point that call requires.
+     * [n_kv_groups][stream_sel_stride_] i32. */
     int32_t*                stream_sel_p_ = nullptr;
     int64_t                 stream_sel_stride_ = 0;   /* i32 a group in stream_sel_p_ */
     int64_t                 stream_sel_n_ = 0;        /* groups in stream_sel_p_ (a selection that needs more is re-allocated) */
     int64_t                 stream_tier_fetched_ = 0; /* rows the tier filled since the last report */
+    int64_t                 stream_tier_missing_ = 0; /* hot ids that had no row since the last report */
     int  stream_probe_issue(const RadBatch* b);
     int  stream_probe_take(const RadBatch* b, bool prefill_done, bool request_end);
     void stream_report(const char* when, const StreamRead& r, const StreamRead& prev);
