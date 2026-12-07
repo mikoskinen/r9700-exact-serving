@@ -145,6 +145,17 @@ CHAIN 6 IN FLIGHT (22:02): g6-mir (mirror fast, KVS_CTX 5,592,404, must be 7/7 a
 say 1 list) -> g6-nm32 (NOMIRROR 5x1M identity + 1M cold with KVNVME_STAGE_TRACE=1). Out:
 runs/g6-mir.out, runs/g6-nm32.out; chain log logs/gatec-chain6.log.
 
+## CHAIN 6 RESULT AND THE RIDE FIX (07.12. 22:07, core 11d3c003, commit db642a18)
+g6-mir: **SMOKE 7/7, rc 0** (mirror control green on the third-shape core). g6-nm32: the 1M cell
+failed in 3.5 min with the NAMED line `a bounded DMA batch of the stage fill did not complete within
+20 s (the DMA queue's own word)` -> the loud path exited. Root cause: the batch's list still took a
+RIDE as its mark, and a ride is released by the compute stream -- the stream that can be parked
+behind the AR kernel. Fix: a split batch now passes rad_xp_list a NULL mark (starts at once; the
+ring's room check, DMA progress, is the backpressure; one batch outstanding thanks to the per-batch
+word). The tail keeps the pipe's ride/arm/event protocol; unsplit fills byte for byte.
+CHAIN 7 IN FLIGHT (22:08): g7-mir (must stay 7/7) -> g7-nm32 (NOMIRROR 5x1M identity + 1M cold,
+stage trace). Out: runs/g7-mir.out, runs/g7-nm32.out; log logs/gatec-chain7.log.
+
 ## ONE open item
 Fix e3601863's host-spin wait in `arm_and_submit` (mechanism above), rerun the mirror fast cell, the
 NOMIRROR d1 cell, then the gate C chain (cells i–vi); F1/F2/F3 only after.
