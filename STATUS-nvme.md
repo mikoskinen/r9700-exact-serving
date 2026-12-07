@@ -94,10 +94,13 @@ and libavx.so **babee687**. EVERY passing bracket arm (c-b41c5a13 16:48, c-43080
 ran the OLD X scripts WITHOUT the libref/libavx mounts; every wedging arm after 16:57 ran with them.
 That is the one environment delta between the passing and wedging runs; the plugins themselves did
 not change today.
-ENVIRONMENT CONTROL IN FLIGHT: core b41c5a13 on TODAY's kit (gatec-bisect -> Y script, both mounts),
-mirror fast cell env-b41. WEDGE -> the mounts/material are a confound and every post-16:57 comparison
-must be redone with the X script (no libref/libavx mounts); PASS -> environment clean, run the clean
-pair (clean 7a6afd4f / 4f097f07 builds in separate fresh build dirs).
+ENVIRONMENT CONTROL DONE: core b41c5a13 on TODAY's kit (Y script, both mounts) PASSES -- SMOKE rc 0,
+7 phases, 0 wedges (env-b41, 19:03). The environment/mounts are CLEAN; the regression is the core.
+NEXT: the clean pair -- rebuild 7a6afd4f and 4f097f07 each in its OWN FRESH build directory
+(cmake configure + ninja there, never the shared bld-core-qnvme; touch-all not needed in a fresh
+dir), strip, mirror fast cell each. Clean 7a6afd4f PASS + clean 4f097f07 WEDGE re-establishes the
+e3601863 boundary; anything else -> the axis is build provenance, not the commit, and the next
+step is a clean build of the tip vs b41c5a13 with a diff of the object set.
 
 ## ONE open item
 Fix e3601863's host-spin wait in `arm_and_submit` (mechanism above), rerun the mirror fast cell, the
