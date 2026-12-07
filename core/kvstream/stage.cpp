@@ -351,12 +351,29 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
             int64_t c = std::min(lim - pos, bb - in_blk);
             c = std::min(c, (int64_t)b->bytes - dst_off);      /* never past the stage slot */
             if (c <= 0) return;
+            /* MERGE: consecutive blocks whose rows are consecutive are one contiguous readable
+             * span (plane + r*bb), so they go out as ONE descriptor. A 1M-token pass would
+             * otherwise hand the DMA ring a descriptor a block -- tens of thousands a list, and
+             * the ring stalls (07.12 gate C: the cold 1M cell hung on a full DMA ring under
+             * NOMIRROR while the mirror mode, which copies CST's runs whole, decoded the same
+             * cell). The bytes and their order are the copy above, byte for byte. */
+            int64_t cur = c;
+            if (in_blk == 0 && c == bb) {
+                while (pos + cur < lim && dst_off + cur < (int64_t)b->bytes) {
+                    const int64_t nb = (pos + cur) / bb;
+                    const int32_t nr = nb < st->host_layer_stride / bb ? rowmap[nb] : -1;
+                    if (nr < 0 || (int64_t)nr >= plane_rows) break;
+                    if ((int64_t)nr != (int64_t)r + (cur / bb)) break;
+                    if ((int64_t)b->bytes - (dst_off + cur) < bb) break;
+                    cur += std::min(lim - (pos + cur), bb);
+                }
+            }
             o->src.push_back((uint64_t)(uintptr_t)(plane + (int64_t)r * bb + in_blk));
             o->dst.push_back((uint64_t)(uintptr_t)((uint8_t*)b->base + dst_off));
-            o->len.push_back((uint64_t)c);
-            o->bytes += c;
-            pos += c;
-            dst_off += c;
+            o->len.push_back((uint64_t)cur);
+            o->bytes += cur;
+            pos += cur;
+            dst_off += cur;
         }
     };
     auto add = [&](int64_t off, int64_t n) {
