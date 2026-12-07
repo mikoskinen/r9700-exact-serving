@@ -216,6 +216,8 @@ int KVNvmeTier::open(const Cfg& c) {
             }
         }
     }
+    blkdbg_ = std::getenv("RADIANCE_KV_NVME_BLKDBG") != nullptr;
+    ev_.clear(); ev_seq_ = 0;
     open_         = true;
     return RAD_OK;
 }
@@ -356,6 +358,7 @@ int KVNvmeTier::reserve_rows(const int32_t* blocks, int64_t n, int64_t* reserved
              * epoch is what tells a deferred free of the id's earlier incarnation apart from this
              * one (see forget_block). */
             row_[(size_t)row_map_[(size_t)b]].res_epoch = epoch;
+            note_ev("reserve(rearm)", b, row_map_[(size_t)b], (int64_t)epoch, 0);
             continue;
         }
         const int32_t r = choose_row(b);
@@ -365,6 +368,7 @@ int KVNvmeTier::reserve_rows(const int32_t* blocks, int64_t n, int64_t* reserved
         x.pinned = 1;
         x.kind   = (uint8_t)KVRowKind::Reserved;
         x.res_epoch = epoch;
+        note_ev("reserve(new)", b, r, (int64_t)epoch, 0);
         x.lru    = ++clock_;
         /* The presence word is published now, before the step is released; the row's CONTENT is
          * written by the device store of that same step, whose work is ordered before the resolve
@@ -419,8 +423,41 @@ int32_t KVNvmeTier::choose_row(int32_t /*block*/) {
     return r;
 }
 
+void KVNvmeTier::note_ev(const char* act, int32_t block, int32_t row, int64_t a, int64_t b) {
+    if (!blkdbg_) return;
+    if (ev_.size() < 16384)
+        ev_.push_back(Ev{ ++ev_seq_, block, row, a, b, act });
+    else
+        ev_[(size_t)(ev_seq_++ & 16383u)] = Ev{ ev_seq_, block, row, a, b, act };
+}
+
+/* The whole recorded history of one block, plus its live state: the actor of every transition
+ * (the plan that reserved, the fill's source, the policy's unpin, the free hook, the deferred
+ * epoch). Printed for the block a strict refusal stops on. */
+void KVNvmeTier::dump_block(int32_t block) const {
+    if (!blkdbg_) return;
+    const int32_t r = row_of(block);
+    std::fprintf(stderr, "radiance: kv tier blkdbg: HISTORY block %d: row %d kind %d pinned %d final %d bad %d ext %d evs %llu\n",
+                 block, r,
+                 r >= 0 ? (int)row_[(size_t)r].kind : -1,
+                 r >= 0 ? (int)row_[(size_t)r].pinned : -1,
+                 (int)(block >= 0 && (size_t)block < final_.size() && final_[(size_t)block]),
+                 (int)(block >= 0 && (size_t)block < bad_.size() && bad_[(size_t)block]),
+                 (int)store_.extent_of((uint64_t)block), (unsigned long long)ev_seq_);
+    const size_t n = ev_.size();
+    for (size_t k = 0; k < n; ++k) {
+        const size_t i = n <= 16384 ? k : (size_t)((ev_seq_ + 1 + k) & 16383u);
+        const Ev& e = ev_[i];
+        if (e.block == block)
+            std::fprintf(stderr, "radiance: kv tier blkdbg:   #%llu %s row %d a %lld b %lld\n",
+                         (unsigned long long)e.seq, e.act, e.row, (long long)e.a, (long long)e.b);
+    }
+    std::fflush(stderr);
+}
+
 void KVNvmeTier::release_row(int32_t row) {
     const int32_t b = row_[(size_t)row].block;
+    note_ev("release_row(evict)", b, row, 0, 0);
     if (b >= 0 && b < blocks_ && row_map_[(size_t)b] == row)
         row_map_[(size_t)b] = -1;
     row_[(size_t)row].block = -1;
@@ -527,8 +564,10 @@ int KVNvmeTier::forget_block(int32_t block) {
      * Reserved (reserve_rows is the only site), so the mirror mode's rule stands unchanged. */
     if (row >= 0 && row_[(size_t)row].kind == (uint8_t)KVRowKind::Reserved) {
         defer_next_.emplace_back(block, row_[(size_t)row].res_epoch);
+        note_ev("forget->defer", block, row, (int64_t)row_[(size_t)row].res_epoch, 0);
         return RAD_OK;
     }
+    note_ev("forget", block, row, row >= 0 ? (int64_t)row_[(size_t)row].pinned : -1, 0);
     if (row >= 0) forget_row(row);
     /* An extent that is still being written cannot be released here (the store's release only takes a
      * resident one); it is released by the first completion of this id's NEXT incarnation, below,
@@ -547,6 +586,7 @@ int KVNvmeTier::note_complete(const int32_t* blocks, int64_t n) {
         if (b < 0 || (int64_t)b >= blocks_ || final_[(size_t)b]) continue;
         final_[(size_t)b] = 1;
         const int32_t row = row_map_[(size_t)b];
+        note_ev("note_complete", b, row, 0, 0);
         if (std::getenv("RADIANCE_KV_NVME_BLKDBG"))
             std::fprintf(stderr, "radiance: kv tier blkdbg: complete block %d (row %d, kind %d)\n", b, row,
                          row >= 0 ? (int)row_[(size_t)row].kind : -1);
@@ -582,7 +622,11 @@ int KVNvmeTier::complete_blocks(const int32_t* blocks, int64_t n, int64_t* queue
             const int32_t b = d.first;
             if (b < 0 || (int64_t)b >= blocks_) continue;
             const int32_t r = row_map_[(size_t)b];
-            if (r >= 0 && row_[(size_t)r].res_epoch > d.second) continue;   /* re-reserved since */
+            if (r >= 0 && row_[(size_t)r].res_epoch > d.second) {
+                note_ev("defer(cancel:re-reserved)", b, r, (int64_t)row_[(size_t)r].res_epoch, (int64_t)d.second);
+                continue;
+            }
+            note_ev("defer(apply)", b, r, (int64_t)d.second, 0);
             final_[(size_t)b] = 0;
             bad_[(size_t)b]   = 0;
             ext_inc_[(size_t)b] = 0;
@@ -601,6 +645,7 @@ int KVNvmeTier::complete_blocks(const int32_t* blocks, int64_t n, int64_t* queue
                 const int32_t ext = store_.extent_of((uint64_t)b);
                 if (ext >= 0) store_.release(ext, (uint64_t)b);
                 final_[(size_t)b] = 1;
+                note_ev("complete", b, row_map_[(size_t)b], 0, 0);
                 /* A row the device wrote while the block was its sequence's tail now holds the
                  * block's FINAL bytes, which are immutable: it stops being a pinned tail and joins
                  * the ordinary rows, so the policy may reclaim it (only after write-on-eviction has
@@ -846,6 +891,7 @@ int KVNvmeTier::ensure(int32_t block, int64_t* fetched) {
             ++prefetch_hit;
         }
         ++row_hits;
+        note_ev("ensure(hit)", block, row_map_[(size_t)block], (int64_t)r.kind, 0);
         return RAD_OK;
     }
     /* A row may hold a block only once its bytes are FINAL (header, "incarnation"): a block still
@@ -860,11 +906,13 @@ int KVNvmeTier::ensure(int32_t block, int64_t* fetched) {
          * `not_final` is the truth for this case; `absent` means a FINAL block the store does not
          * hold, which is the failure NOMIRROR must report. */
         ++not_final;
+        note_ev("ensure(not_final)", block, -1, 0, 0);
         return RAD_OK;
     }
     const int32_t row = choose_row(block);
     if (row < 0) { ++rows_full; ++fills_failed; return RAD_E_NOMEM; }
     const int rc = fill_row(row, block, fetched);
+    note_ev(rc == RAD_OK ? "ensure(fill:store)" : "ensure(fill refused)", block, row, (int64_t)rc, 0);
     if (rc != RAD_OK) {
         free_rows_.push_back(row);   /* nothing was written into it: it is free again */
         ++fills_failed;
@@ -1239,6 +1287,7 @@ int32_t KVNvmeTier::victim_row() const {
 }
 
 void KVNvmeTier::lower_row(int32_t row) {
+    note_ev("lower_row(hot LRU)", row_[(size_t)row].block, row, 0, 0);
     KVNvmeRow& r = row_[(size_t)row];
     const int32_t b = r.block;
     if (b >= 0) {
@@ -1304,6 +1353,7 @@ int KVNvmeTier::hot_step(const HotSet& s, int64_t* fetched, int64_t* missing) {
         if (hot_mark_[(size_t)r.block] == (uint32_t)e) continue;
         r.pinned = 0;
         r.kind   = (uint8_t)KVRowKind::Selected;
+        note_ev("hot_unpin", r.block, (int32_t)(&r - row_.data()), 0, 0);
         ++hot_unpins;
     }
 

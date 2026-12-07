@@ -536,6 +536,18 @@ private:
     int64_t                pending_ = 0;
     uint8_t*               stage_ = nullptr;   /* pitch bytes, 4 KiB-aligned: one extent */
 
+    /* BLKDBG (RADIANCE_KV_NVME_BLKDBG): a ring of row-map transitions with the actor that made
+     * each one, for naming the block a strict refusal stops on (design 1206, gate C). Off by
+     * default: one branch a transition when unset. */
+    struct Ev { uint64_t seq; int32_t block; int32_t row; int64_t a; int64_t b; const char* act; };
+    std::vector<Ev> ev_;
+    uint64_t        ev_seq_ = 0;
+    bool            blkdbg_ = false;
+    void note_ev(const char* act, int32_t block, int32_t row, int64_t a = 0, int64_t b = 0);
+public:
+    void dump_block(int32_t block) const;
+private:
+
     /* The O_DIRECT read pool (RADIANCE_KV_NVME_READ_POOL). Null when off: every read path line is the
      * sequential one. Built in open() with the store's pitch; destroyed in close() before the store. */
     std::unique_ptr<KVDirectReadPool> pool_;

@@ -2329,6 +2329,8 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
         const int32_t* c = stream_ctl_p_ + i * 16;
         if (c[13] != 0) {
             const KVGroupPlan* gp = ranks_[0]->kv.plan((int32_t)b->kv[i].group);
+            /* BLKDBG: the refused block's history with the actor of every transition. */
+            if (rad_kv_nvme_dump_block) rad_kv_nvme_dump_block((const void*)sv, (long long)c[14]);
             RAD_ERR("nvme kv tier: the strict resolve refused block %d with no row (group '%s', step "
                     "%d): the selection names a block the tier can hold neither in a row nor from the "
                     "store, so the step is served from neither. Check RADIANCE_KV_NVME_ROWS >= the "
