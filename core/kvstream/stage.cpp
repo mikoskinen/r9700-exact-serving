@@ -98,6 +98,11 @@ const std::vector<KVStageRun>* kvstream_pass_stage_runs(Ctx* c, const RadBatch* 
         }
     }
     if (!kb->has_ride_runs) return nullptr;
+    /* A RING pass stages nothing (its selection resolves into the ring), even though the seam
+     * still records the step's bound ranges on the binding for a later staged pass of the step.
+     * Fetching them here would fill rows with a whole history a decode step never reads -- and
+     * under NOMIRROR, past RADIANCE_KV_NVME_ROWS, fail the step on a row the pass does not need. */
+    if (kv_pass_view(b->phase, b->n_tok, b->n_seq, b->n_spec) != KVView::Stage) return nullptr;
     return kvstream_ride_step(b) ? &kb->stage_runs_ride : &kb->stage_runs_full;
 }
 
