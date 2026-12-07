@@ -28,8 +28,13 @@
   (passing core: ar_fence=29, ar_laneblocks=8, arw_rows=1054, sp_route=18918920, ar_sdma=1,
   sched_bi_chunk=5; wedging cores: ar_fence=1, ar_laneblocks=12, arw_rows=30, sp_route=44544,
   ar_xpush=1, hc_sp=2, sched_bi_chunk=6) with the same kit env and plugins -- the plugin then picks a
-  different AR form. Bisect the core's fn4 defaults (core/runtime/fn4_switch.cpp) or the start's
-  env/defaults.env effective set, not the tier code.
+  different AR form. POST readbacks are IDENTICAL in both arms (fn4-start.json: ar_fence 1,
+  sp_route 44544, ar_laneblocks 12, arw_rows 30, sched_bi_chunk 6 -- the BISPPOST set), while the
+  EFFECTIVE start line differs (passing core: 29 / 18918920 / 8 / 1054 / 5). So the 29-set reached
+  the old core from the container env and the new core neither receives nor applies it: the one-cell
+  test is the wedging core with the 29-set forced (RADIANCE_FN4_AR_FENCE=29 RADIANCE_FN4_SP_ROUTE=
+  18918920 RADIANCE_FN4_AR_LANE_BLOCKS=8 RADIANCE_FN4_ARW_ROWS=1054 RADIANCE_FN4_AR_SDMA=1 in LEVENV,
+  or the same as POST words), mirror fast cell.
 
 ## ONE open item
 The AR wedge's core-side cause: bisect the core's fn4 defaults between b41c5a13 (passes) and 78d00e08
