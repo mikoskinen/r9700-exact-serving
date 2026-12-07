@@ -38,6 +38,8 @@ struct RadCtx { };
 
 namespace rad {
 
+class RankBarrier;   /* runtime/rank_barrier.h: a rank fault aborts it (Ctx::step_fail) */
+
 class Registry;
 struct XpState;
 struct XpLayer;
@@ -244,6 +246,10 @@ struct CtxDesc {
     int             rank        = 0;
     int             world_size  = 1;
     int             device      = 0;        /* the one device this rank owns */
+    /* The engine's rank barrier: a step failure taken on this rank's thread aborts it, so the
+     * step thread leaves its join and reports by name instead of waiting for a rank that has
+     * stopped issuing (07.12. audit). Null in a test with no barrier. */
+    RankBarrier*    barrier     = nullptr;
     RadStream       stream      = nullptr;  /* null: the Ctx creates its own compute stream */
     ResidencyTable* residency   = nullptr;  /* null in the all-in-VRAM case */
     ArchStepFn      arch_step   = nullptr;  /* the architecture plugin's rad_arch_step */
@@ -295,6 +301,8 @@ public:
     int issue(rad_op h, const RadOperand* opd, int n_opd, int64_t n);
     /* A weight stager for the passes it arms for (runtime/stager.h); null for none. */
     void set_stager(OpStager* s) { stager_ = s; }
+    /* The engine's rank barrier, for the loud failure path (Ctx::step_fail aborts it). */
+    void set_barrier(RankBarrier* b) { barrier_ = b; }
 
     /* ---------------------------------------------------------- the step driver */
     /* Sets the batch and calls the architecture plugin's rad_arch_step. Under tensor parallel each
@@ -1005,6 +1013,7 @@ private:
 
     int         step_status_ = RAD_OK;
     std::string step_fail_;
+    RankBarrier* barrier_ = nullptr;   /* see set_barrier; a fault aborts it at once */
 
     int64_t n_issues_ = 0;
     int64_t n_stream_waits_ = 0;

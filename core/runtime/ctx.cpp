@@ -126,6 +126,7 @@ int Ctx::init(const CtxDesc& d) {
     residency_ = d.residency;
     registry_ = d.registry;
     kv_        = d.kv;
+    barrier_   = d.barrier;
     arch_step_ = d.arch_step;
     arch_pass_key_ = d.arch_pass_key;
     profiling_ = d.profile_ops;

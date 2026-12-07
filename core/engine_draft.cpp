@@ -811,7 +811,7 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
         barrier_->arrive_and_wait();
         const auto tD = std::chrono::steady_clock::now();
 
-        int st = step_status_.load(std::memory_order_acquire);
+        int st = rank_fault(step_status_.load(std::memory_order_acquire));
         if (st < 0) {
             RAD_ERR("drafter '%s': pass %d of step %d failed: %s -- the engine cannot continue",
                     drafter_.name, rd, step, rad_strerror(st));
@@ -1135,7 +1135,7 @@ int Engine::block_pass(const RadBatch* db, const char* what, int step) {
     step_batch_.store(db, std::memory_order_release);
     barrier_->arrive_and_wait();
     barrier_->arrive_and_wait();
-    const int s = step_status_.load(std::memory_order_acquire);
+    const int s = rank_fault(step_status_.load(std::memory_order_acquire));
     if (s < 0)
         RAD_ERR("drafter '%s': %s pass of step %d failed: %s -- the engine cannot continue",
                 drafter_.name, what, step, rad_strerror(s));

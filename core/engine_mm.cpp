@@ -163,7 +163,7 @@ int Engine::run_encodes() {
             step_batch_.store(b, std::memory_order_release);
             barrier_->arrive_and_wait();
             barrier_->arrive_and_wait();
-            const int st = step_status_.load(std::memory_order_acquire);
+            const int st = rank_fault(step_status_.load(std::memory_order_acquire));
             if (st < 0) {
                 RAD_ERR("encoder pass failed: %s -- the engine cannot continue", rad_strerror(st));
                 return st;

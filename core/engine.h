@@ -404,6 +404,12 @@ private:
      * by fail_loop(); read by the server watcher to stop HTTP and by serve() to return it. */
     std::atomic<int>              loop_status_{RAD_OK};
     int  fail_loop(int st);
+    /* A rank-thread fault aborted the barrier mid-pass (Ctx::step_fail/abort_step*): its peers
+     * may be wedged in a device collective, so the step thread reports the rank's message by
+     * name and the failure path exits the process instead of hanging at shutdown (07.12. audit). */
+    int  rank_fault(int st);
+    bool rank_fault_ = false;
+    std::string rank_fault_why_;
 
     /* This step's scored rows (Request::token_scores): a logits row and the result it fills.
      * Written by the scheduler thread while the ranks are parked, read by them during the step,

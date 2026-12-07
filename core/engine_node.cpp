@@ -2170,6 +2170,9 @@ int Engine::follower_loop() {
             issue_sched_.store(&ls, std::memory_order_release);
             if (split) pp_set_pass(lane, RAD_PP_PART_SEG, parts[k].first, parts[k].second, band, 0, tband, rband, rkeys);
             else pp_set_pass(lane, RAD_PP_PART_WHOLE, 0, 0, band, 0, tband, rband, rkeys);
+            /* kv nvme S6: a follower can hold streamed KV (batch_wire rebases the group's views per
+             * rank), so its passes take the same group fetch before the release as the leader's. */
+            if (const int fs = kvstream_stage_fetch(ls, b); fs < 0) return fail_loop(fs);
             issue_what_.store(kIssueFollower, std::memory_order_release);
             step_batch_.store(b, std::memory_order_release);
             if (pp_ni_) pp_ni_->begin();      /* tp8 dev D8: the ranks are parked, rank 0's stream is this thread's */
@@ -2185,7 +2188,7 @@ int Engine::follower_loop() {
                     return fail_loop(RAD_E_DEVICE);
                 }
             }
-            st = step_status_.load(std::memory_order_acquire);
+            st = rank_fault(step_status_.load(std::memory_order_acquire));
             if (st < 0) break;
         }
         pp_set_pass(lane, RAD_PP_PART_WHOLE);
@@ -2204,7 +2207,7 @@ int Engine::follower_loop() {
             const RadPpRing* x2 = pp_send_[lane * RAD_PP_N_RINGS + RAD_PP_X2];
             if (x1 && x2 && x1->taken_ns && x2->ready_ns) pp_stamp("mid", lane, sstep, x1->taken_ns, x2->ready_ns);
         }
-        st = step_status_.load(std::memory_order_acquire);
+        st = rank_fault(step_status_.load(std::memory_order_acquire));
         if (st < 0) {
             RAD_ERR("follower step %d failed: %s -- the pipeline cannot continue", sstep, rad_strerror(st));
             pp_link_->fail(fmt("the follower's step %d failed: %s", sstep, rad_strerror(st)));

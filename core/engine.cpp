@@ -822,6 +822,7 @@ void Engine::rank_loop(int index) {
     if (r.ctx.bind_thread() < 0 || (r.bg_ready && r.bg_ctx.bind_thread() < 0)) {
         RAD_ERR("rank %d: could not bind its device", index);
         step_status_.store(RAD_E_DEVICE, std::memory_order_release);
+        barrier_->abort();
     }
 
     for (;;) {
@@ -840,6 +841,7 @@ void Engine::rank_loop(int index) {
             if (!mine) {
                 RAD_ERR("rank %d: the builder has no batch for this rank", index);
                 step_status_.store(RAD_E_STATE, std::memory_order_release);
+                barrier_->abort();   /* loud: the step thread reports it instead of joining */
                 barrier_->arrive_and_wait();
                 continue;
             }
@@ -961,6 +963,7 @@ void Engine::rank_loop(int index) {
             if (s < 0) {
                 RAD_ERR("rank %d step %d: %s", index, b->step, r.cx().step_error());
                 step_status_.store(s, std::memory_order_release);
+                barrier_->abort();   /* loud: a stopped issuer must not leave its peers in a collective */
             } else if (b->n_out > 0 && what != kIssueModel && what != kIssueFollower) {
                 /* Wait for the scheduler's sampler staging, which runs while the device executes
                  * the forward pass enqueued above, so the wait is hidden behind device work. */
@@ -991,6 +994,7 @@ void Engine::rank_loop(int index) {
                     if (s < 0) {
                         RAD_ERR("rank %d step %d: sampler: %s", index, b->step, rad_strerror(s));
                         step_status_.store(s, std::memory_order_release);
+                        barrier_->abort();
                     }
                 }
             }
@@ -1077,9 +1081,21 @@ int Engine::prepare_release(const RadBatch* b, bool switches) {
      * the 100 ms arbiter tick, because the step is about to run; safe because every rank thread is
      * parked. */
     for (size_t i = 1; i < ranks_.size(); ++i) {
-        if (rad_dev_set(ranks_[i]->device) < 0) continue;
-        if (ranks_[i]->kv.follow(ranks_[0]->kv) < 0)
-            step_status_.store(RAD_E_NOMEM, std::memory_order_release);
+        /* A rank that cannot bind its card or follow rank 0's pool cannot run this step: fail the
+         * GROUP before the release (07.12. audit) instead of continuing with a rank that will fault
+         * mid-pass. */
+        if (rad_dev_set(ranks_[i]->device) < 0) {
+            RAD_ERR("prepare_release: rank %zu could not bind its device; the step fails before the "
+                    "release", i);
+            if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+            return RAD_E_DEVICE;
+        }
+        if (ranks_[i]->kv.follow(ranks_[0]->kv) < 0) {
+            RAD_ERR("prepare_release: rank %zu could not follow rank 0's KV pool; the step fails "
+                    "before the release", i);
+            if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
+            return RAD_E_NOMEM;
+        }
     }
     if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
     /* The stage's ranges for every rank (kvstream/stage.h, "Volume"): the blocks the step's own
@@ -1106,18 +1122,55 @@ int Engine::prepare_release(const RadBatch* b, bool switches) {
  * byte. */
 int Engine::kvstream_stage_fetch(Scheduler& q, const RadBatch* b) {
     if (!b || ranks_.empty() || !nvmetier_rows_mode()) return RAD_OK;
+    /* The group is only a group when every rank really has the same batch shape and the same view:
+     * a null batch or a different n_kv_groups used to be skipped silently (07.12. audit), which
+     * would fetch for some ranks and fail the step for none. */
+    std::vector<const RadBatch*> rb(ranks_.size(), nullptr);
+    for (size_t r = 0; r < ranks_.size(); ++r) {
+        rb[r] = q.batch_for((int)r);
+        if (!rb[r]) {
+            RAD_ERR("kv streaming: rank %zu has no batch for step %d, so the group fetch cannot be "
+                    "taken for every rank; the step fails by name before the release", r + 0, b->step);
+            return RAD_E_STATE;
+        }
+        if (rb[r]->n_kv_groups != b->n_kv_groups) {
+            RAD_ERR("kv streaming: rank %zu has %d KV group(s) and rank 0's batch %d: the group fetch "
+                    "names ids for a group some rank does not hold; the step fails by name", r + 0,
+                    rb[r]->n_kv_groups, b->n_kv_groups);
+            return RAD_E_STATE;
+        }
+    }
     std::vector<int32_t> ids;
     std::vector<const RadKVStream*> sv(ranks_.size(), nullptr);
     for (int i = 0; i < b->n_kv_groups; ++i) {
         const std::vector<KVStageRun>* runs = kvstream_pass_stage_runs(&ranks_[0]->ctx, b, i);
         if (!runs || runs->empty()) continue;
+        /* The seam's run choice must be the SAME on every rank (every rank's binding was installed
+         * by kvstream_bound_live; the pass fields are the same), or the fill would read blocks the
+         * fetch did not name. */
+        for (size_t r = 1; r < ranks_.size(); ++r) {
+            const std::vector<KVStageRun>* rr = kvstream_pass_stage_runs(&ranks_[r]->ctx, rb[r], i);
+            const bool same = rr && rr->size() == runs->size() &&
+                              (runs->empty() ||
+                               std::memcmp(rr->data(), runs->data(), runs->size() * sizeof(KVStageRun)) == 0);
+            if (!same) {
+                RAD_ERR("kv streaming: the stage run choice differs between rank 0 and rank %zu "
+                        "(group %d, step %d): the seam would fetch different blocks per rank; the "
+                        "step fails by name", r, i, b->step);
+                return RAD_E_STATE;
+            }
+        }
         const int64_t bb = b->kv[i].stream ? b->kv[i].stream->block_bytes : 0;
         kvstream_run_ids(*runs, bb, &ids);
         if (ids.empty()) continue;
         /* Each rank's own view of the group: its rows and (S6) its resolve's copy source. */
         for (size_t r = 0; r < ranks_.size(); ++r) {
-            const RadBatch* br = q.batch_for((int)r);
-            sv[r] = br && i < br->n_kv_groups ? br->kv[i].stream : (r == 0 ? b->kv[i].stream : nullptr);
+            sv[r] = rb[r]->kv[i].stream;
+            if (!sv[r]) {
+                RAD_ERR("kv streaming: rank %zu has no view of group %d, whose runs the group fetch "
+                        "names; the step fails by name", r, i);
+                return RAD_E_STATE;
+            }
         }
         int64_t f = 0, m = 0;
         int bad_rank = -1;
@@ -1402,7 +1455,7 @@ int Engine::issue_ahead(const RadBatch** out) {
     barrier_->arrive_and_wait();
     if (nca) nca_issue_.store(false, std::memory_order_release);
     pf1_mark_b(nb, pf1_ci, pf1_t);
-    const int st = step_status_.load(std::memory_order_acquire);
+    const int st = rank_fault(step_status_.load(std::memory_order_acquire));
     if (st < 0) {
         RAD_ERR("step %d, issued ahead, failed: %s -- the engine cannot continue", nb->step,
                 rad_strerror(st));
@@ -1463,6 +1516,22 @@ void Engine::step_host_line(const RadBatch* b) {
  *     refuses new submissions;
  *   - sets `loop_status_`, which run_server watches to stop HTTP, so the process exits with the
  *     error instead of queueing requests nothing will drain (spec §17). */
+/* A rank fault aborted the barrier (see Ctx::step_fail): the join returns early, so a step status
+ * may not be stored yet. Name the fault from the rank that recorded it and fail the step. */
+int Engine::rank_fault(int st) {
+    if (st >= 0 && barrier_ && barrier_->aborted() && !stopping_.load(std::memory_order_acquire)) {
+        for (auto& rk : ranks_) {
+            const char* e = rk->cx().step_error();
+            if (e && *e) { rank_fault_why_ = e; break; }
+        }
+        RAD_ERR("a rank faulted mid-pass and aborted the barrier; the step fails by name: %s",
+                rank_fault_why_.empty() ? "the rank's message was not recorded" : rank_fault_why_.c_str());
+        rank_fault_ = true;
+        return RAD_E_STATE;
+    }
+    return st;
+}
+
 int Engine::fail_loop(int st) {
     /* kv nvme S5: the run can halt before the next 60-s tier report, so print the tier's counters
      * here -- they are the only record of where it stopped (the gate's first two halts read them
@@ -1477,6 +1546,12 @@ int Engine::fail_loop(int st) {
     sched_.shutdown("the engine stopped on an error and is not serving", st < 0 ? st : RAD_E_STATE);
     for (auto& ls : lane_sched_) ls->shutdown("the engine stopped on an error and is not serving", st < 0 ? st : RAD_E_STATE);
     loop_status_.store(st < 0 ? st : RAD_E_STATE, std::memory_order_release);
+    /* A rank fault leaves its peers inside a device collective that may never complete: exit with a
+     * code instead of hanging in a shutdown that syncs the wedged queues. The message is the rank's
+     * own, already logged; this line makes the exit reason explicit. */
+    if (rank_fault_)
+        rad::fatal("a rank faulted mid-pass: %s -- exiting (a wedged peer kernel cannot be unwound)",
+                   rank_fault_why_.empty() ? "no rank message" : rank_fault_why_.c_str());
     return st;
 }
 
@@ -1855,7 +1930,7 @@ int Engine::step_loop() {
          * them, so they skipped the sampler and reached the join. */
         if (bst < 0) return fail_loop(bst);
 
-        int st = step_status_.load(std::memory_order_acquire);
+        int st = rank_fault(step_status_.load(std::memory_order_acquire));
         if (st < 0) {
             /* A device fault is not recoverable in-process (spec §17). */
             RAD_ERR("step %d failed: %s -- the engine cannot continue", b->step, rad_strerror(st));
@@ -4147,6 +4222,9 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     (void)missl_open();
 
     barrier_ = std::make_unique<RankBarrier>(cfg_.tp + 1);
+    /* Every rank's Ctx aborts this barrier on a mid-pass fault (Ctx::step_fail/abort_step*):
+     * the step thread leaves its join and reports by name (07.12. audit). */
+    if (!ranks_.empty()) for (auto& rk : ranks_) rk->cx().set_barrier(barrier_.get());
     stopping_.store(false, std::memory_order_release);
     step_status_.store(RAD_OK, std::memory_order_release);
     loop_status_.store(RAD_OK, std::memory_order_release);

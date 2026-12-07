@@ -12,6 +12,7 @@
 #pragma once
 #include "../rad_core.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
 
@@ -31,6 +32,10 @@ public:
      * an exited rank can no longer complete; the engine must be able to exit (spec §17). */
     void abort();
 
+    /* True after abort(): a rank faulted mid-pass, or the engine is stopping. Read after a join to
+     * tell a real join from an aborted one (07.12. audit: a rank-thread fault must never hide). */
+    bool aborted() const { return aborted_.load(std::memory_order_acquire); }
+
 
 private:
     std::mutex              m_;
@@ -38,7 +43,7 @@ private:
     int                     n_;
     int                     waiting_;
     uint64_t                gen_;
-    bool                    aborted_ = false;
+    std::atomic<bool>       aborted_{false};
 };
 
 }  /* namespace rad */

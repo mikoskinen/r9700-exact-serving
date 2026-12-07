@@ -888,7 +888,7 @@ int Engine::lane_head(int lane, const RadBatch* b) {
         pp_stamp("head", lane, b->step, t0, x1 && x1->ready_ns ? x1->ready_ns : rad_mono_ns());
     }
     pp_set_pass(lane, RAD_PP_PART_WHOLE);
-    const int st = step_status_.load(std::memory_order_acquire);
+    const int st = rank_fault(step_status_.load(std::memory_order_acquire));
     if (st < 0) RAD_ERR("lane %d step %d's head pass failed: %s -- the engine cannot continue", lane, b->step, rad_strerror(st));
     return st;
 }
@@ -2417,7 +2417,7 @@ int Engine::lane_tail_model(int lane, const RadBatch* b) {
     }
     pp_set_pass(lane, RAD_PP_PART_WHOLE);
     ++tail_ahead_n_;
-    const int st = step_status_.load(std::memory_order_acquire);
+    const int st = rank_fault(step_status_.load(std::memory_order_acquire));
     if (st < 0) RAD_ERR("lane %d step %d's model part, issued ahead, failed: %s -- the engine cannot continue", lane, b->step,
                         rad_strerror(st));
     return st;
@@ -2468,7 +2468,7 @@ int Engine::lane_head_seg(int lane, const RadBatch* b, int s0, int s1, bool firs
     /* tp8 loop D32: a BG head segment's issue (host release to return; readers count 'hseg' apart from 'head') */
     if (pp_stamps_) pp_stamp("hseg", lane, b->step, t0, rad_mono_ns());
     pp_set_pass(lane, RAD_PP_PART_WHOLE);
-    const int st = step_status_.load(std::memory_order_acquire);
+    const int st = rank_fault(step_status_.load(std::memory_order_acquire));
     if (st < 0)
         RAD_ERR("lane %d step %d's head segment [%d, %d) failed: %s -- the engine cannot continue", lane, b->step, s0, s1,
                 rad_strerror(st));
@@ -2492,7 +2492,7 @@ int Engine::lane_tail_seg(int lane, const RadBatch* b, int s0, int s1) {
     if (pp_ni_) pp_ni_->end();
     if (pp_stamps_) pp_stamp("tseg", lane, b->step, t0, rad_mono_ns());   /* tp8 loop D32 */
     pp_set_pass(lane, RAD_PP_PART_WHOLE);
-    const int st = step_status_.load(std::memory_order_acquire);
+    const int st = rank_fault(step_status_.load(std::memory_order_acquire));
     if (st < 0)
         RAD_ERR("lane %d step %d's tail segment [%d, %d) failed: %s -- the engine cannot continue", lane, b->step, s0, s1,
                 rad_strerror(st));
@@ -2639,7 +2639,7 @@ int Engine::lane_tail_issue(int lane, const RadBatch* b, StepOut& so, std::vecto
     }
     cancel.clear();
     if (bst < 0) return bst;
-    int st = step_status_.load(std::memory_order_acquire);
+    int st = rank_fault(step_status_.load(std::memory_order_acquire));
     if (st < 0) {
         RAD_ERR("lane %d step %d failed: %s -- the engine cannot continue", lane, b->step, rad_strerror(st));
         return st;

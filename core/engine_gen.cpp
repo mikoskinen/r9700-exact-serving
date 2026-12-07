@@ -70,7 +70,7 @@ int Engine::gen_loop() {
         step_batch_.store(b, std::memory_order_release);
         barrier_->arrive_and_wait();      /* release the ranks */
         barrier_->arrive_and_wait();      /* wait for them */
-        int st = step_status_.load(std::memory_order_acquire);
+        int st = rank_fault(step_status_.load(std::memory_order_acquire));
         if (st < 0) {
             RAD_ERR("generator pass %d failed: %s -- the engine cannot continue", step,
                     rad_strerror(st));

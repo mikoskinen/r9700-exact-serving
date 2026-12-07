@@ -9,6 +9,7 @@
  * prepare, and the only device call besides the launch is rad_event_wait, which does not block
  * the host. See ctx.h for the cost budget (spec §3.2).
  */
+#include "runtime/rank_barrier.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -1499,6 +1500,7 @@ int Ctx::abort_step(rad_op h, int band, int dom, const IssuePlan& ip, int64_t n,
             step_fail_.c_str());
 
     step_status_ = status;
+    if (barrier_) barrier_->abort();   /* loud: see Ctx::step_fail */
     return status;
 }
 
@@ -1506,6 +1508,10 @@ int Ctx::step_fail(const char* what) {
     step_fail_ = what ? what : "the architecture block refused this batch";
     RAD_ERR("%s", step_fail_.c_str());
     step_status_ = RAD_E_SHAPE;
+    /* LOUD (07.12. audit): issue()/issue_body() stop launching every later op on this rank, so its
+     * peers block in a device collective and the step thread in its join. Abort the barrier at
+     * once: the step thread leaves the join and fails the step by name. */
+    if (barrier_) barrier_->abort();
     return RAD_E_SHAPE;
 }
 
@@ -1515,6 +1521,7 @@ int Ctx::abort_step_msg(rad_op h, int status, std::string what) {
                    : fmt("op handle %u: %s", h, what.c_str());
     RAD_ERR("%s", step_fail_.c_str());
     step_status_ = status;
+    if (barrier_) barrier_->abort();   /* loud: see Ctx::step_fail */
     return status;
 }
 

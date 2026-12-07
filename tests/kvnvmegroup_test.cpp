@@ -103,6 +103,23 @@ struct Rank {
      * before the call returns -- the presence fence the fetch relies on. */
     void complete(const std::vector<int32_t>& ids) {
         ::setenv("RADIANCE_KV_NVME_PATH", path.c_str(), 1);
+        /* S6: the engine gives every written block a ROW before the pass and the DEVICE writes the
+         * row in it; the completion gathers the extent from that row (row-first). Here the "device"
+         * is this helper: reserve, fill each row from this rank's mirror, then complete (final +
+         * extent). Under the module's NOMIRROR the mirror is the carve-skip placeholder, so the
+         * completion must never gather from it. */
+        (void)nvmetier_reserve_rows(&st, ids.data(), (int64_t)ids.size());
+        const int32_t* rows = nvmetier_row_map(&st);
+        for (int32_t b : ids) {
+            if (!rows || rows[b] < 0) continue;
+            for (int64_t l = 0; l < kLayers; ++l) {
+                int64_t n = 0;
+                const uint8_t* plane = nvmetier_plane_layer(&st, l, &n);
+                if (!plane || (int64_t)rows[b] >= n) continue;
+                std::memcpy((uint8_t*)plane + (int64_t)rows[b] * kBbytes,
+                            mirror.data() + l * kLayerStride + (int64_t)b * kBbytes, (size_t)kBbytes);
+            }
+        }
         (void)nvmetier_complete(&st, ids.data(), (int64_t)ids.size());
     }
 
@@ -178,7 +195,7 @@ TEST(all_ranks_serve_one_ok_and_every_rank_holds_the_block) {
     int bad_rank = -1;
     int32_t bad_block = -1;
     CHECK_EQ(g.fetch(ids, &fetched, &bad_rank, &bad_block), RAD_OK);
-    CHECK_EQ(fetched, int64_t{ 3 * kRanks });   /* three ids on every rank */
+    CHECK_EQ(fetched, int64_t{ 0 });   /* the engine rowed every block at the build; the fetch is a hit */
     CHECK_EQ(bad_rank, -1);
     CHECK_EQ(bad_block, -1);
     for (int r = 0; r < kRanks; ++r) {
@@ -239,7 +256,7 @@ TEST(a_block_that_is_not_final_yet_is_no_failure) {
     g.rank[1].complete(ids);
     int64_t fetched = 0;
     CHECK_EQ(g.fetch(ids, &fetched, nullptr, nullptr), RAD_OK);
-    CHECK_EQ(fetched, int64_t{ 2 });   /* rank 1's two rows; the others were already rowed */
+    CHECK_EQ(fetched, int64_t{ 0 });   /* the rank rowed its blocks when it completed them */
     for (int r = 0; r < kRanks; ++r)
         for (int32_t b : ids) CHECK(g.rowed(r, b));
 }
