@@ -584,7 +584,13 @@ bool arm_and_submit(Ctx* c, int group, int layer, const StageSrc& s, void* mark)
                              "has; the fill cannot be issued (the step fails by name, it never waits)");
             return false;
         }
-    const int64_t batches = kvx::xp_batches_for(s.len.data(), nseg, kvt, ring);
+    /* ONE LIST WHEN THE DWORDS FIT (07.12. second shape): a list is legal with many COPY descriptors,
+     * so a fill the ring can hold must never split -- that restores mirror mode's single list (and
+     * its pipe protocol) byte for byte, and the small first passes never split at all. */
+    int64_t total_dw = 0;
+    for (size_t k = 0; k < s.len.size(); ++k) total_dw += kvx::xp_range_dwords(s.len[k], kvt);
+    const int64_t batches = total_dw <= ring - kvx::kXpListSlack
+                                ? 1 : kvx::xp_batches_for(s.len.data(), nseg, kvt, ring);
     if (batches > kMaxBatches) {
         rad_step_fail(c, "kv streaming: the stage fill needs more DMA batches than the ceiling "
                          "(4096); the step fails by name rather than wait");
@@ -606,50 +612,26 @@ bool arm_and_submit(Ctx* c, int group, int layer, const StageSrc& s, void* mark)
     while (done < nseg && batches > 1) {
         const int64_t take = kvx::xp_batch_segments(nseg - done, s.len.data() + done, kvt, ring);
         if (done + take >= nseg) break;   /* the tail keeps the pipe's own word, as today */
-        RadEvent ev = nullptr;
-        uint32_t* w2 = nullptr;
-        if (rad_event_create_local(&ev) < 0 || rad_event_dma(ev, c->stream(), &w2) < 0 || !w2) {
-            if (ev) rad_event_destroy(ev);
-            return false;
-        }
-        /* the same arm first, on the stream, so the list's poll and this wait are both after it */
-        WtabPatch a2;
-        a2.n = 1;
-        a2.dst[0] = (void**)(void*)w2;
-        a2.val[0] = (void*)(uintptr_t)1;
-        if (wtab_patch(a2, c->stream()) < 0) { rad_event_destroy(ev); return false; }
+        /* ALL BATCHES BACK-TO-BACK, NO WAIT BETWEEN THEM (07.12. second shape): the earlier batches
+         * are issued here in order and nothing on this thread waits for any of them; the ring's own
+         * room check (dma_put) is the backpressure, and the tail below uses today's pipe protocol.
+         * Their completion word is a scratch nobody reads (the events and the arm patches of the
+         * old split are gone: a wait on the compute stream was the same circularity, since that is
+         * the stream the AR kernel needs). */
+        static thread_local uint32_t scratch_word;
         void* mk = nullptr;
         const int rc_ride = rad_ride(c->stream(), &mk);
         const int rc = rc_ride == RAD_OK
             ? rad_xp_list(c->device(), mk, (int)take, s.src.data() + done, s.dst.data() + done,
-                          s.len.data() + done, w2, 0, RAD_XP_NO_YIELD | (kvx ? RAD_XP_ENGINE0 : 0u) | (kvt ? RAD_XP_GATE_AR : 0u))
+                          s.len.data() + done, &scratch_word, 0,
+                          RAD_XP_NO_YIELD | (kvx ? RAD_XP_ENGINE0 : 0u) | (kvt ? RAD_XP_GATE_AR : 0u))
             : RAD_E_STATE;
         if (mk) rad_ride_release(mk, nullptr, 0);
-        if (rc != RAD_OK) { rad_event_destroy(ev); return false; }
         if (rc != RAD_OK) {
-            /* The ring may still name this list's word: the event is KEPT alive (never destroyed
-             * under a list that will never complete) and whoever reports the failure names it. */
-            static thread_local std::vector<RadEvent> kept;
-            kept.push_back(ev);
+            rad_step_fail(c, "kv streaming: a bounded DMA batch of the stage fill could not be "
+                             "issued (the split issues every batch without a wait)");
             return false;
         }
-        /* THE WAIT IS ON THE COMPUTE STREAM, NEVER ON THE HOST (07.12. bisect: e3601863's host spin
-         * on w2 was the AR wedge). Ordering: the arm patch above is a stream-ordered write that
-         * precedes this list; the list polls it and completes the event's word; this wait is a
-         * barrier packet enqueued after the list on the same stream, so the next batch's arm patch
-         * -- also on this stream -- can only run after the previous list completed, i.e. after the
-         * ring drained. That is the property the host spin provided, now enforced by the stream. The
-         * step thread blocks on nothing, so a peer's AR kernel can progress and this rank keeps
-         * issuing the packets its peers may be waiting for. The event outlives the wait (the stream
-         * still names its word): it is kept for the process, like the timeout case before it. */
-        static thread_local std::vector<RadEvent> kept;
-        if (rad_event_wait(c->stream(), ev) < 0) {
-            kept.push_back(ev);
-            rad_step_fail(c, "kv streaming: the compute stream could not wait for a bounded DMA "
-                             "batch of the stage fill; the next batch would overwrite the ring");
-            return false;
-        }
-        kept.push_back(ev);
         done += take;
     }
     /* the tail (and, unsplit, the whole fill) on the pipe's own word: today's protocol */
