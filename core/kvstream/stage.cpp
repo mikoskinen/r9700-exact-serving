@@ -626,26 +626,30 @@ bool arm_and_submit(Ctx* c, int group, int layer, const StageSrc& s, void* mark)
             : RAD_E_STATE;
         if (mk) rad_ride_release(mk, nullptr, 0);
         if (rc != RAD_OK) { rad_event_destroy(ev); return false; }
-        /* host wait, bounded: 1 (the arm) then 0 (the list's end). The ring must drain before the
-         * next list is written; a batch that does not complete in 20 s fails the step by name. */
-        const auto t0 = std::chrono::steady_clock::now();
-        while (*(volatile uint32_t*)w2 != 1u &&
-               std::chrono::steady_clock::now() - t0 < std::chrono::seconds(20))
-            std::this_thread::yield();
-        while (*(volatile uint32_t*)w2 != 0u &&
-               std::chrono::steady_clock::now() - t0 < std::chrono::seconds(20))
-            std::this_thread::yield();
-        const bool ok = *(volatile uint32_t*)w2 == 0u;
-        if (!ok) {
+        if (rc != RAD_OK) {
             /* The ring may still name this list's word: the event is KEPT alive (never destroyed
-             * under a list that will never complete) and the step fails by name. */
-            static thread_local std::vector<RadEvent> timed_out;
-            timed_out.push_back(ev);
-            rad_step_fail(c, "kv streaming: a bounded DMA batch of the stage fill did not complete "
-                             "within 20 s; the step fails by name (the fill never waits forever)");
+             * under a list that will never complete) and whoever reports the failure names it. */
+            static thread_local std::vector<RadEvent> kept;
+            kept.push_back(ev);
             return false;
         }
-        rad_event_destroy(ev);
+        /* THE WAIT IS ON THE COMPUTE STREAM, NEVER ON THE HOST (07.12. bisect: e3601863's host spin
+         * on w2 was the AR wedge). Ordering: the arm patch above is a stream-ordered write that
+         * precedes this list; the list polls it and completes the event's word; this wait is a
+         * barrier packet enqueued after the list on the same stream, so the next batch's arm patch
+         * -- also on this stream -- can only run after the previous list completed, i.e. after the
+         * ring drained. That is the property the host spin provided, now enforced by the stream. The
+         * step thread blocks on nothing, so a peer's AR kernel can progress and this rank keeps
+         * issuing the packets its peers may be waiting for. The event outlives the wait (the stream
+         * still names its word): it is kept for the process, like the timeout case before it. */
+        static thread_local std::vector<RadEvent> kept;
+        if (rad_event_wait(c->stream(), ev) < 0) {
+            kept.push_back(ev);
+            rad_step_fail(c, "kv streaming: the compute stream could not wait for a bounded DMA "
+                             "batch of the stage fill; the next batch would overwrite the ring");
+            return false;
+        }
+        kept.push_back(ev);
         done += take;
     }
     /* the tail (and, unsplit, the whole fill) on the pipe's own word: today's protocol */
