@@ -39,6 +39,17 @@
   its pipe handover/timed path could still wedge), 7a6afd4f's row merge (rows mode), 1de8a2af's
   deferred frees (NOMIRROR-gated), 42330eb1's is_final hook (rows mode), 70c392ad/4f097f07 (BLKDBG).
 
+## THE FIX (07.12. 18:10, commit ae119708)
+e3601863's host spin on w2 is replaced by `rad_event_wait(c->stream(), ev)` after each split batch:
+the arm patch and the list stay stream-ordered, the wait is a barrier packet after the list, so the
+next batch's arm can only run after the ring drained; the step thread blocks on nothing. The event
+is kept for the process (the stream still names its word). M2 dword sizing and the named failures
+unchanged; a single-list stage keeps today's pipe protocol byte for byte.
+Fixed core **6247cc44**. Cells: mirror fast cell IN FLIGHT (runs/fx2-mir.out on kit
+qwen-base-q4g1kvc3, gatec-bisect.sh with core 6247cc44); then NOMIRROR d1 fast cell
+(`run-base-q4g1kvc3aY.sh` with COREF_OVR/COREMD5_OVR=6247cc44, SMOKEONLY=1 SMOKETO=240); then the
+gate C chain (gatec-chain4.sh with COREMD5_OVR=6247cc44).
+
 ## THE NAMED COMMIT AND THE MECHANISM (07.12. 17:5x)
 e3601863, core/kvstream/stage.cpp `arm_and_submit`'s bounded-batch loop: for each batch it patches an
 arm word on the COMPUTE stream (`WtabPatch a2` -> w2), takes a ride, launches the DMA list with
