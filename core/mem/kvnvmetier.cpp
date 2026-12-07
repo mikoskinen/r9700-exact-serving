@@ -575,9 +575,9 @@ int KVNvmeTier::complete_blocks(const int32_t* blocks, int64_t n, int64_t* queue
         release_parked();
         /* The deferred frees of the commits before this one: the step recorded then has run, so a
          * row it held is no longer read. Skipped when the id was re-reserved since (a newer epoch):
-         * that row is the next incarnation's. */
-        defer_apply_.swap(defer_next_);
-        defer_next_.clear();
+         * that row is the next incarnation's. The frees recorded before THIS entry wait for the
+         * next (the swap below), so a row an ahead-issued step is about to read is never cleared
+         * under it. */
         for (const auto& d : defer_apply_) {
             const int32_t b = d.first;
             if (b < 0 || (int64_t)b >= blocks_) continue;
@@ -592,6 +592,8 @@ int KVNvmeTier::complete_blocks(const int32_t* blocks, int64_t n, int64_t* queue
             ++forgotten;
         }
         defer_apply_.clear();
+        defer_apply_.swap(defer_next_);   /* recorded this commit: applied at the next one */
+        defer_next_.clear();
         if (blocks)
             for (int64_t i = 0; i < n; ++i) {
                 const int32_t b = blocks[i];
