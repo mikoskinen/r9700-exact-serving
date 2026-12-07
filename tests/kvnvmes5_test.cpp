@@ -39,6 +39,10 @@
  *      named by every decode selection and its bytes change every step, so under write-at-completion
  *      the store holds its current bytes at each commit; it is not final, gets no row, and a fetch
  *      of it counts `not_final` -- `absent` is reserved for a FINAL block the store cannot serve.
+ *   9. AN EXTENT IS READABLE ONLY FOR THE INCARNATION THE TIER WROTE IT FOR. The store's CRC cannot
+ *      tell whose bytes an extent holds; every write claim bumps its incarnation, the tier publishes
+ *      the one it wrote, and a read that validates against another is refused (the mirror serves
+ *      the block, `stale_extent` counts it) -- never served as the block's bytes.
  *
  * Geometry is kvnvmetier_test's miniature: three layers of 2 KiB a block, extent 8,192 B.
  */
@@ -481,6 +485,46 @@ TEST(the_tail_is_written_at_every_commit_and_is_never_a_row) {
     CHECK_EQ(g.tier.write_partials(tail, 1, &written), RAD_OK);
     CHECK_EQ(written, int64_t{0});
     CHECK_EQ(g.tier.store().extent_of(6), int32_t{-1});
+}
+
+/* ------------------ (10) an extent from another incarnation is refused, never served (read invariant) */
+TEST(a_store_extent_from_another_incarnation_is_refused) {
+    Fixture f;
+    REQUIRE_EQ(f.open(/*rows=*/8, /*nomirror=*/false, /*wac=*/false, "x"), RAD_OK);
+    const int32_t one[1] = { 5 };
+    REQUIRE_EQ(f.tier.complete_blocks(one, 1), RAD_OK);
+
+    /* Write the block's extent through the eviction path (the tier publishes its incarnation), then
+     * give its row back: the next read comes from the store. */
+    REQUIRE_EQ(f.tier.ensure(5), RAD_OK);
+    REQUIRE_EQ(f.tier.evict(5), RAD_OK);
+    f.tier.flush();
+    REQUIRE(f.tier.store().resident(5));
+    CHECK_EQ(f.tier.from_store.load(), int64_t{0});
+
+    /* Rewrite the extent BEHIND the tier's back: a new claim bumps the store's incarnation and the
+     * payload is another block's bytes, with a CRC of its own -- the store alone cannot tell. */
+    std::unique_ptr<Aligned> buf(new Aligned(kPitch));
+    REQUIRE(bool(*buf));
+    fill(buf->p, kBbytes * kLayers, uint64_t{4242});
+    uint64_t ev = KVNvmeStore::kNoneTag;
+    const int32_t ext = f.tier.store().claim(5, &ev);
+    REQUIRE(ext >= 0);
+    f.tier.store().write_async(ext, 5, buf->p);
+    f.tier.store().flush();
+    (void)f.tier.store().done();   /* applied at the STORE; the tier's published stamp is now stale */
+
+    /* The read is refused and the mirror serves the block: the row's bytes are the mirror's, the
+     * block is not condemned, and `stale_extent` is the record. */
+    int64_t fetched = 0;
+    REQUIRE_EQ(f.tier.ensure(5, &fetched), RAD_OK);
+    CHECK_EQ(fetched, int64_t{1});
+    CHECK_EQ(f.tier.stale_extent.load(), int64_t{1});
+    CHECK_EQ(f.tier.from_store.load(), int64_t{0});
+    CHECK_EQ(f.tier.bad_blocks.load(), int64_t{0});
+    CHECK(!f.tier.bad(5));
+    CHECK(f.tier.row_map()[5] >= 0);
+    CHECK_EQ(f.mismatch(5), int64_t{0});
 }
 
 /* ------------------------------------------------------ (5) off by default: today's store feeding */

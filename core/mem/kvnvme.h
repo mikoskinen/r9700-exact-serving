@@ -132,12 +132,19 @@ public:
      * is absent -- evicted, released, another generation, another extent's bytes, or the payload's
      * CRC does not match (a torn or foreign extent is absent, never wrong); RAD_E_IO on a read
      * error; RAD_E_INVAL on bad arguments. Reads straight into dst when it is 4 KiB-aligned and holds
-     * `pitch` bytes (the S2 row path), else through the store's staging buffer. */
-    int     read(int32_t ext, uint64_t tag, void* dst, int64_t* bytes);
+     * `pitch` bytes (the S2 row path), else through the store's staging buffer. `*incarnation`
+     * (optional) is the incarnation of the index entry the bytes were validated against, on
+     * RAD_OK: the tier compares it with the one it published for the id, so an extent rewritten
+     * under it (a reused id's previous block, a torn re-write) is refused rather than served. */
+    int     read(int32_t ext, uint64_t tag, void* dst, int64_t* bytes, uint64_t* incarnation = nullptr);
     /* An extent no block names any more (its block retired): back to the free list. */
     void    release(int32_t ext, uint64_t tag);
     /* The extent naming `tag`, or -1 (absent / writing). */
     int32_t extent_of(uint64_t tag) const;
+    /* The incarnation of `tag`'s resident index entry, or 0 when it has none. Every claim bumps the
+     * store's counter, so two writes of one tag have different incarnations; the tier publishes the
+     * one it wrote and refuses a read that validates against another. */
+    uint64_t incarnation_of(uint64_t tag) const;
     bool    resident(uint64_t tag) const;
     /* Extents not claimed: what S4's admission will read. */
     int64_t free_extents() const;

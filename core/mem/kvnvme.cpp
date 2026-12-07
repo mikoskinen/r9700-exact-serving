@@ -305,7 +305,8 @@ void KVNvmeStore::flush() {
     cv_idle_.wait(lk, [&] { return busy_ == 0; });
 }
 
-int KVNvmeStore::read(int32_t ext, uint64_t tag, void* dst, int64_t* bytes) {
+int KVNvmeStore::read(int32_t ext, uint64_t tag, void* dst, int64_t* bytes, uint64_t* incarnation) {
+    if (incarnation) *incarnation = 0;
     if (!dst || !bytes) return RAD_E_INVAL;
     const int64_t cap = *bytes;
     *bytes = 0;
@@ -348,6 +349,7 @@ int KVNvmeStore::read(int32_t ext, uint64_t tag, void* dst, int64_t* bytes) {
     }
     if (!row) std::memcpy(dst, buf, (size_t)block_bytes_);
     *bytes = block_bytes_;
+    if (incarnation) *incarnation = e.incarnation;
     reads.fetch_add(1, std::memory_order_relaxed);
     read_bytes.fetch_add(block_bytes_, std::memory_order_relaxed);
     return RAD_OK;
@@ -375,6 +377,13 @@ int32_t KVNvmeStore::extent_of(uint64_t tag) const {
 }
 
 bool KVNvmeStore::resident(uint64_t tag) const { return extent_of(tag) >= 0; }
+
+uint64_t KVNvmeStore::incarnation_of(uint64_t tag) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!open_.load(std::memory_order_relaxed) || tag >= index_.size()) return 0;
+    const Entry& e = index_[(size_t)tag];
+    return e.state == 2 ? e.incarnation : 0;
+}
 
 int64_t KVNvmeStore::free_extents() const {
     std::lock_guard<std::mutex> lk(mu_);

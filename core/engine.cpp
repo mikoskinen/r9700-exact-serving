@@ -1412,6 +1412,10 @@ void Engine::step_host_line(const RadBatch* b) {
  *   - sets `loop_status_`, which run_server watches to stop HTTP, so the process exits with the
  *     error instead of queueing requests nothing will drain (spec §17). */
 int Engine::fail_loop(int st) {
+    /* kv nvme S5: the run can halt before the next 60-s tier report, so print the tier's counters
+     * here -- they are the only record of where it stopped (the gate's first two halts read them
+     * from a report that never came). */
+    if (nvmetier_on()) RAD_ERR("%s", rad::nvmetier_report().c_str());
     /* tp8 S4: the other node of a pipeline goes down with this one (node_link.h). */
     if (pp_link_ && pp_link_->alive())
         pp_link_->fail(fmt("the %s stopped on an error: %s", pp_leader() ? "leader" : "follower",

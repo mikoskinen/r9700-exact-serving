@@ -128,6 +128,7 @@ int KVNvmeTier::open(const Cfg& c) {
     }
     bad_.assign((size_t)c.blocks, 0);
     final_.assign((size_t)c.blocks, 0);
+    ext_inc_.assign((size_t)c.blocks, 0);
     free_rows_.clear();
     for (int64_t r = rows - 1; r >= 0; --r) free_rows_.push_back((int32_t)r);   /* lowest first */
     stage_ = aligned_new(store_.pitch());
@@ -172,6 +173,7 @@ void KVNvmeTier::close() {
         }
         bad_.clear();
         final_.clear();
+        ext_inc_.clear();
         free_rows_.clear();
         hot_mark_.clear();
         hot_ids_.clear();
@@ -274,6 +276,10 @@ int64_t KVNvmeTier::drain() {
             }
         }
         if (!x.ok) ++io_fail;
+        /* The incarnation the store now holds for the id, whether it was applied (the extent we
+         * wrote) or dropped (another claim owns the tag): every later read of the id validates
+         * against it. 0 means the id has no resident extent. */
+        if (x.tag < (uint64_t)blocks_) ext_inc_[(size_t)x.tag] = store_.incarnation_of(x.tag);
     }
     return n;
 }
@@ -331,7 +337,10 @@ int KVNvmeTier::store_block(int32_t block, bool force) {
     store_.write_async(ext, (uint64_t)block, w.buf.get());
     wb_.push_back(std::move(w));
     ++pending_;
-    ++write_backs;
+    /* `write-backs` is the EVICTION path's count (a row's bytes going to the store before the row is
+     * reused). The completion and tail seams write from the mirror at a commit, not from a row, and
+     * are counted `completed` / `partials`: `force` tells them apart, since only they force. */
+    if (!force) ++write_backs;
     (void)ev;   /* the store's ring dropped a block's extent: that block's row still holds the bytes */
     return RAD_OK;
 }
@@ -378,6 +387,7 @@ int KVNvmeTier::forget_block(int32_t block) {
      * served as the new block's bytes (rule A, long cells, from_mirror non-zero, from_store 0). */
     final_[(size_t)block] = 0;
     bad_[(size_t)block]   = 0;
+    ext_inc_[(size_t)block] = 0;
     const int32_t row = row_map_[(size_t)block];
     if (row >= 0) forget_row(row);
     /* An extent that is still being written cannot be released here (the store's release only takes a
@@ -525,38 +535,62 @@ int KVNvmeTier::fill_row(int32_t row, int32_t block, int64_t* fetched, bool prob
     /* The extent first: the store checks the payload's CRC on every read, so a torn or foreign
      * extent is absent and this falls through to the mirror -- never a wrong row. */
     const int32_t ext = store_.extent_of((uint64_t)block);
+    bool stale_ext = false;   /* the extent was not the one this tier published: the mirror serves it */
     if (ext >= 0) {
         int64_t bytes = store_.pitch();
+        uint64_t inc = 0;
         std::memset(stage_, 0, (size_t)store_.pitch());
-        const int rc = store_.read(ext, (uint64_t)block, stage_, &bytes);
-        if (rc == RAD_OK && bytes == block_bytes_ * n_layers_) {
-            scatter_row(row, stage_);
-            row_[(size_t)row].block = block;
-            row_[(size_t)row].kind  = (uint8_t)KVRowKind::Selected;
-            row_[(size_t)row].lru   = ++clock_;
-            /* The row's bytes are visible before the word that names them: the resolve reads
-             * row_map[block] over the link and then the row (design §2 "I/O path"). */
-            std::atomic_thread_fence(std::memory_order_release);
-            row_map_[(size_t)block] = row;
-            ++from_store;
-            if (fetched) *fetched = 1;
-            return RAD_OK;
+        const int rc = store_.read(ext, (uint64_t)block, stage_, &bytes, &inc);
+        /* THE READ INVARIANT: the extent must be the one THIS tier published for the id (same
+         * incarnation). Its CRC proves it is the bytes some write wrote, not that the write was the
+         * id's current block's: a reused id's previous extent, or a re-write racing the read, has a
+         * valid CRC of its own. A mismatch is refused -- never served -- and falls through to the
+         * mirror, which holds the block's current bytes in this stage (with the mirror gone this
+         * becomes `absent` and the step fails by name). */
+        const bool stale = rc == RAD_OK && inc != ext_inc_[(size_t)block];
+        stale_ext = stale;
+        if (stale) {
+            ++stale_extent;
+            static std::atomic<int> said{0};
+            if (!(said.fetch_or(1) & 1))
+                RAD_ERR("nvme kv tier: a store extent for block %d is not the one this tier wrote "
+                        "(incarnation %llu, published %llu): refused, the mirror serves the block",
+                        block, (unsigned long long)inc,
+                        (unsigned long long)ext_inc_[(size_t)block]);
         }
-        if (rc == RAD_E_IO) {
-            /* The driver refused the transfer: the store's bytes are unread, which is not a verdict on
-             * them. The caller gives the row back and reports; its next step retries. */
-            ++io_fail;
-            return RAD_E_IO;
+        if (rc == RAD_OK && !stale) {
+            if (bytes == block_bytes_ * n_layers_) {
+                scatter_row(row, stage_);
+                row_[(size_t)row].block = block;
+                row_[(size_t)row].kind  = (uint8_t)KVRowKind::Selected;
+                row_[(size_t)row].lru   = ++clock_;
+                /* The row's bytes are visible before the word that names them: the resolve reads
+                 * row_map[block] over the link and then the row (design §2 "I/O path"). */
+                std::atomic_thread_fence(std::memory_order_release);
+                row_map_[(size_t)block] = row;
+                ++from_store;
+                if (fetched) *fetched = 1;
+                return RAD_OK;
+            }
         }
-        /* RAD_E_STATE: absent, or the payload's CRC did not match. A block whose extent is in the
-         * store's index but whose bytes are not its own is the failure the tier must never serve, so
-         * it is marked bad and the step fails by name. A PROBE (the policy's prefetch) reports the
-         * same verdict without condemning the block: only a step that actually reads it may. */
-        if (!probe) {
-            bad_[(size_t)block] = 1;
-            ++bad_blocks;
+        if (!stale) {
+            if (rc == RAD_E_IO) {
+                /* The driver refused the transfer: the store's bytes are unread, which is not a verdict on
+                 * them. The caller gives the row back and reports; its next step retries. */
+                ++io_fail;
+                return RAD_E_IO;
+            }
+            /* RAD_E_STATE: absent, or the payload's CRC did not match. A block whose extent is in the
+             * store's index but whose bytes are not its own is the failure the tier must never serve, so
+             * it is marked bad and the step fails by name. A PROBE (the policy's prefetch) reports the
+             * same verdict without condemning the block: only a step that actually reads it may. */
+            if (!probe) {
+                bad_[(size_t)block] = 1;
+                ++bad_blocks;
+            }
+            return RAD_E_STATE;
         }
-        return RAD_E_STATE;
+        /* stale: fall through to the mirror arm below. */
     }
 
     /* No extent: with the mirror the bytes are there (S2's authority, and a write-back makes the
@@ -564,7 +598,7 @@ int KVNvmeTier::fill_row(int32_t row, int32_t block, int64_t* fetched, bool prob
      * step by name (RAD_E_STATE, counted `absent`) and a probe skips it. Never a zero-filled or
      * stale row: the store's bytes or nothing. The block is not marked bad (absent is not
      * corruption; a later write_back() makes it readable). */
-    if (nomirror_) {
+    if (nomirror_ && !stale_ext) {
         if (!probe) ++absent;
         return RAD_E_STATE;
     }
@@ -903,7 +937,7 @@ std::string KVNvmeTier::report() const {
                   "nvme kv tier: %lld rows x %lld B (%lld layers, %lld B a block), id space %lld, "
                   "%lld extents of %lld B%s; hits %lld, from store %lld, from mirror %lld, evictions %lld, "
                   "write-backs %lld, completed %lld (failed %lld), partials %lld, forgotten %lld, not final %lld, "
-                  "bad %lld, absent %lld, io_fail %lld, fills failed %lld, plane full %lld",
+                  "stale extent %lld, bad %lld, absent %lld, io_fail %lld, fills failed %lld, plane full %lld",
                   (long long)rows_, (long long)(n_layers_ * block_bytes_), (long long)n_layers_,
                   (long long)(n_layers_ * block_bytes_), (long long)blocks_,
                   (long long)store_.extents(), (long long)store_.pitch(),
@@ -912,7 +946,8 @@ std::string KVNvmeTier::report() const {
                   (long long)from_mirror.load(), (long long)evictions.load(),
                   (long long)write_backs.load(), (long long)completed.load(),
                   (long long)complete_fail.load(), (long long)partials.load(),
-                  (long long)forgotten.load(), (long long)not_final.load(), (long long)bad_blocks.load(),
+                  (long long)forgotten.load(), (long long)not_final.load(),
+                  (long long)stale_extent.load(), (long long)bad_blocks.load(),
                   (long long)absent.load(),
                   (long long)io_fail.load(), (long long)fills_failed.load(),
                   (long long)rows_full.load());

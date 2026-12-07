@@ -3612,6 +3612,15 @@ the next one. Two per-commit signals keep that true, whatever the switches (core
 - **parked rows**: a row dropped by a free (or by the policy's LRU) is re-handed no earlier than the
   next per-commit call, the same one-step rule THE GUARD keeps: a launch that read the old presence
   word has completed by then.
+- **ext_inc[b]**: the store incarnation of the extent this tier published for the id. Every write
+  claim bumps the store's counter, so two writes of one id have different incarnations; the tier
+  publishes the one it wrote and every read must validate the extent against it as well as against
+  the payload's CRC. The CRC proves the extent is the bytes some write wrote; it cannot prove the
+  write was the id's CURRENT block's (a reused id's previous extent, or a re-write racing the read,
+  has a valid CRC of its own). A mismatch is refused -- never served -- and the mirror serves the
+  block in this stage (`stale_extent` counts it; with the mirror gone the block is `absent` and the
+  step fails by name). This is the store-side counterpart of `final`: an extent is readable only for
+  the incarnation the tier wrote it for.
 
 Without this, the 07.12 gate A run diverged from the base on the long cells only (`from_mirror` non
 zero, `from_store` zero): a reused id's row was served as the new block's bytes.
@@ -3628,9 +3637,14 @@ still allocated; the design's replacement is the pinned tail row written by the 
 
 **Counters, and which one is the truth.** `not_final` counts fetches of a block whose bytes are not
 final yet (the tail, and a not-yet-rewritten reused id): it is served by the mirror, it is not an
-error, and it is not `absent`. `absent` is a FINAL block the tier can hold neither in a row nor from
-the store -- the only state NOMIRROR must fail on (S4's rule). The two are counted the same way on
-both paths (`ensure`/`ensure_ids` and `hot_step`).
+error, and it is not `absent`. `stale_extent` counts reads refused because the store's extent is not
+the one the tier published for the id (above): also served by the mirror in this stage, and a zero
+for it is a precondition of removing the mirror. `absent` is a FINAL block the tier can hold neither
+in a row nor from the store -- the only state NOMIRROR must fail on (S4's rule). The counters are
+taken the same way on both paths (`ensure`/`ensure_ids` and `hot_step`). `write-backs` counts the
+EVICTION path only (a row's bytes queued before the row is reused); the completion and tail seams
+write from the mirror at a commit and are counted `completed` / `partials` -- at a 1-token prompt
+`write-backs` must stay 0 while `partials` grows.
 
 #### Not yet: skipping the mirror carve under NOMIRROR
 

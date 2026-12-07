@@ -68,6 +68,12 @@
  *                     the NEXT complete_blocks call: a launch that read the old presence word has
  *                     completed by then (THE GUARD below), so no copy can read a row another block
  *                     was scattered into.
+ *   ext_inc[b]        the store incarnation of the extent THIS tier published for the id. A read
+ *                     validates the extent against it as well as the payload's CRC, so an extent
+ *                     another write produced for the same id (a reused id's previous block, a torn
+ *                     re-write) is refused as absent instead of served: the store knows block ids
+ *                     and its own claim counter, not the allocator's incarnation, so the tier is
+ *                     the only place that can bind the two.
  *
  * With the switch off and the mirror the authority, forgetting an id also gives its store extent
  * back (the bytes are still in the mirror); with write-at-completion the extent is written at the
@@ -299,6 +305,7 @@ public:
     std::atomic<int64_t> complete_fail{0};     /* ...whose write the store refused (RAD_E_STATE: the step must fail) */
     std::atomic<int64_t> forgotten{0};         /* block ids whose incarnation ended (a row or extent was taken back) */
     std::atomic<int64_t> partials{0};          /* tail blocks written to the store (their bytes change every step) */
+    std::atomic<int64_t> stale_extent{0};      /* store reads refused: the extent's incarnation is not the id's current one */
 
     /* ================================================== the hot-cache policy (design §4 S3)
      *
@@ -445,6 +452,7 @@ private:
     bool                   row_map_dev_ = false; /* row_map_ came from the device allocator (else rad_malloc's) */
     std::vector<uint8_t>   bad_;      /* by block: its payload was refused */
     std::vector<uint8_t>   final_;    /* by block: its bytes are final (completed; cleared when the id is freed) */
+    std::vector<uint64_t>  ext_inc_;  /* by block: the store incarnation of the extent this tier published for it (0 = none) */
     std::vector<int32_t>   free_rows_;
     std::deque<Wb>         wb_;
     uint64_t               clock_ = 0;
