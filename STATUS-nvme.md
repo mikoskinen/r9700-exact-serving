@@ -20,28 +20,27 @@
 - Fixed core built: **053f5948** (radiance.stripped), libref **3de0540b**, libavx babee687. Kit
   `qwen-base-q4g1kvc3` carries core+libref+libavx in lib/ and the scripts mount them
   (`run-base-q4g1kvc3mirY.sh`, `-3aY.sh`; `gatec-fixed.sh` runs the two fast cells).
-- Card, fixed core 053f5948 (gatec-fixed arm M, mirror, KVS_CTX 5,592,404): STILL WEDGES, and NOT in
-  the DMA stage: the live queue dump names `r4d_ar_twoshot_hcw2_kernel` on devices 1-3 (`device: nothing
-  has advanced in the 5 s`). M1/M2/B1/B2/B3 are therefore not the mirror wedge's cause. The bracket
-  already pinned the core (b41c5a13 SMOKE rc 0 vs 78d00e08/84b2ff3c wedges), and the NEW named suspect
-  is a CORE-SIDE fn4 default change between those builds: the effective switch line differs hugely
-  (passing core: ar_fence=29, ar_laneblocks=8, arw_rows=1054, sp_route=18918920, ar_sdma=1,
-  sched_bi_chunk=5; wedging cores: ar_fence=1, ar_laneblocks=12, arw_rows=30, sp_route=44544,
-  ar_xpush=1, hc_sp=2, sched_bi_chunk=6) with the same kit env and plugins -- the plugin then picks a
-  different AR form. POST readbacks are IDENTICAL in both arms (fn4-start.json: ar_fence 1,
-  sp_route 44544, ar_laneblocks 12, arw_rows 30, sched_bi_chunk 6 -- the BISPPOST set), while the
-  EFFECTIVE start line differs (passing core: 29 / 18918920 / 8 / 1054 / 5). So the 29-set reached
-  the old core from the container env and the new core neither receives nor applies it: the one-cell
-  test is the wedging core with the 29-set forced (RADIANCE_FN4_AR_FENCE=29 RADIANCE_FN4_SP_ROUTE=
-  18918920 RADIANCE_FN4_AR_LANE_BLOCKS=8 RADIANCE_FN4_ARW_ROWS=1054 RADIANCE_FN4_AR_SDMA=1 in LEVENV,
-  or the same as POST words), mirror fast cell.
+- BRACKET TABLE (one lib ca5dae5a, one kit, mirror fast cell, KVS_CTX 5,592,404):
+  b41c5a13 PASS | 430806f3 PASS | 78d00e08 WEDGE | 84b2ff3c WEDGE | 053f5948 (all fixes) WEDGE.
+  The AR wedge is `r4dchain_ar_hc_write_wide` (053f5948, 29-set arm) and
+  `r4d_ar_twoshot_hcw2_kernel` (84b2ff3c), devices 1-3, `device: nothing has advanced in the 5 s`.
+- CORRECTION (07.12. 17:4x): the fn4-lead was a misattribution -- the PASSING arm c-b41c5a13's own
+  start-full carries the SAME 1-set as the wedging arms (sched_bi_chunk=6, ar_laneblocks=12,
+  arw_rows=30, hc_sp=2, ar_xpush=1, ar_fence=1, sp_route=44544); the 29-set lines I compared came
+  from the gatec-hist* runs' files. Switch delivery is IDENTICAL across the bracket -> the wedge is
+  CODE, in the window 430806f3 (PASS) .. 78d00e08 (WEDGE).
+- NEXT: bisect that window by commit at the mirror fast cell (~4 min an arm, one variable):
+  1de8a2af, 70c392ad, 7a6afd4f, e3601863, 4f097f07, 798f90de, 42330eb1 (build a core each in the
+  bld-core-qnvme tree, strip -> kit lib/, run `gatec-core2.sh`-style arm with COREF_OVR/COREMD5_OVR).
+  Mirror-mode suspects in that window: e3601863's DMA split still (the M2 fix did not cure it, but
+  its pipe handover/timed path could still wedge), 7a6afd4f's row merge (rows mode), 1de8a2af's
+  deferred frees (NOMIRROR-gated), 42330eb1's is_final hook (rows mode), 70c392ad/4f097f07 (BLKDBG).
 
 ## ONE open item
-The AR wedge's core-side cause: bisect the core's fn4 defaults between b41c5a13 (passes) and 78d00e08
-(wedges) at the mirror fast cell -- `gatec-core2.sh` runs core 430806f3 (the 15:2x core the TODO records
-as mirror-identical) and splits the range. Fix the default (or pin the FORM's value) and re-run the
-mirror cell; then the NOMIRROR d1 cell, then the gate C chain (cells i–vi). F1/F2/F3 only after
-(TODO.md 16:35 item).
+The AR wedge's code cause: bisect 430806f3 (PASS) .. 78d00e08 (WEDGE) by commit at the mirror fast
+cell. The fn4 lead is dead (corrected above). Build a core per commit, run one arm each; the
+commit that turns PASS into WEDGE is the fix's target. Then the NOMIRROR d1 cell, then the gate C
+chain (cells i–vi); F1/F2/F3 only after.
 
 ## Next command
 ```
