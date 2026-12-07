@@ -86,6 +86,19 @@ on the arm/list from the step thread -- keep the arm and the wait on the compute
 wait, like the single-list pipe protocol), or move the split to the DMA queue's own completion word
 without a host spin.
 
+## MOUNTS AND THE ENVIRONMENT DELTA (07.12. 19:0x)
+Kit qwen-base-q4g1kvc3 mounts, per arm: core (lib/radiance-kvnvme-s5 or COREF_OVR), plugins
+qwen4exp_fp8-qnvme.so **df2e563a** and qwen4exp_x3-qnvme.so **f29297f5** (both unchanged since 12:43),
+libr4d-qnvme.so **ca5dae5a** (14:21), and -- since the Y scripts (16:57) -- libref.so **3de0540b**
+and libavx.so **babee687**. EVERY passing bracket arm (c-b41c5a13 16:48, c-430806f3, c-7a6afd4f)
+ran the OLD X scripts WITHOUT the libref/libavx mounts; every wedging arm after 16:57 ran with them.
+That is the one environment delta between the passing and wedging runs; the plugins themselves did
+not change today.
+ENVIRONMENT CONTROL IN FLIGHT: core b41c5a13 on TODAY's kit (gatec-bisect -> Y script, both mounts),
+mirror fast cell env-b41. WEDGE -> the mounts/material are a confound and every post-16:57 comparison
+must be redone with the X script (no libref/libavx mounts); PASS -> environment clean, run the clean
+pair (clean 7a6afd4f / 4f097f07 builds in separate fresh build dirs).
+
 ## ONE open item
 Fix e3601863's host-spin wait in `arm_and_submit` (mechanism above), rerun the mirror fast cell, the
 NOMIRROR d1 cell, then the gate C chain (cells i–vi); F1/F2/F3 only after.
