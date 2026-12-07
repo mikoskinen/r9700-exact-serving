@@ -3,8 +3,8 @@
 This repository is written for AI coding agents more than for people. Hand it to your agent when you
 set up or tune a similar system.
 
-Update 6.12.2026: a second DeepSeek V4.1 Flash form runs on two nodes with the official release's MXFP4
-experts. Its results and run commands are below.
+Update 7.12.2026: the DeepSeek V4.1 Flash MXFP4 section below has the results and run commands of the image
+`deepseek-tp8-9787eb57`.
 
 The code and the settings are optimised for Claude Code style use: long conversations, coding agents
 and repeated tool use.
@@ -60,33 +60,36 @@ AgentX, 32 sessions:
 | Prompt / output tokens a request, mean | 82,949 / 622 | 100,750 / 724 |
 | KV cache | 7,077,888 tokens | 20,502,774 tokens |
 
-DeepSeek V4.1 Flash MXFP4 decode and prefill:
+DeepSeek V4.1 Flash MXFP4, 8x R9700 (2 nodes): 16 requests decode at 549 tok/s together. The cold prefill
+of one new prompt in tokens a second, with 0, 1, 2 or 4 other requests decoding beside it:
 
-| Measure | DeepSeek V4.1 Flash MXFP4, 8x R9700 (2 nodes) |
-|---|---|
-| 1 request | 174 tok/s |
-| 8 requests | 457 tok/s |
-| 16 requests | 561 tok/s |
-| 32 requests | 654 tok/s |
-| Prefill 16k | 6,362 tok/s |
-| Prefill 64k | 11,518 tok/s |
-| Prefill 130k | 12,418 tok/s |
+| Prompt tokens | 0 decoding | 1 decoding | 2 decoding | 4 decoding |
+|---|---|---|---|---|
+| 14,257 / 14,356 | 9,908 | 7,919 | 8,048 | 6,671 |
+| 57,075 / 57,113 | 17,639 | 14,926 | 12,192 | 11,345 |
+| 115,962 / 115,996 | 19,649 | 16,733 | 16,621 | 14,516 |
 
-DeepSeek V4.1 Flash MXFP4 AgentX, 32 sessions:
+Each cell is the mean of two runs, one with each prompt.
 
-| Measure | DeepSeek V4.1 Flash MXFP4, 8x R9700 (2 nodes) |
-|---|---|
-| Requests in 20 minutes | 681 |
-| Output, all requests | 360.4 tok/s |
-| Output speed of a request, p50 | 18.75 tok/s |
-| Time to first token p50 / p90 | 1.27 / 4.86 s |
-| Time between output tokens p50 | 53.3 ms |
-| Prompt tokens read from the prefix cache | 95.08 % |
-| Prompt / output tokens a request, mean | 103,935 / 651 |
-| KV cache | 15,309,824 tokens |
+DeepSeek V4.1 Flash MXFP4 AgentX:
 
-The AgentX runs use forced acceptance: the server sets the draft acceptance to the AgentX curve. The served
-form and the decode rows use the drafter's own acceptance.
+| Measure | 32 sessions, 20 minutes | 4 sessions, 10 minutes |
+|---|---|---|
+| Requests | 634 | 85 |
+| Output, all requests | 350.7 tok/s | 104.6 tok/s |
+| Output speed of a request, p50 | 18.3 tok/s | 83.8 tok/s |
+| Time to first token p50 / p90 | 1.29 / 4.93 s | 1.04 / 1.85 s |
+| Time between output tokens p50 | 54.7 ms | 11.9 ms |
+| Prompt tokens read from the prefix cache | 95.1 % | 97.4 % |
+| Prompt / output tokens a request, mean | 107,334 / 680 | 139,590 / 764 |
+| KV cache | 27,892,736 tokens | 27,892,736 tokens |
+
+The AgentX runs of the first AgentX table use forced acceptance: the server sets the draft acceptance to the
+AgentX curve. The MXFP4 AgentX runs, the served forms and the decode rows use the drafter's own acceptance.
+
+At the start of the served MXFP4 form, the 20 greedy answers of the identity check are byte-identical to two
+stored reference runs, and 24 prompts give the same answer at every batch size from 1 to 32 at which they run.
+The source files and the commands of the MXFP4 tables are in [results/deepseek-tp8-mxfp4/](results/deepseek-tp8-mxfp4/).
 
 ## Run
 
@@ -210,7 +213,7 @@ Once on each node:
 
 ```bash
 export MODEL_DIR=~/models/ds41-mx4 LEADER_IP=LEADER_RDMA_ADDRESS FOLLOWER_IP=FOLLOWER_RDMA_ADDRESS \
-  IMAGE=ghcr.io/mikoskinen/r9700-exact-serving:deepseek-tp8-c6eaf1f3
+  IMAGE=ghcr.io/mikoskinen/r9700-exact-serving:deepseek-tp8-9787eb57
 docker pull "$IMAGE"
 ```
 
@@ -224,14 +227,15 @@ docker run -d --name deepseek-fol --init --network host \
   --security-opt seccomp=unconfined --ulimit memlock=-1:-1 --user $(id -u):$(id -g) \
   -v "$MODEL_DIR":/models:ro -v /dev/shm/ds41ng:/ngram -v "$PWD/run/deepseek-tp8-mxfp4":/cfg:ro \
   --env-file run/deepseek-tp8-mxfp4/claude-code.env --env-file run/deepseek-tp8-mxfp4/claude-code-follower.env \
-  -e ROCR_VISIBLE_DEVICES=0,1,2,3 -e RADIANCE_IMAGE_ID=$(docker image inspect -f '{{.Id}}' "$IMAGE" | cut -c8-19) \
+  -e ROCR_VISIBLE_DEVICES=0,1,2,3 -e RADIANCE_KV_TOKENS=25165824 -e RADIANCE_IMAGE_ID=$(docker image inspect -f '{{.Id}}' "$IMAGE" | cut -c8-19) \
+  -e RADIANCE_PP_PRB=1 -e RADIANCE_PP_PRB_INFLIGHT=1 -e RADIANCE_PP_PRB_LATE=1 \
   "$IMAGE" \
   --model /models/deepseek-v4.1-flash-1017-mxfp4-official.rad --mm-max-patches 0 \
   --served-model-name deepseek-v4.1-flash --tp 4 --tp-wire exact \
   --placement expert_tiered --host-pool-mib 28672 --ngram-placement ram=/ngram \
   --max-num-seqs 32 --max-model-len 1048576 --max-num-batched-tokens 4160 \
   --kv-cache-dtype bf16 --checkpoint-interval 2048 --num-speculative-tokens 5 \
-  --prefix-cache-mib 86016 --prefix-cache-ttl 28800 --checkpoint-slots 512 --checkpoint-policy keep-all \
+  --prefix-cache-mib 86016 --prefix-cache-ttl 28800 --checkpoint-slots 1024 --checkpoint-policy keep-all \
   --prefill-span 2 --prefill-interleave 8 --live --draft-window adaptive --draft-coupling on \
   --gpu-headroom-mib 416 --pp-lanes 4 --host 127.0.0.1 --port 8091 --keep-alive-timeout 1800 \
   --pp-nodes 2 --pp-cut 10,31 --pp-peer "$LEADER_IP":29517 --node-link verbs --pp-rank 1
@@ -247,20 +251,22 @@ docker run -d --name deepseek --init --network host \
   --security-opt seccomp=unconfined --ulimit memlock=-1:-1 --user $(id -u):$(id -g) \
   -v "$MODEL_DIR":/models:ro -v /dev/shm/ds41ng:/ngram -v "$PWD/run/deepseek-tp8-mxfp4":/cfg:ro \
   --env-file run/deepseek-tp8-mxfp4/claude-code.env --env-file run/deepseek-tp8-mxfp4/claude-code-leader.env \
-  -e ROCR_VISIBLE_DEVICES=0,1,2,3 -e RADIANCE_IMAGE_ID=$(docker image inspect -f '{{.Id}}' "$IMAGE" | cut -c8-19) \
+  -e ROCR_VISIBLE_DEVICES=0,1,2,3 -e RADIANCE_KV_TOKENS=25165824 -e RADIANCE_IMAGE_ID=$(docker image inspect -f '{{.Id}}' "$IMAGE" | cut -c8-19) \
+  -e RADIANCE_PP_PRB=1 -e RADIANCE_PP_PRB_INFLIGHT=1 -e RADIANCE_PP_PRB_LATE=1 \
   "$IMAGE" \
   --model /models/deepseek-v4.1-flash-1017-mxfp4-official.rad --mm-max-patches 0 \
   --served-model-name deepseek-v4.1-flash --tp 4 --tp-wire exact \
   --placement expert_tiered --host-pool-mib 28672 --ngram-placement ram=/ngram \
   --max-num-seqs 32 --max-model-len 1048576 --max-num-batched-tokens 4160 \
   --kv-cache-dtype bf16 --checkpoint-interval 2048 --num-speculative-tokens 5 \
-  --prefix-cache-mib 86016 --prefix-cache-ttl 28800 --checkpoint-slots 512 --checkpoint-policy keep-all \
+  --prefix-cache-mib 86016 --prefix-cache-ttl 28800 --checkpoint-slots 1024 --checkpoint-policy keep-all \
   --prefill-span 2 --prefill-interleave 8 --live --draft-window adaptive --draft-coupling on \
   --gpu-headroom-mib 416 --pp-lanes 4 --host 0.0.0.0 --port 8090 --keep-alive-timeout 1800 \
   --pp-nodes 2 --pp-cut 10,31 --pp-peer "$FOLLOWER_IP":29517 --node-link verbs --pp-rank 0 \
   --draft-short-from 12
 run/switches.sh run/deepseek-tp8-mxfp4/claude-code-switches.json
 run/switches.sh run/deepseek-tp8-mxfp4/claude-code-kept.json
+curl -sf -X POST -H 'Content-Type: application/json' -d '{"dspark_conf_rows": 10001, "think_reclose": 32, "pp_cold_bg": 17, "ds41_sphc_attn": 195, "pp_prb_x": 1298110331, "heat_min_gain_x100": 250}' http://127.0.0.1:8090/admin/fn4 > /dev/null
 curl -s -X POST http://127.0.0.1:8090/reset_prefix_cache
 ```
 
@@ -307,6 +313,8 @@ For Qwen Flash-Next, use `"model": "qwen3.8-flash-next"`. Both servers sample by
 - [docs/hardware-tuning.md](docs/hardware-tuning.md): the host, memory and PCIe tuning
 - [docs/LEVERS.md](docs/LEVERS.md) and [registry/](registry/): every tested change and its numbers
 - [docs/TESTING.md](docs/TESTING.md): the test method
+- [results/deepseek-tp8-mxfp4/](results/deepseek-tp8-mxfp4/): the source files of the DeepSeek V4.1 Flash MXFP4
+  tables with their commands and the start checks
 - [run/](run/): the power script, the host tuning files, the environment files and the runtime switches
 
 ## License
