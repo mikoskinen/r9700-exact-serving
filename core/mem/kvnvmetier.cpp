@@ -13,6 +13,7 @@
 #include "mem/kvnvmetier.h"
 
 #include "rad_core.h"
+#include "mem/pools.h"
 
 #include <algorithm>
 #include <atomic>
@@ -108,7 +109,23 @@ int KVNvmeTier::open(const Cfg& c) {
         return RAD_E_IO;
 
     row_.assign((size_t)rows, KVNvmeRow{});
-    row_map_.assign((size_t)c.blocks, -1);
+    /* The resolve kernel reads this map on the card (arch/common/rad_arch.h's kv_resolve_rows,
+     * `host_row`), so it is pinned host memory by the plane's own path: the device allocator first,
+     * rad_malloc's pinned pool second. A pageable buffer faults the first launch -- the 07.12 card
+     * gate's finding; the host tests (the emulator) cannot see the difference. */
+    {
+        const int64_t map_bytes = c.blocks * (int64_t)sizeof(int32_t);
+        row_map_ = (int32_t*)rad_device_allocator().alloc((size_t)map_bytes, RAD_MEM_HOST_PINNED);
+        row_map_dev_ = row_map_ != nullptr;
+        if (!row_map_) row_map_ = (int32_t*)rad_malloc_allocator().alloc((size_t)map_bytes, RAD_MEM_HOST_PINNED);
+        if (!row_map_) {
+            row_.clear();
+            bad_.clear();
+            store_.close();
+            return RAD_E_NOMEM;
+        }
+        for (int64_t b = 0; b < c.blocks; ++b) row_map_[b] = -1;
+    }
     bad_.assign((size_t)c.blocks, 0);
     free_rows_.clear();
     for (int64_t r = rows - 1; r >= 0; --r) free_rows_.push_back((int32_t)r);   /* lowest first */
@@ -146,7 +163,12 @@ void KVNvmeTier::close() {
         std::lock_guard<std::mutex> lk(mu_);
         wb_.clear();
         row_.clear();
-        row_map_.clear();
+        if (row_map_) {
+            if (row_map_dev_) rad_device_allocator().free(row_map_, RAD_MEM_HOST_PINNED);
+            else               rad_malloc_allocator().free(row_map_, RAD_MEM_HOST_PINNED);
+            row_map_ = nullptr;
+            row_map_dev_ = false;
+        }
         bad_.clear();
         free_rows_.clear();
         hot_mark_.clear();
@@ -197,7 +219,7 @@ const uint8_t* KVNvmeTier::source(int32_t block, int64_t layer, int32_t* row) co
     /* An id outside the space has no address at all: answering one would be a wild pointer a kernel
      * would read (the resolve validates its ids, but this file must not depend on a caller's check). */
     if (block < 0 || (int64_t)block >= blocks_ || layer < 0 || layer >= n_layers_) return nullptr;
-    const int32_t r = (int64_t)block < (int64_t)row_map_.size() ? row_map_[(size_t)block] : -1;
+    const int32_t r = block < blocks_ ? row_map_[(size_t)block] : -1;
     if (row) *row = r;
     if (r >= 0) {
         const uint8_t* p = plane_layer(layer);
@@ -269,7 +291,7 @@ int32_t KVNvmeTier::choose_row(int32_t /*block*/) {
 
 void KVNvmeTier::release_row(int32_t row) {
     const int32_t b = row_[(size_t)row].block;
-    if (b >= 0 && (size_t)b < row_map_.size() && row_map_[(size_t)b] == row)
+    if (b >= 0 && b < blocks_ && row_map_[(size_t)b] == row)
         row_map_[(size_t)b] = -1;
     row_[(size_t)row].block = -1;
     row_[(size_t)row].pinned = 0;
@@ -568,7 +590,7 @@ int64_t KVNvmeTier::pinned_rows() const {
 
 uint8_t KVNvmeTier::kind_of(int32_t block) const {
     std::lock_guard<std::mutex> lk(mu_);
-    if (block < 0 || (size_t)block >= row_map_.size()) return (uint8_t)KVRowKind::Free;
+    if (block < 0 || block >= blocks_) return (uint8_t)KVRowKind::Free;
     const int32_t row = row_map_[(size_t)block];
     return row >= 0 ? row_[(size_t)row].kind : (uint8_t)KVRowKind::Free;
 }
@@ -601,7 +623,7 @@ void KVNvmeTier::lower_row(int32_t row) {
         /* Lower the presence word AFTER the bytes are safe, with the same release order S2 publishes
          * them in. The row itself is re-handed no earlier than hot_step(e + 1): THE GUARD, header. */
         std::atomic_thread_fence(std::memory_order_release);
-        if ((size_t)b < row_map_.size() && row_map_[(size_t)b] == row) row_map_[(size_t)b] = -1;
+        if (b < blocks_ && row_map_[(size_t)b] == row) row_map_[(size_t)b] = -1;
     }
     if (r.kind == (uint8_t)KVRowKind::Prefetched) ++prefetch_drop;
     r.block  = -1;

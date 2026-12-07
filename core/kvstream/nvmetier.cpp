@@ -1,14 +1,19 @@
 /* nvmetier.cpp -- the process's NVMe KV tiers (see nvmetier.h; the tier itself is
  * core/mem/kvnvmetier.cpp, the store core/mem/kvnvme.cpp).
  *
- * One entry per streamed group, keyed by its RadKVStream view: the view's addresses are fixed at
- * bring-up (kvstream/bind.h), so the pointer is a stable identity for the group's mirror and maps.
- * Opened on the first call that names it -- the resolve's issue under the switch, or the engine's
- * fetch driver -- and closed with the process. A failed open is logged once and remembered, so a
+ * One entry per streamed group and rank, keyed by WHAT its view names (kvstream_view_key: the mirror,
+ * the maps, the geometry -- ctx.cpp's program cache keys the same way), never by the view's address:
+ * the engine hands the resolve a per-step view (kvstream_step_view, the group's maps rebased for the
+ * rank), so the address changes every step while the group does not. Keyed by the address, the tier
+ * opened a new group -- a fresh row plane and a fresh store handle -- every step (the 07.12 card
+ * gate: ~7 opens a request and the kit's RAM stop at the extra planes). Opened on the first call
+ * that names it -- the resolve's issue under the switch, or the engine's fetch driver -- and closed
+ * with the process. A failed open is logged once and remembered, so a
  * start either runs with the tier or fails the step by name; it never silently half-runs.
  */
 #include "kvstream/nvmetier.h"
 
+#include "kvstream/bind.h"
 #include "kvstream/plan.h"
 #include "kvstream/tierfit.h"
 #include "mem/kv.h"
@@ -43,7 +48,7 @@ struct Entry {
 };
 
 std::mutex                                 g_mu;
-std::map<const void*, std::unique_ptr<Entry>> g_e;
+std::map<uint64_t, std::unique_ptr<Entry>> g_e;   /* by kvstream_view_key, not a per-step view's address */
 
 int64_t envi(const char* k, int64_t d) {
     const char* e = std::getenv(k);
@@ -79,7 +84,9 @@ std::string tier_path() {
 
 /* The group's open tier, or null (off, or refused). Caller holds g_mu. */
 Entry* entry_locked(const RadKVStream* st, const Geom& g) {
-    auto it = g_e.find(st);
+    /* The key is the group's memory, not this step's view: see the file header. */
+    const uint64_t key = kvstream_view_key(st);
+    auto it = g_e.find(key);
     if (it != g_e.end()) return it->second->failed ? nullptr : it->second.get();
     std::unique_ptr<Entry> e(new Entry);
     KVNvmeTier::Cfg c;
@@ -131,7 +138,7 @@ Entry* entry_locked(const RadKVStream* st, const Geom& g) {
         RAD_ERR("%s", e->why.c_str());
     }
     Entry* out = e->failed ? nullptr : e.get();
-    g_e[st] = std::move(e);
+    g_e[key] = std::move(e);
     return out;
 }
 

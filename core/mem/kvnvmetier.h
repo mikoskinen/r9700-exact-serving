@@ -152,7 +152,11 @@ public:
     int64_t n_layers() const { return n_layers_; }
     int64_t pitch() const { return store_.pitch(); }          /* one block, every layer, rounded */
     int64_t plane_bytes() const { return rows_ * n_layers_ * block_bytes_; }
-    const int32_t* row_map() const { return row_map_.empty() ? nullptr : row_map_.data(); }
+    /* The row map, by block (its row, or -1). PINNED HOST MEMORY: the resolve kernel reads it on the
+     * card as kv_resolve_rows' `host_row` operand, so it takes the plane's allocation path; a pageable
+     * buffer faults the first launch (found by the 07.12 card gate: the device read it at a host
+     * address with no mapping). */
+    const int32_t* row_map() const { return row_map_; }
 
     /* Layer l's row plane: [rows][block_bytes]. Null when the plane is unbound. This is the pointer
      * the resolve's copy step reads a row from (the kernel's `plane` operand). */
@@ -375,7 +379,8 @@ private:
 
     mutable std::mutex mu_;
     std::vector<KVNvmeRow> row_;      /* by row */
-    std::vector<int32_t>   row_map_;  /* by block: its row, or -1 */
+    int32_t*               row_map_ = nullptr;   /* by block: its row, or -1; pinned (see row_map()) */
+    bool                   row_map_dev_ = false; /* row_map_ came from the device allocator (else rad_malloc's) */
     std::vector<uint8_t>   bad_;      /* by block: its payload was refused */
     std::vector<int32_t>   free_rows_;
     std::deque<Wb>         wb_;
