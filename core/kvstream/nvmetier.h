@@ -205,5 +205,7 @@ extern "C" int         rad_kv_nvme_on(void);
 extern "C" const int32_t* rad_kv_nvme_rows(const void* st, long long layer, long long* rows,
                                            const void** plane);
 extern "C" int         rad_kv_nvme_fetch(const void* st, const int32_t* ids, long long n);
+/* The block is FINAL (its bytes are complete); false when it is still being written. */
+extern "C" int         rad_kv_nvme_is_final(const void* st, long long block);
 /* BLKDBG: dump one block's row-map history (the strict refusal calls it; weak in the engine). */
 extern "C" void        rad_kv_nvme_dump_block(const void* st, long long block);

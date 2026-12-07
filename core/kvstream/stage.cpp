@@ -388,6 +388,10 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
             const int64_t blk = pos / bb;
             const int32_t r = blk < st->host_layer_stride / bb ? rowmap[blk] : -1;
             if (r < 0 || (int64_t)r >= plane_rows) {
+                /* A block still being written has no row and no extent by design: the pass's own
+                 * mask covers its positions, exactly as the mirror path's stale bytes are covered.
+                 * Only a FINAL block with neither is the alarm the fill refuses by name. */
+                if (!rad_kv_nvme_is_final((const void*)st, (long long)blk)) continue;
                 rowless = true;
                 if (rowless_blk < 0) rowless_blk = (int32_t)blk;
                 return;

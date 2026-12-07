@@ -437,6 +437,15 @@ extern "C" const int32_t* rad_kv_nvme_rows(const void* st, long long layer, long
 }
 
 /* BLKDBG: the block's whole row-map history, printed for the block a strict refusal stops on. */
+extern "C" int rad_kv_nvme_is_final(const void* st, long long block) {
+    if (!rad::nvmetier_on()) return 1;
+    const rad::Geom g = rad::geom_of((const RadKVStream*)st);
+    if (g.blocks <= 0 || block < 0 || block >= g.blocks) return 1;
+    std::lock_guard<std::mutex> lk(rad::g_mu);
+    rad::Entry* e = rad::entry_locked((const RadKVStream*)st, g);
+    return e ? (e->tier.is_final((int32_t)block) ? 1 : 0) : 1;
+}
+
 extern "C" void rad_kv_nvme_dump_block(const void* st, long long block) {
     if (!rad::nvmetier_on()) return;
     const rad::Geom g = rad::geom_of((const RadKVStream*)st);
