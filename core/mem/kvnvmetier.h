@@ -38,8 +38,19 @@
  * counted `absent`, and gets no row -- never a stale or zero-filled row. (The block is NOT marked
  * bad: absent is not corruption, and a block written to the store later is readable again.) With
  * the switch unset every line of this file runs as S2's/S3's. The mirror is still the WRITE source
- * in S4 (write-on-eviction gathers a block out of it), so this switch changes the read path only;
- * the store is fed by eviction and by the caller's explicit write_back().
+ * (write-on-eviction gathers a block out of it), so this switch changes the read path only.
+ *
+ * S5 -- RADIANCE_KV_NVME_WRITE_AT_COMPLETION=1 -- feeds the store at the other end: a block is
+ * written the moment it completes (the engine's commit, one call a step: complete_blocks), not only
+ * when its row is evicted, and the write is PUBLISHED (the store's index says resident, the release
+ * fence S2 uses) before the call returns. That is what makes a block the fetch driver has never
+ * seen -- a first-seen block, the one S4's `absent` was for -- have an extent under NOMIRROR. Off
+ * by default; with it unset the store is fed exactly as S4 fed it, and the default does not change.
+ *
+ * The mirror is still allocated in S5 (this switch makes NOMIRROR safe, it does not remove it): the
+ * write gathers from it, and the resolve kernel's `-1` row fallback still reads it (see
+ * docs/OPS.md "kv_resolve"; the ordering argument, and what is still missing for the ahead-issued
+ * step, are stated in the S5 commit and in the engine's stream_complete_blocks).
  *
  * S3 (this file's "the hot-cache policy" below) adds the half the caller should not have to write: a
  * hot set -- the caller's sink and local ids plus the selection that just ran, pinned -- an LRU over
@@ -92,6 +103,9 @@ public:
         uint32_t generation = 1; /* this process's store generation: a restart never reuses an extent */
         bool allow_buffered = false;  /* tests on tmpfs; the served form must get O_DIRECT */
         bool nomirror = false;   /* RADIANCE_KV_NVME_NOMIRROR=1: the store is the read authority */
+        bool write_at_completion = false;  /* RADIANCE_KV_NVME_WRITE_AT_COMPLETION=1: a complete block
+                                            * is written to the store at its completion (see
+                                            * complete_blocks) instead of only at its eviction */
     };
 
     KVNvmeTier() = default;
@@ -105,6 +119,11 @@ public:
      * authority and a block with neither row nor extent is RAD_E_STATE (`absent`), never the mirror.
      * A start that sets it without RADIANCE_KV_NVME changes nothing (the tier is not opened). */
     static bool nomirror_on();
+    /* RADIANCE_KV_NVME_WRITE_AT_COMPLETION=1, read once per process: with the tier on, a block is
+     * written to the store the moment it completes (the step that writes its last token has
+     * committed), not only when its row is evicted. Off by default: with it unset the store is fed
+     * exactly as S2/S3/S4 fed it. */
+    static bool write_at_completion_on();
 
     /* Open the store and the plane's geometry. The plane itself is bound by the caller
      * (bind_plane: pinned host memory in the engine, a plain buffer in a test). Off by default:
@@ -114,6 +133,8 @@ public:
     bool on() const { return open_; }
     /* Whether this tier was opened without a mirror authority (Cfg::nomirror). */
     bool nomirror() const { return nomirror_; }
+    /* Whether this tier writes a block at its completion (Cfg::write_at_completion). */
+    bool write_at_completion() const { return wac_; }
 
     /* The group's host mirror: the byte authority of S2 (a fetch with no extent copies from here) and
      * the source of a write-back. `layer_stride` is RadKVStream::host_layer_stride; layer l's block b
@@ -169,6 +190,23 @@ public:
      * queued or already there; RAD_E_STATE when no extent could be claimed or the mirror holds no
      * such block. The buffer stays alive until the writer reports it (drain()). */
     int  write_back(int32_t block);
+    /* WRITE AT COMPLETION (design §2 "Ownership": "A complete block not yet on NVMe is written once,
+     * in the background"). `blocks` are the blocks a step has just completed: each one's bytes are
+     * the mirror's (the same bytes the mirror received, gathered exactly as write-on-eviction gathers
+     * them) and are queued as an extent now, and -- the ordering the caller publishes a selection
+     * against -- the call returns only after the store has APPLIED every completion it queued, so
+     * the block's presence word in the store's index (and the CRC a read validates) is published
+     * before this returns. A block already resident costs nothing; a block the store refuses (a
+     * failed write) is counted and reported, and the call returns RAD_E_STATE -- the caller must
+     * refuse the step rather than let a later read find it absent.
+     *
+     * No-op unless the tier is open AND Cfg::write_at_completion (the switch is off by default). The
+     * mirror must be bound (it is the write source in every stage up to S5). `*queued` is the blocks
+     * this call wrote, `*failed` the ones a write could not publish. Thread: the owner's (the step
+     * that completes the blocks), like write_back(). Not under the caller's step path in the tier's
+     * sense: it waits on the store's writer thread for the batch, once. */
+    int  complete_blocks(const int32_t* blocks, int64_t n, int64_t* queued = nullptr,
+                         int64_t* failed = nullptr);
     /* Give the row back. A block not yet in the store is written back first (write-on-eviction);
      * its row is then free. Nothing happens for a block with no row; RAD_E_STATE for a pinned one
      * (unpin first) -- this call is the ONLY way a row is ever reused, so the caller is stating that
@@ -183,7 +221,9 @@ public:
     int64_t drain();
     void    flush();
 
-    /* The store, for a caller that wants its numbers (the S1 gate). */
+    /* The store, for a caller that wants its numbers (the S1 gate) or, in a test, a direct
+     * read of what the completion wrote. */
+    KVNvmeStore&       store()       { return store_; }
     const KVNvmeStore& store() const { return store_; }
 
     /* Counters. */
@@ -197,6 +237,8 @@ public:
     std::atomic<int64_t> fills_failed{0};      /* ensure() calls that returned an error */
     std::atomic<int64_t> rows_full{0};         /* ensure() found no free row (the caller must evict) */
     std::atomic<int64_t> absent{0};            /* NOMIRROR: a block with neither row nor extent (RAD_E_STATE, not bad) */
+    std::atomic<int64_t> completed{0};         /* blocks a step completed that this tier published to the store */
+    std::atomic<int64_t> complete_fail{0};     /* ...whose write the store refused (RAD_E_STATE: the step must fail) */
 
     /* ================================================== the hot-cache policy (design §4 S3)
      *
@@ -296,8 +338,10 @@ private:
     void    gather_block(int32_t block, uint8_t* payload) const; /* the mirror's layers -> one extent */
     void    release_row(int32_t row);
     /* Make sure `block`'s bytes are in the store (write-on-eviction): RAD_OK when they are or a write
-     * was queued. Shared by evict() and the policy's lowering. */
-    int     store_block(int32_t block);
+     * was queued. Shared by evict() and the policy's lowering. `force` writes even when the store
+     * already holds an extent for the tag -- what completion needs, since a reused block id's
+     * resident extent can be a previous incarnation's bytes (complete_blocks). */
+    int     store_block(int32_t block, bool force = false);
     /* Fill `row` with `block`: the store's CRC-checked extent first; with the mirror otherwise; with
      * NOMIRROR a block with no extent is `absent` (RAD_E_STATE) and no row is made. RAD_OK,
      * RAD_E_IO (driver refused), RAD_E_STATE (payload refused / absent). Publishes the presence
@@ -315,6 +359,7 @@ private:
     KVNvmeStore store_;
     bool open_ = false;
     bool nomirror_ = false;   /* the store is the read authority (RADIANCE_KV_NVME_NOMIRROR) */
+    bool wac_ = false;        /* a block is written to the store at its completion (Cfg::write_at_completion) */
     int64_t blocks_ = 0, rows_ = 0, block_bytes_ = 0, n_layers_ = 0, layer_stride_ = 0;
     const uint8_t* mirror_ = nullptr;
     uint8_t* plane_ = nullptr;

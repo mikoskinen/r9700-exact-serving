@@ -9,6 +9,7 @@
  */
 #include "kvstream/nvmetier.h"
 
+#include "kvstream/plan.h"
 #include "kvstream/tierfit.h"
 #include "mem/kv.h"
 #include "mem/kvnvmetier.h"
@@ -93,6 +94,7 @@ Entry* entry_locked(const RadKVStream* st, const Geom& g) {
     c.generation = 1;
     c.allow_buffered = env_on("RADIANCE_KV_NVME_BUFFERED");
     c.nomirror   = KVNvmeTier::nomirror_on();
+    c.write_at_completion = KVNvmeTier::write_at_completion_on();
     int rc = e->tier.open(c);
     if (rc == RAD_OK) {
         e->plane_bytes = e->tier.plane_bytes();
@@ -112,14 +114,15 @@ Entry* entry_locked(const RadKVStream* st, const Geom& g) {
         const KVNvmeTier::HotCfg hc = KVNvmeTier::HotCfg::from_env();
         (void)e->tier.hot_cfg(hc);
         RAD_INFO("nvme kv tier: group at %p: %lld blocks, %lld layers x %lld B a block, %lld rows "
-                 "(%lld MiB), %lld extents of %lld B at %s%s%s%s%s",
+                 "(%lld MiB), %lld extents of %lld B at %s%s%s%s%s%s",
                  (const void*)st, (long long)g.blocks, (long long)g.n_layers, (long long)g.block_bytes,
                  (long long)e->tier.rows(), (long long)(e->plane_bytes >> 20),
                  (long long)e->tier.store().extents(), (long long)e->tier.store().pitch(),
                  c.path.c_str(), e->tier.store().direct() ? "" : " (buffered)",
                  e->tier.hot_on() ? "; hot policy: selection pinned, rest LRU" : "",
                  e->tier.hot_on() && hc.prefetch ? ", prefetch on" : "",
-                 e->tier.nomirror() ? "; NOMIRROR: the store is the authority (a block in neither a row nor an extent fails the step)" : "");
+                 e->tier.nomirror() ? "; NOMIRROR: the store is the authority (a block in neither a row nor an extent fails the step)" : "",
+                 e->tier.write_at_completion() ? "; write at completion: a step's completed blocks are in the store before it commits" : "");
     } else {
         e->failed = true;
         e->why = fmt("the NVMe KV tier could not open %s (%lld GiB, %lld blocks): %s",
@@ -137,6 +140,19 @@ Entry* entry_locked(const RadKVStream* st, const Geom& g) {
 bool nvmetier_on() { return KVNvmeTier::switch_on(); }
 
 bool nvmetier_nomirror() { return KVNvmeTier::switch_on() && KVNvmeTier::nomirror_on(); }
+
+bool nvmetier_write_at_completion() {
+    return KVNvmeTier::switch_on() && KVNvmeTier::write_at_completion_on();
+}
+
+int64_t nvmetier_admit_tokens(int64_t block_bytes, int64_t block_tokens) {
+    /* The store's tokens at this group's extent (core/mem/kvnvme.h row_pitch: one block, every
+     * layer, rounded to 4 KiB), against the kit's host fit. The ring's size is the one the group's
+     * tier will open with (entry_locked reads the same variable). */
+    const int64_t pitch = KVNvmeStore::row_pitch(block_bytes);
+    const int64_t store_bytes = envi("RADIANCE_KV_NVME_GIB", 8) << 30;
+    return kv_tier_admission_tokens(kvstream_ctx_budget_host_tokens(), store_bytes, pitch, block_tokens);
+}
 
 bool nvmetier_ready(const RadKVStream* st) {
     if (!nvmetier_on()) return false;
@@ -202,6 +218,27 @@ int nvmetier_fetch(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t
                 (long long)e->tier.from_store.load(), (long long)e->tier.from_mirror.load(),
                 (long long)e->tier.bad_blocks.load(), (long long)e->tier.absent.load(),
                 (long long)e->tier.io_fail.load());
+    }
+    return rc;
+}
+
+int nvmetier_complete(const RadKVStream* st, const int32_t* blocks, int64_t n, int64_t* queued,
+                      int64_t* failed) {
+    if (queued) *queued = 0;
+    if (failed) *failed = 0;
+    if (n <= 0 || !nvmetier_write_at_completion()) return RAD_OK;   /* off: today, byte for byte */
+    const Geom g = geom_of(st);
+    if (g.blocks <= 0) return RAD_OK;
+    std::lock_guard<std::mutex> lk(g_mu);
+    Entry* e = entry_locked(st, g);
+    if (!e) return RAD_E_STATE;
+    const int rc = e->tier.complete_blocks(blocks, n, queued, failed);
+    if (rc != RAD_OK) {
+        RAD_ERR("nvme kv tier: the blocks a step completed could not be published to the store (%s): "
+                "completed %lld, failed %lld, from store %lld, absent %lld -- the step must not run on "
+                "a block the store does not hold", rad_strerror(rc),
+                (long long)e->tier.completed.load(), (long long)e->tier.complete_fail.load(),
+                (long long)e->tier.from_store.load(), (long long)e->tier.absent.load());
     }
     return rc;
 }

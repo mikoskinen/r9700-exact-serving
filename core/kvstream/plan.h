@@ -236,11 +236,48 @@ inline std::atomic<int64_t>& kvstream_ctx_test() {   /* tests: tokens in place o
     static std::atomic<int64_t> v{-1};
     return v;
 }
-inline int64_t kvstream_ctx_budget_tokens() {
+/* The kit's host fit (RADIANCE_FN4_KVS_CTX in tokens), the number the carve and the plan size
+ * against: what the host-RAM fit alone admits. The store's bound (below) narrows ADMISSION, not
+ * this: the id space stays exactly as the kit sized it. `kvstream_ctx_budget_tokens` is the name
+ * the older callers use and answers the same. */
+inline int64_t kvstream_ctx_budget_host_tokens() {
     if (const int64_t t = kvstream_ctx_test().load(std::memory_order_relaxed); t >= 0) return t;
     static const int64_t v = [] { const char* e = std::getenv("RADIANCE_FN4_KVS_CTX");
                                   const long long t = e && *e ? std::atoll(e) : 0; return t > 0 ? (int64_t)t : (int64_t)0; }();
     return v;
+}
+inline int64_t kvstream_ctx_budget_tokens() { return kvstream_ctx_budget_host_tokens(); }
+
+/* The NVMe KV tier's ADMISSION bound from the store (design/NVME-KV-DESIGN-1206.md §4 S4/S5; the rule
+ * is core/kvstream/tierfit.h kv_tier_admission_tokens). With the tier on and the store the read
+ * authority (RADIANCE_KV_NVME + RADIANCE_KV_NVME_NOMIRROR) the ring, not the host's kernel memory,
+ * is what holds the KV, so the sessions a start may admit are bounded by the store's own id space:
+ *
+ *     tokens_store = (RADIANCE_KV_NVME_GIB << 30) / pitch * block_tokens
+ *     admit        = min(kvstream_ctx_budget_host_tokens(), tokens_store)
+ *
+ * The start computes it once (core/kvstream/bringup.cpp kvstream_configure, from the streamed
+ * group's own pitch) and stores it here; KVManager::available_blocks subtracts the blocks above it
+ * from what it hands out, so the scheduler's admission (fresh_prefill_can_fit,
+ * preempted_can_prefill, ensure) decides against the store's capacity. The id space itself is left
+ * as the kit sized it: a block above the store's count is simply never handed out, never carved
+ * differently, so every declaration, mirror and map stay exactly as today (rule A: no byte moves).
+ * 0 = no cap (the tier off, or the mirror still the authority: today, byte for byte). */
+inline std::atomic<int64_t>& kvstream_store_admit_test() {   /* tests: tokens in place of a start's computation; -1 = off */
+    static std::atomic<int64_t> v{-1};
+    return v;
+}
+inline std::atomic<int64_t>& kvstream_store_admit_v() {
+    static std::atomic<int64_t> v{0};
+    return v;
+}
+inline int64_t kvstream_store_admit_tokens() {
+    if (const int64_t t = kvstream_store_admit_test().load(std::memory_order_relaxed); t >= 0) return t;
+    return kvstream_store_admit_v().load(std::memory_order_relaxed);
+}
+/* Set once at a start (or by a test scope). A non-positive value clears the cap. */
+inline void kvstream_store_admit_set(int64_t tokens) {
+    kvstream_store_admit_v().store(tokens > 0 ? tokens : 0, std::memory_order_relaxed);
 }
 
 /* Qwen KV-capacity step L3g, lever IDCAP (02.12.2026, qwen-cstruct LOG [KV-IDCAP]; RADIANCE_FN4_KVS_IDCAP=1 at start, a

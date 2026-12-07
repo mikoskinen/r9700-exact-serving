@@ -70,6 +70,21 @@ inline int64_t kv_tier_blocks_for(int64_t bytes, int64_t pitch) {
     return pitch > 0 && bytes > 0 ? bytes / pitch : 0;
 }
 
+/* The ADMISSION bound with the store as the read authority: min(the host fit's tokens, the store's
+ * tokens), where the store's tokens are `blocks x block_tokens` at this group's pitch. `host_tokens`
+ * is what the kit's hostfit gave (RADIANCE_FN4_KVS_CTX in tokens; 0 = no host bound). This is the
+ * number the scheduler's admission must decide against once the ring is what holds the KV: a session
+ * the ring cannot hold is exactly what an over-admission is, and it must be refused BEFORE it runs,
+ * never as a mid-sequence stall (design §2 "Failure modes", §4 S4). The fit above reports the same
+ * number as `KVTierFitOut::tokens`; this form is what a caller that has only the budget and the
+ * group's geometry needs (core/mem/kv.cpp's available_blocks, core/kvstream/bringup.cpp's start). */
+inline int64_t kv_tier_admission_tokens(int64_t host_tokens, int64_t store_bytes, int64_t pitch,
+                                        int64_t block_tokens) {
+    if (pitch <= 0 || block_tokens <= 0 || store_bytes <= 0) return host_tokens;
+    const int64_t store = kv_tier_blocks_for(store_bytes, pitch) * block_tokens;
+    return host_tokens > 0 && host_tokens < store ? host_tokens : store;
+}
+
 /* The fit. With the mirror (today, or NOMIRROR unset) nothing about the tier enters the host term
  * and the store does not bound it (its capacity is still reported): the answer is the kit's current
  * one, in tokens. With NOMIRROR the mirror term leaves the host budget and TIER_CACHE takes its

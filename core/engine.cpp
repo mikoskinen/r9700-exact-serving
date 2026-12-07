@@ -1961,9 +1961,28 @@ int Engine::finish_step(const RadBatch* b, StepOut& so, const StepPlan& plan, bo
 #ifdef RAD_ENABLE_KV_ROLLBACK_TEST_HOOK
         kv_test_before_commit(plan, so, b->step, ranks_);
 #endif
+        /* kv nvme S5: the write-at-completion seam's "before" (RADIANCE_KV_NVME_WRITE_AT_COMPLETION,
+         * core/kvstream/nvmetier.h). A sequence's committed length before the commit is its
+         * committed end at the step's start; after the commit it is the end the commit publishes
+         * (the accepted prefix, never a rejected draft's positions), so the whole blocks in
+         * [before, after) are exactly the ones this step completed. Captured only when the switch
+         * is on; with it off nothing here runs. */
+        const bool wac = nvmetier_on() && nvmetier_write_at_completion();
+        if (wac) {
+            stream_before_.resize(plan.e.size());
+            for (size_t i = 0; i < plan.e.size(); ++i)
+                stream_before_[i] = plan.e[i].req ? plan.e[i].req->n_computed : -1;
+        }
         st = lsched().commit(res);
         if (t_on) phase_mark(PH_COMMIT);
         if (st < 0) { RAD_ERR("commit: %s", rad_strerror(st)); return st; }
+        /* The step's completed blocks go to the group's store now, published before this returns
+         * (the presence fence before anything may name them). Behind the switch; S4's store was fed
+         * by eviction only. */
+        if (wac) {
+            st = stream_complete_blocks(b, plan);
+            if (st < 0) return st;
+        }
         pf1_finish(b, pf1_f0, pf1_tok);   /* qfn-on-ds RADIANCE_PF_TIMELINE: a prompt's line at its first token */
         /* ds41-acc: the verifies against the confidence plane and the shadow tree's branches. */
         dconf_commit(plan, so, b->step);
@@ -2283,6 +2302,60 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
         for (size_t i = 0; i < n; ++i) {
             const RadKVStream* sv = b->kv[i].stream;
             if (sv && sv->ctl) (void)rad_memset_async(sv->ctl + 3, 0, 4, st);
+        }
+    }
+    return RAD_OK;
+}
+
+/* kv nvme S5: write the blocks a step COMPLETED to their streamed group's NVMe store
+ * (RADIANCE_KV_NVME_WRITE_AT_COMPLETION=1; design/NVME-KV-DESIGN-1206.md §2 "Ownership", §4 S4's
+ * gap). The engine's only host-side completion point is the commit: a block's last token's KV is in
+ * the mirror once the step that wrote it has drained (the commit already waited for that event), and
+ * the committed length the commit publishes says which whole blocks became complete. `stream_before_`
+ * holds each entry's committed length from just before the commit, so the range [before, after) is
+ * exact: it excludes a rejected draft's positions (after is the accepted end, not the step's staged
+ * reach) and covers a prefill chunk's many blocks as well as a decode step's zero or one.
+ *
+ * The call publishes each block before it returns (KVNvmeTier::complete_blocks): the store's index
+ * says resident, with the release fence S2 publishes a row under, before any later host call may
+ * name the block. See the S5 commit for the ordering argument and for what is still open for the
+ * step the engine issues ahead of the commit.
+ *
+ * Groups: only a streamed group (a RAD_KV_FULL group with a streamed view, which is what --kv-resident
+ * picks) and only a full group's table (a window group recycles its prefix, so position/block is not
+ * the table's index). Entries another lane owns (e.home >= 0) are skipped here: that lane's commit
+ * is the one that publishes their blocks. */
+int Engine::stream_complete_blocks(const RadBatch* b, const StepPlan& plan) {
+    if (!b || b->n_kv_groups <= 0 || ranks_.empty()) return RAD_OK;
+    for (size_t i = 0; i < (size_t)b->n_kv_groups; ++i) {
+        const RadKVStream* sv = b->kv[i].stream;
+        if (!sv) continue;
+        const int32_t g = (int32_t)b->kv[i].group;
+        const KVGroupPlan* gp = ranks_[0]->kv.plan(g);
+        if (!gp || gp->kind != RAD_KV_FULL || gp->block_size <= 0) continue;
+        const int64_t bs = gp->block_size;
+        std::vector<int32_t> ids;
+        for (size_t j = 0; j < plan.e.size() && j < stream_before_.size(); ++j) {
+            const StepEntry& e = plan.e[j];
+            if (!e.req || e.home >= 0) continue;
+            const int64_t before = stream_before_[j];
+            const int64_t after  = e.req->n_computed;
+            if (before < 0 || after <= before) continue;      /* nothing committed this step */
+            if (ranks_[0]->kv.first_block_pos(e.seq, g) != 0) continue;   /* a window group recycles */
+            const std::vector<int32_t>& t = ranks_[0]->kv.block_table(e.seq, g);
+            const int64_t k0 = before / bs, k1 = after / bs;
+            for (int64_t k = k0; k < k1 && k < (int64_t)t.size(); ++k)
+                if (t[(size_t)k] >= 0) ids.push_back(t[(size_t)k]);
+        }
+        if (ids.empty()) continue;
+        int64_t queued = 0, failed = 0;
+        const int rc = nvmetier_complete(sv, ids.data(), (int64_t)ids.size(), &queued, &failed);
+        if (rc != RAD_OK) {
+            RAD_ERR("nvme kv tier: step %d completed %lld block(s) in group '%s' and %lld could not be "
+                    "written to the store (%s): the step cannot be served from it",
+                    b->step, (long long)ids.size(), gp->name.c_str(), (long long)failed,
+                    rad_strerror(rc));
+            return rc;
         }
     }
     return RAD_OK;

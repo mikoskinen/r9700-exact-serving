@@ -19,6 +19,22 @@ const std::vector<int32_t> KVManager::kNoBlocks;
 
 static int64_t ceil_div(int64_t a, int64_t b) { return b > 0 ? (a + b - 1) / b : 0; }
 
+/* kv nvme S5: the blocks a group may hand out when the NVMe KV tier is the read authority (design
+ * §4 S4/S5; core/kvstream/plan.h kvstream_store_admit_tokens, computed at a start from tierfit.h's
+ * kv_tier_admission_tokens). The ring holds tokens_store / block_size blocks of this id space
+ * whatever the host fit carved, so the blocks above that count are never handed out. The id space
+ * itself is unchanged (no declaration, mirror or map moves: rule A); only admission stops at the
+ * store's own count, so a session the store could not hold is refused at admission instead of
+ * stalling mid-sequence. `p.n_blocks` when the tier is off or the group is not the tier's. */
+static int64_t kv_admit_blocks(const KVGroupPlan& p, const std::vector<KVGroupPlan>& plans,
+                               const KVStreamStore& stream) {
+    const int64_t cap = kvstream_store_admit_tokens();
+    if (cap <= 0 || p.block_size <= 0) return p.n_blocks;
+    if (!(p.streamed() || kvstream_dense(p, plans, stream))) return p.n_blocks;
+    const int64_t store_blocks = cap / p.block_size;
+    return store_blocks < p.n_blocks ? store_blocks : p.n_blocks;
+}
+
 BundleComparison compare_bundling(const std::vector<int64_t>& bundles) {
     BundleComparison c;
     c.bundles = bundles;
@@ -909,9 +925,17 @@ int64_t KVManager::available_blocks(int32_t g) const {
     const KVGroupPlan* p = plan(g);
     if (!p || !p->paged()) return 0;
     const int64_t lent = p->n_blocks - live_blocks(g);
-    const int64_t avail = free_blocks(g) + (lent > 0 ? lent : 0);
+    int64_t avail = free_blocks(g) + (lent > 0 ? lent : 0);
     /* lever BKS: a new block also takes a slot, of which room() are not pinned */
-    if (bks_group(g)) return std::min<int64_t>(avail, bks_room());
+    if (bks_group(g)) avail = std::min<int64_t>(avail, bks_room());
+    /* kv nvme S5: the admission bound from the store (kv_admit_blocks above): never hand out more
+     * than the ring holds, counting what is already held. 0 cap (the tier off) leaves today's
+     * answer, byte for byte. */
+    const int64_t admit = kv_admit_blocks(*p, plans_, stream_);
+    if (admit < p->n_blocks) {
+        const int64_t room = admit - held_blocks(g);
+        if (avail > room) avail = room > 0 ? room : 0;
+    }
     return avail;
 }
 
@@ -1080,7 +1104,11 @@ bool KVManager::can_ever_fit(int64_t n_tokens) const {
          * states, so a bare `else` would refuse every sequence. */
         if (p.paged())         { if (blocks_for(p.index, n_tokens) > p.n_blocks) return false;
                                  /* lever BKS: a sequence's blocks are all pinned while it runs */
-                                 if (p.bks && blocks_for(p.index, n_tokens) > p.n_slots) return false; }
+                                 if (p.bks && blocks_for(p.index, n_tokens) > p.n_slots) return false;
+                                 /* kv nvme S5: a sequence longer than the store can hold can never
+                                  * run under the tier: fail it at admission, never wait (the same
+                                  * rule spec §17 states for the pool). */
+                                 if (blocks_for(p.index, n_tokens) > kv_admit_blocks(p, plans_, stream_)) return false; }
         else if (p.stateful()) { if (p.n_states < 1) return false; }
     }
     return true;

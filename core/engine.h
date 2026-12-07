@@ -742,6 +742,14 @@ private:
     int64_t                 stream_tier_missing_ = 0; /* hot ids that had no row since the last report */
     int  stream_probe_issue(const RadBatch* b);
     int  stream_probe_take(const RadBatch* b, bool prefill_done, bool request_end);
+    /* kv nvme S5: the write-at-completion seam (RADIANCE_KV_NVME_WRITE_AT_COMPLETION=1,
+     * core/kvstream/nvmetier.h). `stream_before_` is each entry's committed length captured just
+     * before lsched().commit; after the commit this writes every whole block whose last token the
+     * commit made visible (the engine's only host-side completion point) to the group's store and
+     * publishes it, so the block has an extent before any later call can name it. Called from
+     * finish_step; a no-op with the switch off. */
+    std::vector<int64_t> stream_before_;
+    int  stream_complete_blocks(const RadBatch* b, const StepPlan& plan);
     void stream_report(const char* when, const StreamRead& r, const StreamRead& prev);
 
     /* The draft head as declared (rad_declare_drafter), zeroed when no speculative window was

@@ -3,7 +3,9 @@
 
 #include "device/device.h"
 #include "engine_hostmem.h"
+#include "kvstream/nvmetier.h"
 #include "kvstream/plan.h"
+#include "mem/kvnvme.h"
 
 #include <algorithm>
 #include <cstring>
@@ -31,6 +33,10 @@ bool kvstream_op_gated(const RadBuildCtx& ctx, const char* op) {
 int kvstream_configure(const Config& cfg, int64_t ctx, const std::vector<KVGroupInfo>& groups,
                        const Program& prog, KVStreamSetup* out) {
     *out = KVStreamSetup{};
+    /* The NVMe KV tier's admission bound is a start's (core/kvstream/plan.h): cleared here so a
+     * re-configure in one process never keeps a previous run's cap. The tests set it in place of
+     * this computation (kvstream_store_admit_test). */
+    kvstream_store_admit_set(0);
     if (cfg.kv_resident <= 0) return RAD_OK;
     /* On Flash-Next the group is `kv_attn`. The indexer's `kv_qsa_bkey` is full too, but qsa_score
      * reads it over the whole history every step, so it is dense-read and stays resident
@@ -129,6 +135,27 @@ int kvstream_configure(const Config& cfg, int64_t ctx, const std::vector<KVGroup
     out->raised_tokens = ring.raised_blocks > 0 ? ring.ring_blocks * bs : 0;
     out->raised_by_union = ring.raised_blocks > 0 && ring.by_union;
     out->group         = ring.streams() ? g : -1;
+    /* kv nvme S5: the ADMISSION bound from the store (design §4 S4/S5; the rule is
+     * core/kvstream/tierfit.h kv_tier_admission_tokens). With the tier on and the store the read
+     * authority the ring, not host RAM, is what holds the KV, so the sessions a start may admit are
+     * bounded by the store's own id space: tokens_store = store_bytes / pitch * block_tokens at the
+     * streamed group's pitch, and the admission is min(the kit's host fit, tokens_store). It is set
+     * here, before any group is carved, and KVManager::available_blocks enforces it (plan.h
+     * kvstream_store_admit_tokens): the scheduler's admission then decides against the store. */
+    if (out->group >= 0 && nvmetier_on() && nvmetier_nomirror()) {
+        const int64_t admit = nvmetier_admit_tokens(gi.bytes_per_block, bs);
+        kvstream_store_admit_set(admit);
+        const int64_t host = kvstream_ctx_budget_host_tokens();
+        if (admit > 0) {
+            RAD_INFO("kv streaming: NVMe KV tier admission from the store: %lld tokens (%lld blocks of %lld tokens at a "
+                     "%lld B extent) %s %lld token%s from the kit's host fit; the blocks above it stay carved and are "
+                     "never handed out (a store-bound session count, refused at admission)",
+                     (long long)admit, (long long)(admit / (bs > 0 ? bs : 1)), (long long)bs,
+                     (long long)KVNvmeStore::row_pitch(gi.bytes_per_block),
+                     admit == host || host <= 0 ? "instead of" : "against",
+                     (long long)(host > 0 ? host : admit), host > 0 ? "" : " (the kit set none)");
+        }
+    }
     /* Prefill takes the stage and never resolves: above `qsa_exact_to` a launch selects a chunk's
      * union, which no ring could hold. The stage is the group's context one layer deep, addressed
      * by block id (kvstream/bind.h says which passes take it). */

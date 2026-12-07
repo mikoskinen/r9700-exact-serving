@@ -57,6 +57,10 @@ bool nvmetier_on();
  * tier could not serve must fail the step (there is no mirror fallback to make it exact). False
  * whenever the tier is off. */
 bool nvmetier_nomirror();
+/* RADIANCE_KV_NVME_WRITE_AT_COMPLETION=1 with the tier on: a block is written to the store the
+ * moment the step that completes it commits (nvmetier_complete), not only when its row is evicted.
+ * False whenever the tier is off; off by default. */
+bool nvmetier_write_at_completion();
 
 /* One layer's view of a group's tier: the i32 row map over the id space (what the resolve's copy
  * step indexes) and the layer's row plane ([rows][block_bytes]). Empty (null) when the tier is off
@@ -92,6 +96,24 @@ struct NVMeTierFeed {
 };
 int nvmetier_fetch(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t* fetched = nullptr,
                    int64_t* missing = nullptr, const NVMeTierFeed* feed = nullptr);
+
+/* The write-at-completion path (S5): the blocks a step has just COMPLETED (whole blocks whose last
+ * token this step committed), written to the group's store now and published before this returns --
+ * the presence fence before anything may name them. The bytes are the mirror's, gathered exactly as
+ * write-on-eviction gathers them and CRC-32C checked by the store, so a block the fetch driver has
+ * never seen has an extent before any host call can ask for it. A no-op unless the tier and
+ * RADIANCE_KV_NVME_WRITE_AT_COMPLETION are on (RAD_OK; off is today, byte for byte). RAD_E_STATE
+ * when a write could not be published: the step must fail, never run on a block the store lost. */
+int nvmetier_complete(const RadKVStream* st, const int32_t* blocks, int64_t n,
+                      int64_t* queued = nullptr, int64_t* failed = nullptr);
+
+/* The admission bound from the store (design §4 S4/S5; the rule is core/kvstream/tierfit.h
+ * kv_tier_admission_tokens): min(the kit's host fit, tokens_store) for a streamed group of
+ * `block_bytes` a block (every layer) and `block_tokens` tokens a block, at the ring's size
+ * (RADIANCE_KV_NVME_GIB, the same number the group's tier opens with). 0 when even one block does
+ * not fit. The start stores it (core/kvstream/bringup.cpp) where KVManager::available_blocks reads
+ * it; nothing here allocates or opens a tier. */
+int64_t nvmetier_admit_tokens(int64_t block_bytes, int64_t block_tokens);
 
 /* The policy's sizes (KVNvmeTier::HotCfg::from_env(), read once), for the caller that builds a feed:
  * `on` false means sink / local are not used. */

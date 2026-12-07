@@ -3561,12 +3561,58 @@ Host-side only, like the policy. Two changes, one switch:
   `absent` counter, and gets no row -- the fetch driver logs it by name and the engine fails the step
   (`nvmetier_nomirror`). The block is not marked bad (absent is not corruption; a later write-back
   makes it readable). The mirror is still the *write* source (write-on-eviction gathers a block out of
-  it), so this switch decides the read path only. One hole remains before it can be a served default:
-  the resolve kernel's own `host + b * block_bytes` fallback for a block whose `host_row` is -1 (a
-  cold block that first enters a selection has no row yet, and the fetch driver only sees the ring's
-  contents), and complete blocks are not yet written to the ring at completion. Either a
-  write-at-completion path or a resolve form that refuses a `-1` row closes it; until then NOMIRROR
-  is a correctness mode for the host seams, not a production switch.
+  it), so this switch decides the read path only. S5's write-at-completion (next) gives every
+  completed block an extent, so under NOMIRROR a block the fetch driver has never seen is still
+  servable; the resolve kernel's own `host + b * block_bytes` fallback for a `-1` row is unchanged
+  and still reads the mirror (see the ordering note there).
+
+#### Write at completion (`RADIANCE_KV_NVME_WRITE_AT_COMPLETION=1`, design §2 "Ownership", §4 S4's gap)
+
+Host-side, off by default. S2-S4 fed the store lazily: a block's extent was written when its row was
+evicted (write-on-eviction) or by a caller's explicit `write_back()`, so a block that entered a
+selection for the first time could have no extent and, under NOMIRROR, be `absent`. With this switch
+the engine's commit -- its only host-side completion point -- writes every block the step completed
+(`Engine::stream_complete_blocks`): the whole blocks in `[before, after)` of the committed length, so
+a rejected draft's positions are never included and a prefill chunk's many blocks all are. Each is
+gathered from the host mirror (the same bytes `kv_store_streamed` wrote, the same gather
+write-on-eviction uses) and queued as an extent, and the call returns only after the store's index
+says resident (the presence fence S2 publishes a row under), so any later host call that names the
+block finds it. A completion always writes, even when the store already holds an extent for the id:
+the allocator reuses ids, and a resident extent can be a previous incarnation's bytes (the store
+knows a block id, not the incarnation), so "already there" is not a reason to skip. The counters are
+`completed` / `complete_fail` on the tier's report line, and a write the store refuses fails the step
+by name.
+
+What it does not change: the mirror is still allocated and still the resolve kernel's source for a
+`-1` row, and the default (switch unset) is byte for byte S4's. The ordering it establishes is
+"published before any selection issued after the step's commit can name the block". The step the
+engine *issues ahead* is built and released before that commit (engine.cpp: `issue_ahead` precedes
+`finish_step`), so its resolve can name a block this step completed and read the mirror for it; that
+read is exact today because the mirror holds those bytes, but it is not yet served from the store.
+Closing that last gap needs a resolve form that refuses a `-1` row under NOMIRROR (the M2 latch: the
+step is discarded and re-run after the fetch) or the ahead step issued behind the completion writes;
+neither is in this stage.
+
+#### Admission from the store (`RADIANCE_KV_NVME` + `RADIANCE_KV_NVME_NOMIRROR`)
+
+The admission path already reads `RADIANCE_FN4_KVS_CTX`: `available_blocks` -> the pool -> the
+plan's `n_blocks` -> `kv_context_blocks` -> the kit's budget, and the scheduler's gates
+(`fresh_prefill_can_fit`, `preempted_can_prefill`) and `ensure` all decide against `available_blocks`.
+What the host fit could not know is how much KV the ring holds, so with the tier the read authority
+the start also computes
+
+```
+tokens_store = (RADIANCE_KV_NVME_GIB << 30) / pitch * block_tokens      at the streamed group's pitch
+admit        = min(RADIANCE_FN4_KVS_CTX, tokens_store)                 (core/kvstream/tierfit.h)
+```
+
+and `KVManager::available_blocks` hands out at most `admit / block_size` blocks of that id space
+(`core/kvstream/plan.h` `kvstream_store_admit_tokens`, set once by `kvstream_configure`). The id
+space, the mirror, the maps and every declaration stay exactly as the kit sized them -- a block above
+the store's count is simply never handed out -- so admission refuses a session the ring could not hold
+instead of letting it run and stall. `can_ever_fit` applies the same bound, so a sequence longer than
+the store can hold fails at admission rather than waiting. With the tier off nothing is subtracted
+(today's answer, byte for byte).
 
 ### `qsa_tail_store`
 

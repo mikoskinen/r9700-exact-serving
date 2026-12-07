@@ -82,6 +82,16 @@ bool KVNvmeTier::nomirror_on() {
     return on;
 }
 
+bool KVNvmeTier::write_at_completion_on() {
+    /* Read once, like the two above: the engine's commit either writes a step's completed blocks or
+     * it does not for the life of the program. */
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_KV_NVME_WRITE_AT_COMPLETION");
+        return e && *e && std::atoi(e) > 0;
+    }();
+    return on;
+}
+
 KVNvmeTier::~KVNvmeTier() { close(); }
 
 int KVNvmeTier::open(const Cfg& c) {
@@ -112,6 +122,7 @@ int KVNvmeTier::open(const Cfg& c) {
     block_bytes_  = c.block_bytes;
     n_layers_     = c.n_layers;
     nomirror_     = c.nomirror;
+    wac_          = c.write_at_completion;
     layer_stride_ = 0;   /* bind_mirror() */
     plane_        = nullptr;
     plane_bytes_  = 0;
@@ -154,6 +165,7 @@ void KVNvmeTier::close() {
     mirror_ = nullptr;
     layer_stride_ = 0;
     nomirror_ = false;
+    wac_ = false;
 }
 
 void KVNvmeTier::bind_mirror(const uint8_t* mirror, int64_t layer_stride) {
@@ -275,11 +287,13 @@ int KVNvmeTier::write_back(int32_t block) {
     return store_block(block);
 }
 
-int KVNvmeTier::store_block(int32_t block) {
-    /* Write-on-eviction, shared by evict() and the policy's lowering: a row about to be reused first
-     * makes sure its block's bytes are in the store. A block already there costs nothing (the rows
-     * are clean copies). */
-    if (store_.extent_of((uint64_t)block) >= 0) return RAD_OK;
+int KVNvmeTier::store_block(int32_t block, bool force) {
+    /* Write-on-eviction, shared by evict(), the policy's lowering and complete_blocks: a row about to
+     * be reused first makes sure its block's bytes are in the store. A block already there costs
+     * nothing (the rows are clean copies) -- unless `force`: a completion cannot trust a resident
+     * extent, because the id may have been reused and the extent may hold a previous incarnation's
+     * bytes (the store knows a block id, not the allocator's incarnation). */
+    if (!force && store_.extent_of((uint64_t)block) >= 0) return RAD_OK;
     if (!mirror_ || layer_stride_ <= 0) return RAD_OK;   /* S2/S3: the mirror still holds the bytes */
     Wb w;
     w.block = block;
@@ -295,6 +309,77 @@ int KVNvmeTier::store_block(int32_t block) {
     ++pending_;
     ++write_backs;
     (void)ev;   /* the store's ring dropped a block's extent: that block's row still holds the bytes */
+    return RAD_OK;
+}
+
+int KVNvmeTier::complete_blocks(const int32_t* blocks, int64_t n, int64_t* queued, int64_t* failed) {
+    if (queued) *queued = 0;
+    if (failed) *failed = 0;
+    /* Off by default: with the switch unset the store is fed exactly as S4 fed it (write-on-
+     * eviction and the caller's explicit write_back), byte for byte. */
+    if (!open_ || !wac_ || n <= 0) return RAD_OK;
+    if (!blocks) return RAD_E_INVAL;
+    /* Published in tranches, so a prefill chunk's thousands of blocks do not hold a write buffer
+     * each (a buffer is one pitch): the transient memory is kTranche extents, and the total wait is
+     * the same. Each tranche is published before the next is gathered, and the call returns only
+     * after the last one is, so the fence still precedes everything after the call. */
+    const int64_t kTranche = 256;
+    int64_t ok_n = 0, bad_n = 0;
+    /* One id once: the caller passes a step's blocks, and two sequences can name one shared block. */
+    std::vector<int32_t> todo(blocks, blocks + n);
+    std::sort(todo.begin(), todo.end());
+    todo.erase(std::unique(todo.begin(), todo.end()), todo.end());
+    for (int64_t base = 0; base < (int64_t)todo.size(); base += kTranche) {
+        const int64_t hi = std::min<int64_t>((int64_t)todo.size(), base + kTranche);
+        std::vector<int32_t> batch;
+        batch.reserve((size_t)(hi - base));
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            /* The mirror is the write source in this stage: the same bytes kv_store_streamed wrote
+             * into it, gathered exactly as write-on-eviction gathers them. Without it there is
+             * nothing to write, and saying so is the only honest answer (never a zero-filled
+             * extent). */
+            if (!mirror_ || layer_stride_ <= 0) return RAD_E_STATE;
+            for (int64_t i = base; i < hi; ++i) {
+                const int32_t b = todo[(size_t)i];
+                if (b < 0 || (int64_t)b >= blocks_) continue;
+                /* A block whose payload the store refused is never re-published as good; the step
+                 * that reads it fails by name (fill_row / ensure). */
+                if (bad_[(size_t)b]) continue;
+                /* ALWAYS write, resident or not. An id is reused by the allocator, and a resident
+                 * extent for it may be a PREVIOUS incarnation's bytes whose CRC is still its own
+                 * (the store knows a block id, not the allocator's incarnation); skipping it would
+                 * leave the store serving another block's bytes. Claiming the tag again returns the
+                 * old extent and publishes the payload the mirror holds now. */
+                const int rc = store_block(b, /*force=*/true);
+                if (rc != RAD_OK) return rc;   /* every extent still writing: the step is refused */
+                batch.push_back(b);
+            }
+        }
+        if (batch.empty()) continue;
+        /* THE PUBLICATION ORDER. The tranche's bytes are queued; flush() waits until the store's
+         * one writer thread has issued every one of them, and drain() applies the completions to
+         * the store's index -- the same presence word (state resident, CRC) a read validates under
+         * the store's lock, with the release fence S2 publishes a row under. Only when that has
+         * happened does this call move on, so a caller's next line may publish a selection that
+         * names the block: the presence fence precedes the name. */
+        store_.flush();
+        drain();
+        for (int32_t b : batch) {
+            if (store_.resident((uint64_t)b)) ++ok_n;
+            else ++bad_n;
+        }
+    }
+    completed.fetch_add(ok_n);
+    complete_fail.fetch_add(bad_n);
+    if (queued) *queued = ok_n;
+    if (failed) *failed = bad_n;
+    if (bad_n > 0) {
+        RAD_ERR("nvme kv tier: %lld of %lld completed block(s) were not published to the store (a write "
+                "failed): a step that reads one cannot be served from it",
+                (long long)bad_n, (long long)n);
+        return RAD_E_STATE;
+    }
     return RAD_OK;
 }
 
@@ -658,14 +743,16 @@ std::string KVNvmeTier::report() const {
     std::snprintf(b, sizeof(b),
                   "nvme kv tier: %lld rows x %lld B (%lld layers, %lld B a block), id space %lld, "
                   "%lld extents of %lld B%s; hits %lld, from store %lld, from mirror %lld, evictions %lld, "
-                  "write-backs %lld, bad %lld, absent %lld, io_fail %lld, fills failed %lld, plane full %lld",
+                  "write-backs %lld, completed %lld (failed %lld), bad %lld, absent %lld, io_fail %lld, "
+                  "fills failed %lld, plane full %lld",
                   (long long)rows_, (long long)(n_layers_ * block_bytes_), (long long)n_layers_,
                   (long long)(n_layers_ * block_bytes_), (long long)blocks_,
                   (long long)store_.extents(), (long long)store_.pitch(),
                   nomirror_ ? " (NOMIRROR: the store is the authority)" : "",
                   (long long)row_hits.load(), (long long)from_store.load(),
                   (long long)from_mirror.load(), (long long)evictions.load(),
-                  (long long)write_backs.load(), (long long)bad_blocks.load(),
+                  (long long)write_backs.load(), (long long)completed.load(),
+                  (long long)complete_fail.load(), (long long)bad_blocks.load(),
                   (long long)absent.load(),
                   (long long)io_fail.load(), (long long)fills_failed.load(),
                   (long long)rows_full.load());

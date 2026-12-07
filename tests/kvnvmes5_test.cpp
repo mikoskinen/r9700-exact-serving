@@ -1,0 +1,437 @@
+/* kvnvmes5_test.cpp -- stage S5's last mile of the NVMe KV tier (design/NVME-KV-DESIGN-1206.md §2
+ * "Ownership", §4 S4/S5): the WRITE-AT-COMPLETION path and the ADMISSION bound from the store. Host
+ * only, no device, no engine: the tier through a fake block table and a fake step (a block's bytes
+ * appear in the mirror, then the step "completes" it), exactly the two seams the engine calls.
+ *
+ * What is proved, case by case:
+ *
+ *   1. THE ADMISSION BOUND IS min(host, store). core/kvstream/tierfit.h kv_tier_admission_tokens:
+ *      tokens_store = (store_bytes / pitch) x block_tokens; the host fit wins when it is smaller,
+ *      the store when it is, and neither bound (no store, no host) leaves the other. This is the
+ *      value a start hands to KVManager::available_blocks.
+ *   2. THE ADMISSION PATH READS IT. A real KVManager with a streamed group, carved as a start
+ *      carves it, hands out at most the store's blocks once the bound is set (the blocks above it
+ *      stay carved and are never handed out); can_ever_fit refuses a sequence longer than the
+ *      store can hold instead of letting it wait. With the bound cleared, today's answer.
+ *   3. COMPLETION PUBLISHES BEFORE A SELECTION CAN NAME THE BLOCK. complete_blocks() returns with
+ *      the store's index saying resident (extent_of >= 0) -- the presence fence -- for a block no
+ *      fetch has ever seen; the read path then serves it from the store, byte-exact, and the seam's
+ *      address is the row. A completion also rewrites a block whose id the allocator has reused:
+ *      the store serves the NEW incarnation's bytes, never the old one's (a resident extent is not
+ *      a reason to skip a completion write).
+ *   4. NOMIRROR + WRITE_AT_COMPLETION KEEPS `absent` AT 0 ACROSS A FAKE MULTI-STEP RUN: every step
+ *      completes its blocks and the step's selection names every block completed so far; every
+ *      fetch is served, `absent` stays 0, and every block's bytes equal the mirror's at every layer
+ *      (rule A). The control -- NOMIRROR without the switch -- is S4's rule: a first-seen block is
+ *      `absent` and makes no row, which is what the switch exists to prevent.
+ *   5. THE SWITCH IS OFF BY DEFAULT. A tier opened without Cfg::write_at_completion writes nothing
+ *      from complete_blocks (today's path: the store is fed by eviction), and its counters say so.
+ *
+ * Geometry is kvnvmetier_test's miniature: three layers of 2 KiB a block, extent 8,192 B.
+ */
+#include "rad_test.h"
+
+#include "kvstream/nvmetier.h"
+#include "kvstream/plan.h"
+#include "kvstream/tierfit.h"
+#include "mem/kv.h"
+#include "mem/kvnvmetier.h"
+#include "mem/pools.h"
+#include "rad_internal.h"
+
+#include <cstdio>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+using namespace rad;
+
+namespace {
+
+constexpr int64_t kBbytes      = 2048;
+constexpr int64_t kLayers      = 3;
+constexpr int64_t kPitch       = 8192;   /* align_up(3 x 2048, 4096) */
+constexpr int64_t kBlocks      = 64;
+constexpr int64_t kLayerStride = kBlocks * kBbytes;
+
+uint64_t mix(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
+void fill(uint8_t* p, int64_t n, uint64_t tag) {
+    uint64_t s = mix(tag ^ 0x5A5A5A5A5A5A5A5Aull);
+    for (int64_t i = 0; i < n; i += 8) {
+        s = mix(s);
+        const int64_t k = n - i < 8 ? n - i : 8;
+        std::memcpy(p + i, &s, (size_t)k);
+    }
+}
+
+struct Aligned {
+    uint8_t* p = nullptr;
+    ~Aligned() { std::free(p); }
+    Aligned(const Aligned&)            = delete;
+    Aligned& operator=(const Aligned&) = delete;
+    explicit Aligned(int64_t n) {
+        if (posix_memalign((void**)&p, (size_t)DirectFile::alignment(), (size_t)n) != 0) p = nullptr;
+    }
+    explicit operator bool() const { return p != nullptr; }
+};
+
+struct FakeMirror {
+    std::vector<uint8_t> bytes;
+    FakeMirror() : bytes((size_t)(kLayerStride * kLayers), 0) {
+        for (int64_t l = 0; l < kLayers; ++l)
+            for (int64_t b = 0; b < kBlocks; ++b)
+                fill(bytes.data() + l * kLayerStride + b * kBbytes, kBbytes,
+                     (uint64_t)(l * 1000 + b));
+    }
+    const uint8_t* at(int64_t layer, int64_t block) const {
+        return bytes.data() + layer * kLayerStride + block * kBbytes;
+    }
+};
+
+struct Fixture {
+    KVNvmeTier tier;
+    std::unique_ptr<Aligned> plane;
+    FakeMirror mirror;
+    std::string path;
+
+    int open(int64_t rows, bool nomirror, bool wac, const std::string& tag = "") {
+        path = radtest::tmp_path("kvnvmes5" + tag + ".ring");
+        KVNvmeTier::Cfg c;
+        c.path                = path;
+        c.cap_bytes           = 48 * kPitch;
+        c.blocks              = kBlocks;
+        c.block_bytes         = kBbytes;
+        c.n_layers            = kLayers;
+        c.rows                = rows;
+        c.generation          = 1;
+        c.allow_buffered      = true;
+        c.nomirror            = nomirror;
+        c.write_at_completion = wac;
+        const int rc = tier.open(c);
+        if (rc != RAD_OK) return rc;
+        tier.bind_mirror(mirror.bytes.data(), kLayerStride);
+        plane.reset(new Aligned(tier.plane_bytes()));
+        if (!*plane) return RAD_E_NOMEM;
+        return tier.bind_plane(plane->p, tier.plane_bytes());
+    }
+
+    /* THE SEAM (arch/common/rad_arch.h's expression): a row when the map names one, the mirror
+     * otherwise (today), or no address at all under NOMIRROR. */
+    const uint8_t* seam(int32_t block, int64_t layer, int32_t* row) const {
+        return tier.source(block, layer, row);
+    }
+
+    int64_t mismatch(int32_t block) const {
+        int64_t n = 0;
+        for (int64_t l = 0; l < kLayers; ++l) {
+            int32_t row = -1;
+            const uint8_t* src = seam(block, l, &row);
+            if (!src || std::memcmp(src, mirror.at(l, block), (size_t)kBbytes) != 0) ++n;
+        }
+        return n;
+    }
+};
+
+/* The admission bound a start would set, in tokens (core/kvstream/plan.h), restored on scope exit. */
+struct StoreAdmit {
+    explicit StoreAdmit(int64_t tokens) { kvstream_store_admit_test().store(tokens); }
+    ~StoreAdmit() { kvstream_store_admit_test().store(-1); }
+};
+
+/* The streamed group S5's tier serves: one FULL attention group (the block-key sibling is not needed
+ * for admission's arithmetic, which is the streamed group's own id space). */
+std::vector<KVGroupInfo> groups() {
+    std::vector<KVGroupInfo> g;
+    g.push_back(KVGroupInfo{});
+    KVGroupInfo k;
+    k.name = "attn";
+    k.decl.kind = RAD_KV_FULL;
+    k.decl.dtype = RAD_BF16;
+    k.decl.n_head_kv = 1;
+    k.decl.head_dim = 8;
+    k.block_size = 4;
+    k.layers = { 0, 1 };
+    g.push_back(k);
+    return g;
+}
+
+struct Rig {
+    Config cfg;
+    Pools pools;
+    KVManager kv;
+    int setup(int64_t max_seqs, int64_t max_ctx) {
+        cfg.vram_weights_mib = 1;
+        cfg.vram_kv_mib = 1;
+        cfg.gpu_headroom_mib = 1;
+        cfg.host_pool_mib = 0;
+        cfg.max_seqs = max_seqs;
+        cfg.max_ctx = max_ctx;
+        cfg.max_tok = 64;
+        cfg.checkpoint_interval = 64;
+        cfg.checkpoint_slots = 0;
+        cfg.prefix_cache = false;
+        RAD_TRY(kv.plan_groups(groups(), cfg));
+        kv.cap_resident_tokens(1, 32);   /* the ring: 8 blocks of 4 tokens, under the 32-block id space */
+        const int64_t need = kv.pool_mib_for_tokens(cfg.max_ctx, 1024);
+        if (need <= 0) return RAD_E_NOMEM;
+        cfg.vram_kv_mib = need;
+        RAD_TRY(pools.configure(cfg, 0, &rad_malloc_allocator(), &rad_malloc_allocator()));
+        RAD_TRY(kv.alloc_stream(rad_malloc_allocator(), pools.kv()));
+        RAD_TRY(kv.carve(pools.kv()));
+        return RAD_OK;
+    }
+};
+
+}  /* namespace */
+
+/* ------------------------------------------------------------- (1) the bound is min(host, store) */
+TEST(the_admission_bound_is_min_of_host_and_store) {
+    const int64_t pitch = kPitch, bt = 4;
+    const int64_t store_bytes = (int64_t)8 << 30;   /* 8 GiB */
+    const int64_t store_tokens = kv_tier_blocks_for(store_bytes, pitch) * bt;   /* 4,194,304 */
+    CHECK_EQ(store_tokens, int64_t{4194304});
+
+    /* The store wins when the host fit is larger (or absent: 0 = no host bound). */
+    CHECK_EQ(kv_tier_admission_tokens(0, store_bytes, pitch, bt), store_tokens);
+    CHECK_EQ(kv_tier_admission_tokens(store_tokens * 2, store_bytes, pitch, bt), store_tokens);
+    /* The host fit wins when it is the smaller: the kit still sizes against RAM. */
+    CHECK_EQ(kv_tier_admission_tokens(1048576, store_bytes, pitch, bt), int64_t{1048576});
+    /* A bigger ring buys more sessions, linearly: blocks = store / pitch, tokens = blocks x 4. */
+    const int64_t big = (int64_t)16 << 30;
+    CHECK_EQ(kv_tier_admission_tokens(0, big, pitch, bt), store_tokens * 2);
+    /* No store, no pitch or no block size: the host fit is unchanged (today's answer). */
+    CHECK_EQ(kv_tier_admission_tokens(777, 0, pitch, bt), int64_t{777});
+    CHECK_EQ(kv_tier_admission_tokens(777, store_bytes, 0, bt), int64_t{777});
+    CHECK_EQ(kv_tier_admission_tokens(777, store_bytes, pitch, 0), int64_t{777});
+    /* The kit's own fit agrees with the same rule (KVTierFitOut::tokens with NOMIRROR). */
+    KVTierFitIn in;
+    in.token_unit   = 1000000;
+    in.block_tokens = bt;
+    in.pitch        = pitch;
+    in.row_bytes    = 2 * kBbytes;
+    in.store_bytes  = store_bytes;
+    in.rows         = 64;
+    in.mirror       = false;
+    const KVTierFitOut f = kv_tier_fit(in);
+    CHECK_EQ(f.tokens_store, store_tokens);
+    CHECK_EQ(kv_tier_admission_tokens(0, store_bytes, pitch, bt), f.tokens);
+}
+
+/* ------------------------------------------------------- (2) the admission path reads that value */
+TEST(the_admission_path_hands_out_at_most_the_stores_blocks) {
+    Rig rig;
+    REQUIRE_EQ(rig.setup(/*max_seqs=*/2, /*max_ctx=*/64), RAD_OK);
+    const KVGroupPlan* p = rig.kv.plan(1);
+    REQUIRE(p != nullptr);
+    CHECK(p->streamed());
+    const int64_t n_blocks = p->n_blocks;
+    CHECK_EQ(n_blocks, int64_t{32});   /* 2 sequences x 64 tokens / 4 */
+
+    /* Today (no cap): everything the carve holds can be handed out. */
+    StoreAdmit none(0);
+    CHECK_EQ(rig.kv.available_blocks(1), n_blocks);
+    CHECK_EQ(rig.kv.available_blocks(1), rig.kv.free_blocks(1));
+
+    /* The store's bound: 40 tokens = 10 blocks. The scheduler may hand out 10 and no more, whatever
+     * the host fit carved; the blocks above it are never handed out, never a refusal mid-sequence. */
+    const int64_t store_blocks = 10;
+    {
+        StoreAdmit cap(store_blocks * 4);
+        CHECK_EQ(rig.kv.available_blocks(1), store_blocks);
+        /* A sequence no longer than the store can hold is still admitted; a longer one can never
+         * run and must fail at admission rather than wait (can_ever_fit). */
+        CHECK(rig.kv.can_ever_fit(store_blocks * 4));
+        CHECK(rig.kv.can_ever_fit(store_blocks * 4 - 1));
+        CHECK(!rig.kv.can_ever_fit((store_blocks + 1) * 4));
+        CHECK(!rig.kv.can_ever_fit(n_blocks * 4));
+    }
+    /* Cleared: today's answer, byte for byte. */
+    CHECK_EQ(rig.kv.available_blocks(1), n_blocks);
+    CHECK(rig.kv.can_ever_fit(n_blocks * 4));
+
+    /* Once blocks are held, the cap is a ceiling on what is live, not a second pool: handing out
+     * the remaining `store_blocks - held` is what the scheduler sees. */
+    {
+        StoreAdmit cap(store_blocks * 4);
+        REQUIRE_EQ(rig.kv.add_sequence(1001), RAD_OK);
+        REQUIRE_EQ(rig.kv.ensure(1001, /*n_tokens=*/8), RAD_OK);   /* two blocks held */
+        CHECK_EQ((int64_t)rig.kv.block_table(1001, 1).size(), int64_t{2});
+        CHECK_EQ(rig.kv.available_blocks(1), store_blocks - 2);
+    }
+}
+
+/* --------------------------- (3) completion publishes before a selection can name the block */
+TEST(completion_publishes_before_a_selection_can_name_the_block) {
+    Fixture f;
+    REQUIRE_EQ(f.open(/*rows=*/8, /*nomirror=*/true, /*wac=*/true), RAD_OK);
+    CHECK(f.tier.write_at_completion());
+
+    /* The step wrote the block's bytes into the mirror (that is what kv_store_streamed does); the
+     * commit completes it. No fetch has ever seen the block: no row, no extent before the call. */
+    CHECK_EQ(f.tier.store().extent_of(5), int32_t{-1});
+    CHECK_EQ(f.tier.row_map()[5], int32_t{-1});
+
+    int64_t queued = -1, failed = -1;
+    const int32_t one[1] = { 5 };
+    REQUIRE_EQ(f.tier.complete_blocks(one, 1, &queued, &failed), RAD_OK);
+    CHECK_EQ(queued, int64_t{1});
+    CHECK_EQ(failed, int64_t{0});
+    /* THE PRESENCE FENCE: the call returns only with the store's index naming the extent. */
+    CHECK_EQ(f.tier.store().extent_of(5) >= 0, true);
+    CHECK(f.tier.store().resident(5));
+    CHECK_EQ(f.tier.completed.load(), int64_t{1});
+
+    /* The selection then names it, and the read path serves it from the store: byte-exact, a row's
+     * address, and `absent` never counted. */
+    int64_t fetched = 0;
+    REQUIRE_EQ(f.tier.ensure(5, &fetched), RAD_OK);
+    CHECK_EQ(fetched, int64_t{1});
+    CHECK_EQ(f.tier.from_store.load(), int64_t{1});
+    CHECK(f.tier.row_map()[5] >= 0);
+    CHECK_EQ(f.mismatch(5), int64_t{0});
+    CHECK_EQ(f.tier.absent.load(), int64_t{0});
+
+    /* The stored bytes ARE the mirror's: one read straight out of the store equals the mirror's
+     * payload, every layer. */
+    std::unique_ptr<Aligned> buf(new Aligned(kPitch));
+    REQUIRE(bool(*buf));
+    int64_t bytes = kPitch;
+    REQUIRE_EQ(f.tier.store().read(f.tier.store().extent_of(5), 5, buf->p, &bytes), RAD_OK);
+    CHECK_EQ(bytes, kBbytes * kLayers);
+    for (int64_t l = 0; l < kLayers; ++l)
+        CHECK_EQ(std::memcmp(buf->p + l * kBbytes, f.mirror.at(l, 5), (size_t)kBbytes), 0);
+
+    /* A REUSED BLOCK ID: the allocator hands id 5 to another block and the mirror's bytes change.
+     * A completion writes the new payload even though an extent for the id was resident -- the
+     * store knows a block id, not the allocator's incarnation, so "it is already there" is not a
+     * reason to skip a completion write. The store then serves the NEW bytes, never the old
+     * incarnation's (which still had a matching CRC of their own). */
+    for (int64_t l = 0; l < kLayers; ++l)
+        fill(f.mirror.bytes.data() + l * kLayerStride + 5 * kBbytes, kBbytes, uint64_t{999});
+    queued = 0;
+    REQUIRE_EQ(f.tier.complete_blocks(one, 1, &queued, &failed), RAD_OK);
+    CHECK_EQ(queued, int64_t{1});
+    CHECK_EQ(f.tier.completed.load(), int64_t{2});
+    REQUIRE_EQ(f.tier.evict(5), RAD_OK);   /* the row holds the old incarnation: read the store */
+    fetched = 0;
+    REQUIRE_EQ(f.tier.ensure(5, &fetched), RAD_OK);
+    CHECK_EQ(f.tier.from_store.load(), int64_t{2});
+    CHECK_EQ(f.mismatch(5), int64_t{0});
+    CHECK_EQ(f.tier.absent.load(), int64_t{0});
+}
+
+/* -------------------- (4) NOMIRROR + write at completion: absent stays 0 over a multi-step run */
+TEST(absent_stays_zero_across_a_fake_multi_step_run) {
+    Fixture f;
+    REQUIRE_EQ(f.open(/*rows=*/32, /*nomirror=*/true, /*wac=*/true, "a"), RAD_OK);
+
+    /* A fake run: a step completes two blocks (their bytes are in the mirror by then), and the
+     * step's selection names every block completed so far -- the worst case for a first-seen block.
+     * The rows are given back between steps, so later steps refill from the store. */
+    std::vector<int32_t> selected;
+    for (int32_t step = 0; step < 10; ++step) {
+        const int32_t a = step * 2, b = step * 2 + 1;
+        /* the step's store wrote the blocks into the mirror */
+        for (int64_t l = 0; l < kLayers; ++l) {
+            fill(f.mirror.bytes.data() + l * kLayerStride + a * kBbytes, kBbytes, (uint64_t)(7000 + a));
+            fill(f.mirror.bytes.data() + l * kLayerStride + b * kBbytes, kBbytes, (uint64_t)(7000 + b));
+        }
+        const int32_t done[2] = { a, b };
+        int64_t queued = 0, failed = 0;
+        REQUIRE_EQ(f.tier.complete_blocks(done, 2, &queued, &failed), RAD_OK);
+        CHECK_EQ(queued, int64_t{2});
+        CHECK_EQ(failed, int64_t{0});
+        selected.push_back(a);
+        selected.push_back(b);
+
+        /* The selection (the ring's ids): every block completed so far, fetched now as the step
+         * after it would fetch them. Every one is served, and none is `absent`. */
+        REQUIRE_EQ(f.tier.ensure_ids(selected.data(), (int64_t)selected.size()), RAD_OK);
+        for (int32_t x : selected) CHECK_EQ(f.mismatch(x), int64_t{0});
+        CHECK_EQ(f.tier.absent.load(), int64_t{0});
+
+        /* Give rows back between steps (the engine's evict), so later steps reuse the plane. A row's
+         * block is already in the store, so this costs no second write. */
+        for (int32_t x : selected) REQUIRE_EQ(f.tier.evict(x), RAD_OK);
+    }
+    CHECK_EQ(f.tier.absent.load(), int64_t{0});
+    CHECK_EQ(f.tier.bad_blocks.load(), int64_t{0});
+    CHECK_EQ(f.tier.completed.load(), int64_t{20});
+
+    /* THE CONTROL: the same run without the switch is S4's rule -- a first-seen block has neither
+     * row nor extent and is `absent` (the step must refuse it), which is what the switch prevents. */
+    Fixture g;
+    REQUIRE_EQ(g.open(/*rows=*/4, /*nomirror=*/true, /*wac=*/false, "b"), RAD_OK);
+    const int32_t one[1] = { 3 };
+    CHECK_EQ(g.tier.complete_blocks(one, 1), RAD_OK);   /* a no-op: the switch is off */
+    CHECK_EQ(g.tier.store().extent_of(3), int32_t{-1});
+    CHECK_EQ(g.tier.completed.load(), int64_t{0});
+    int64_t fetched = -1;
+    CHECK_EQ(g.tier.ensure(3, &fetched), RAD_E_STATE);
+    CHECK_EQ(g.tier.absent.load(), int64_t{1});
+    CHECK_EQ(g.tier.row_map()[3], int32_t{-1});
+}
+
+/* ------------------------------------------------------ (5) off by default: today's store feeding */
+TEST(write_at_completion_off_is_todays_path) {
+    Fixture f;
+    REQUIRE_EQ(f.open(/*rows=*/8, /*nomirror=*/false, /*wac=*/false), RAD_OK);
+    CHECK(!f.tier.write_at_completion());
+    int64_t queued = -1;
+    const int32_t ids[2] = { 1, 2 };
+    REQUIRE_EQ(f.tier.complete_blocks(ids, 2, &queued), RAD_OK);
+    CHECK_EQ(queued, int64_t{0});
+    CHECK_EQ(f.tier.store().extent_of(1), int32_t{-1});
+    CHECK_EQ(f.tier.store().extent_of(2), int32_t{-1});
+    /* With the switch off the store is still fed the way S2/S3/S4 feed it: write-on-eviction. */
+    int64_t fetched = 0;
+    REQUIRE_EQ(f.tier.ensure(1, &fetched), RAD_OK);   /* mirror */
+    REQUIRE_EQ(f.tier.evict(1), RAD_OK);              /* write-on-eviction */
+    f.tier.flush();
+    CHECK_EQ(f.tier.store().extent_of(1) >= 0, true);
+    CHECK_EQ(f.tier.write_backs.load(), int64_t{1});
+    REQUIRE_EQ(f.tier.ensure(1, &fetched), RAD_OK);
+    CHECK_EQ(f.tier.from_store.load(), int64_t{1});
+    CHECK_EQ(f.mismatch(1), int64_t{0});
+}
+
+/* ----------------------------------------------- (6) the engine's blocks are the commit's, exactly */
+TEST(the_completed_range_is_whole_blocks_of_the_committed_length) {
+    /* The arithmetic stream_complete_blocks uses: (before, after] in token positions -> whole blocks
+     * [before / bs, after / bs). A rejected draft's positions are not in the range because `after`
+     * is the accepted end, and a partial tail never is. */
+    const int64_t bs = 4;
+    struct Case { int64_t before, after, k0, k1; };
+    const Case cases[] = {
+        { 0,  4, 0, 1 },   /* the first block completes */
+        { 4,  8, 1, 2 },
+        { 3,  4, 0, 1 },   /* a block completed by one committed token */
+        { 4,  5, 1, 1 },   /* nothing completed */
+        { 5,  9, 1, 2 },   /* 7 is in [5, 9), 11 is not */
+        { 6, 12, 1, 3 },   /* two blocks inside one prefill chunk */
+        { 0,  0, 0, 0 },
+    };
+    for (const Case& c : cases) {
+        CHECK_EQ(c.before / bs, c.k0);
+        CHECK_EQ(c.after / bs, c.k1);
+        /* Every claimed block's last position really is in [before, after) ... */
+        for (int64_t k = c.k0; k < c.k1; ++k) {
+            const int64_t last = k * bs + bs - 1;
+            CHECK(last >= c.before && last < c.after);
+        }
+        /* ... and the block just before the range is not, the block at its end is not. */
+        if (c.k0 > 0) CHECK_EQ((c.k0 - 1) * bs + bs - 1 >= c.before && (c.k0 - 1) * bs + bs - 1 < c.after, false);
+        CHECK_EQ(c.k1 * bs + bs - 1 >= c.before && c.k1 * bs + bs - 1 < c.after, false);
+    }
+}
+
+RAD_TEST_MAIN()
