@@ -183,6 +183,25 @@ from the host term), cap admission at rows/(ctx blocks a session), OR -- the str
 S3 row policy (evictable selected rows + fetch on miss). 540k rows is only ~2 sessions' worth; it
 cannot carry a 10x1M AgentX plan without the policy.
 
+## c9-dbg IN FLIGHT (coordinator-run) AND THE RESOLVE-FIX DECISION TREE (08.12.)
+- POOL ARM CONFIRMED: e-fix rc 0 (the pooled non-final skip, 234e880e/c3b09e80).
+- ROWS SIZING: recorded -- the plane must hold the live set; the capacity claim moves to fetch-on-miss
+  (S3 evictable selected rows + the M2 latch). Do not re-run the 64 GiB cell as a fit fix.
+- c9-dbg (core c3b09e80, NOMIRROR 32 GiB + AgentX c32, RADIANCE_KV_NVME_BLKDBG=1) is RUNNING; do NOT
+  start another card cell on gpu01 until it ends. It either passes (the refusal is load-timing-
+  dependent; its history-less counter lines locate the window) or fails at a block whose BLKDBG
+  history is captured in runs/c9-dbg/CB/engine.log.gz.
+- RESOLVE FIX (item 2), keyed on that history's last actor before the resolve found row_map[b] = -1:
+  * a `forget(...)`/defer(apply) after the block's last use -> the deferred free's window is too
+    short for the pipelined resolve; lengthen it to "the next step's resolve has passed" (a step
+    epoch the free waits on), or have the resolve's selection re-reserve;
+  * an `evict`/lower (policy) with HOT off -> the policy should not be running; check the hot_on
+    arming in that cell;
+  * no transition (never rowed since its last reserve) -> the completion's pin missed it: the
+    reservation epoch must join the pin rule (the draft-rollback rule, 05d242ce).
+  The WAC named alarm did NOT fire in c8, so the extent exists; the fix is row lifetime, not the
+  write. Implement only after the history names the actor.
+
 ## ONE open item
 Fix e3601863's host-spin wait in `arm_and_submit` (mechanism above), rerun the mirror fast cell, the
 NOMIRROR d1 cell, then the gate C chain (cells i–vi); F1/F2/F3 only after.
