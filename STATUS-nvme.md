@@ -1,10 +1,10 @@
-# NVMe KV tier — status (updated 07.12. 16:58; rewrite at EVERY stop)
+# NVMe KV tier — status (updated 08.12. 05:2x; rewrite at EVERY stop)
 
 ## State
-- Branch `build1206nvme/s5` @ **61413a21** (+ 76d8647f B2, 059c6ff0 B1/M1/M2, b3b7c945 B3, 0bcb4648 loud
-  failure path), tree clean. Host: nine suites green (six tier + kvcst + kvx_pieces + kvnvmegroup),
-  `ref_test`'s new op test green (ref_test's op_vocabulary 274 vs 282 / sweep-geometry / rope_rows are
-  pre-existing tree drift, untouched).
+- Branch `build1206nvme/s5` @ **caf13d18** (+ 56ee6742 the not-final resolve fix, caf13d18 its
+  row-order correction, the STATUS commits), tree clean. Host: nine suites green (six tier + kvcst +
+  kvx_pieces + kvnvmegroup); ref_test's kv_resolve_rows cases green (incl. the new not-final case);
+  ref_test's op_vocabulary 274 vs 282 / sweep-geometry / rope_rows drift unchanged, untouched.
 - **The mirror-control regression is the CORE, pinned by the bracket** (all with libr4d ca5dae5a,
   mirror, KVS_CTX 5,592,404): core **b41c5a13 = SMOKE rc 0, 7 phases**; core 78d00e08 = wedge;
   core 84b2ff3c = wedge. The lib is exonerated (d1ba30e1 is not reproducible from a commit — its
@@ -244,9 +244,26 @@ qwen4exp_fp8 **d445052f**, qwen4exp_x3 **4a7fdd09**. Kit qwen-base-q4g1kvc3 got 
 (lib/*-s5fin*, never over its pins; MD5SUMS untouched), `run-base-q4g1kvc3aZ.sh` /
 `run-base-q4g1kvc3mirZ.sh` (the Y scripts + SOF/X3F/LIBREF override hooks, s5fin as the default) and
 `gatec-s5fin.sh` (the three cells; both Z scripts dry-run clean).
-GATE (gpu01): IN FLIGHT -- cell 1 g9-nm32ax (NOMIRROR 32 GiB + AgentX c32, KVNVME_BLKDBG=1)
-started 03:51; then cell 2 g9-pool8 (READ_POOL 8 smoke) and cell 3 g9-mir (mirror smoke, KVS_CTX
-5,592,404). Results in the table below when they end.
+GATE (gpu01, attempt 2, 04:00-05:11; the binaries above):
+| cell | result |
+|---|---|
+| 1 g9-nm32ax -- NOMIRROR 32 GiB + AgentX c32, BLKDBG | **THE RESOLVE REFUSAL IS GONE: 0 `strict resolve refused` / 0 `HISTORY block` lines in the whole log.** Smoke 7/7 rc 0; identity id-a1 20/20, id-c8 20/20, long-a1 10/10, long-c8 10/10, rule B identical; loadid32 20/20 identical; 1M cell COLDGATE 644.744 s / COLDSERVED 246.653 s (decode 158.95 / 117.78 tok/s), gate text served True, c1 True (3.93 s, cached 1,038,336), c4 True, QNP-shard audit 17,713 launches 9,069,056 rows 0 differ; mb (agg dec tok/s) c1 53.1 / c8 324.9 / c16 493.8 / c32 758.1; cold 16k 0.962 s 16,512.9 tok/s, 64k 4.163 s 15,199.3, 1M 400.472 s 2,523. **AgentX c32 did NOT pass: after 19 min it stopped on the ROW-PLANE capacity wall** -- `E kv group 1: rank 0: 1024 block(s) this step writes have no row in the NVMe tier's plane (out of memory)` (and `build_groups -> out of memory`), then a step-failure loop (0 requests completing). The plane is 270336 rows x 4 tokens a block = 1.08M tokens: about ONE 1M session, while the AX full dataset runs 13+ long sessions at once -- exactly the ROWS SIZING item recorded on 07.12. (S3 evictable rows + fetch-on-miss). NOT a FINAL-block refusal, not caused by this fix (row reservation is untouched; the reference binaries died at 1 min on the resolve and never reached the wall). I stopped it with the kit's STOP file (cell rc 6). |
+| 2 g9-pool8 -- NOMIRROR 32 GiB + READ_POOL 8, smoke | **PASS**: SMOKE rc 0, 7 phases, errors 0, wedges 0, rc 0. |
+| 3 g9-mir -- MIRROR, KVS_CTX 5,592,404, smoke | **PASS**: SMOKE rc 0, 7 phases (7/7), errors 0, wedges 0, rc 0. |
+gpu01 left container-free, cards idle (57-65 MiB), MemAvailable 179.4 GiB.
+
+THE ROW ARITHMETIC (the sizing rule; coordinator 08.12.): a block covers **4 tokens**, so the live
+set in rows is **(sum of live tokens) / 4**. The kit's default plane (270,336 rows) is 1.08M tokens --
+about ONE 1M session -- and AgentX c32 over these traces (ISL ~86k and longer in the tail) is ~700k+
+blocks = ~2.6x the default. The 270,336 default stays the SERVED-SHAPE number; the kit's hostfit must
+price the rows per admitted session (rows = sessions x ctx_blocks + ring slack) or the S3 policy
+(evictable selected rows + fetch-on-miss) must land.
+
+CELL 1 RE-RUN WITH A SIZED PLANE (05:12, runs/g9b-nm32ax, KVNVME_ROWS=786432 = 16.5 GiB a rank, a
+TEST setting): the tier opens 786432 rows (MemAvailable 76.9 GiB after the start), identity + loadid32
+identical, smoke 7/7; the AgentX c32 cell runs to its natural end (no STOP, no masking): it either
+passes (the finality fix proven under the load that killed the old binaries) or names a FINAL block.
+RESULT: below when it ends.
 
 ## GATE ATTEMPT 1 AND THE ROW-ORDER FIX (08.12. 03:5x, commit caf13d18)
 Attempt 1 (03:51) failed its FIRST strict cell: `VIRHE: IDENTITY rule A (single request, strict):
