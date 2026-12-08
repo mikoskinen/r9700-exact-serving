@@ -187,8 +187,9 @@ cannot carry a 10x1M AgentX plan without the policy.
 - POOL ARM CONFIRMED: e-fix rc 0 (the pooled non-final skip, 234e880e/c3b09e80).
 - ROWS SIZING: recorded -- the plane must hold the live set; the capacity claim moves to fetch-on-miss
   (S3 evictable selected rows + the M2 latch). Do not re-run the 64 GiB cell as a fit fix.
-- c9-dbg (core c3b09e80, NOMIRROR 32 GiB + AgentX c32, RADIANCE_KV_NVME_BLKDBG=1) is RUNNING; do NOT
-  start another card cell on gpu01 until it ends. It either passes (the refusal is load-timing-
+- c9-dbg (core c3b09e80, NOMIRROR 32 GiB + AgentX c32, RADIANCE_KV_NVME_BLKDBG=1) is RUNNING (02:48:
+  smoke + identity + mb + cold 16k green -- loadid32 IDENTICAL 20/20, cold 16k 16,313 tok/s; the
+  AgentX cell is last); do NOT start another card cell on gpu01 until it ends. It either passes (the refusal is load-timing-
   dependent; its history-less counter lines locate the window) or fails at a block whose BLKDBG
   history is captured in runs/c9-dbg/CB/engine.log.gz.
 - RESOLVE FIX (item 2), keyed on that history's last actor before the resolve found row_map[b] = -1:
