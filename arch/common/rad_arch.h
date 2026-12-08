@@ -1245,6 +1245,12 @@ inline void kv_stage_next(RadCtx* c, rad_kvgroup group, int layer) {
  * argument for slots, which is the same one). With the switch off the old op is declared and issued,
  * byte for byte; the old starts keep the old op.
  *
+ * Under NOMIRROR (the strict form) the launch also carries the tier's per-block FINALITY map as an
+ * optional trailing operand: a selected block with no row is refused only when it is FINAL; a block
+ * the step never completed -- its bytes belong to the ring and the pass's mask -- is a cache event,
+ * as the tier's ensure() answers it. The mirror's launch omits the operand and is today's byte for
+ * byte (rad_block_attn_gated_fp8.h's resolve is still the one issue site).
+ *
  * The hooks are weak: a core without core/kvstream/nvmetier.cpp answers off and nothing changes. */
 extern "C" int            rad_kv_nvme_on(void) __attribute__((weak));
 /* The tier's NOMIRROR mode (core/kvstream/nvmetier.h): the store is the read authority, so the
@@ -1252,6 +1258,11 @@ extern "C" int            rad_kv_nvme_on(void) __attribute__((weak));
 extern "C" int            rad_kv_nvme_nomirror(void) __attribute__((weak));
 extern "C" const int32_t* rad_kv_nvme_rows(const void* st, long long layer, long long* rows,
                                            const void** plane) __attribute__((weak));
+/* The tier's per-block finality map (1 = final), PINNED host memory, for a group's id space; read on
+ * the card as kv_resolve_rows' optional `final` operand (see kv_resolve_issue). Weak, like the above:
+ * a core without the tier answers null and the launch is today's. */
+extern "C" const uint8_t* rad_kv_nvme_final_map(const void* st, long long* blocks)
+    __attribute__((weak));
 /* Read once: the resolve's form is fixed at declare, so it must not change under a live program. */
 inline bool kv_resolve_rows_on() {
     static const bool on = rad_kv_nvme_on != nullptr && rad_kv_nvme_on() == 1;
@@ -1284,6 +1295,19 @@ inline const int32_t* kv_resolve_rows_view(const RadKVStream* st, int64_t layer,
     if (rows) *rows = n;
     if (plane) *plane = (const uint8_t*)pl;
     return m;
+}
+
+/* The group's block-finality map (1 = final) and its length; null when the tier is off. The resolve
+ * passes it as its optional `final` operand under NOMIRROR (kv_resolve_issue): the strict refusal is
+ * for a FINAL block with no row, while a block the step never completed is a cache event -- its bytes
+ * belong to the ring and the pass's mask (the tier's ensure() answers the same). */
+inline const uint8_t* kv_resolve_final_view(const RadKVStream* st, int64_t* blocks) {
+    if (blocks) *blocks = 0;
+    if (!kv_resolve_rows_on() || !rad_kv_nvme_final_map || !st) return nullptr;
+    long long n = 0;
+    const uint8_t* f = rad_kv_nvme_final_map((const void*)st, &n);
+    if (blocks) *blocks = n;
+    return f;
 }
 
 /* The `kv_resolve_rows` a streamed group's block declares under the switch: today's declaration with
@@ -1501,13 +1525,33 @@ inline void kv_resolve_issue(RadCtx* c, rad_op op, const KVStreamLayer& L, RadOp
         /* Under STRICT (NOMIRROR) the `host` operand is never read, and there may be no mirror to
          * point it at: the row plane goes there (libr4d relaxes the id-space shape check for it). */
         const bool strict = kv_store_rows_on();
-        RAD_ISSUE_N(c, op, rows, sel, nsel, praw(L.res, RAD_I32, L.blocks),
-                    praw(L.slot_block, RAD_I32, L.slots), praw2(L.slot_state, RAD_I32, L.slots, 2),
-                    praw(L.st->ctl, RAD_I32, ctl_n),
-                    strict ? praw2(plane, RAD_U8, n_rows, L.bbytes)
-                           : praw2(L.host, RAD_U8, L.blocks, L.bbytes),
-                    ring ? kv_cache_ring(group, layer) : kv_cache(group, layer),
-                    praw2(plane, RAD_U8, n_rows, L.bbytes), praw(rowmap, RAD_I32, L.blocks));
+        /* The not-final rule (NOMIRROR): the tier's finality map (1 = the block's bytes are final)
+         * tells the kernel that a selected block with no row is either a FINAL block -- the strict
+         * refusal, the step must fail -- or one the step never completed, whose bytes belong to the
+         * ring and the pass's mask (a cache event, exactly as the tier's ensure() answers it). Passed
+         * as the optional trailing operand: a core without the map, or a launch at the mirror, omits
+         * it and the call is today's, byte for byte. */
+        const uint8_t* final = nullptr;
+        int64_t n_final = 0;
+        if (strict) {
+            final = kv_resolve_final_view(L.st, &n_final);
+            if (final && n_final < L.blocks) final = nullptr;
+        }
+        const RadOperand host_op = strict ? praw2(plane, RAD_U8, n_rows, L.bbytes)
+                                          : praw2(L.host, RAD_U8, L.blocks, L.bbytes);
+        const RadOperand cache_op = ring ? kv_cache_ring(group, layer) : kv_cache(group, layer);
+        if (final) {
+            RAD_ISSUE_N(c, op, rows, sel, nsel, praw(L.res, RAD_I32, L.blocks),
+                        praw(L.slot_block, RAD_I32, L.slots), praw2(L.slot_state, RAD_I32, L.slots, 2),
+                        praw(L.st->ctl, RAD_I32, ctl_n), host_op, cache_op,
+                        praw2(plane, RAD_U8, n_rows, L.bbytes), praw(rowmap, RAD_I32, L.blocks),
+                        praw(final, RAD_U8, L.blocks));
+        } else {
+            RAD_ISSUE_N(c, op, rows, sel, nsel, praw(L.res, RAD_I32, L.blocks),
+                        praw(L.slot_block, RAD_I32, L.slots), praw2(L.slot_state, RAD_I32, L.slots, 2),
+                        praw(L.st->ctl, RAD_I32, ctl_n), host_op, cache_op,
+                        praw2(plane, RAD_U8, n_rows, L.bbytes), praw(rowmap, RAD_I32, L.blocks));
+        }
         return;
     }
     RAD_ISSUE_N(c, op, rows, sel, nsel, praw(L.res, RAD_I32, L.blocks),

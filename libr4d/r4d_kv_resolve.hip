@@ -536,8 +536,11 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
      * ([rows][bbytes], core/mem/kvnvmetier.h) and `rowmap` an i32 [blocks] map of block -> row, -1
      * for a block with none. The copy step reads a row when the map names one and the mirror
      * otherwise -- today's expression otherwise, since host + b*bbytes is what a launch without the
-     * tier passes (null map, rows 0). Nothing else in this kernel reads either. */
-    const uint8_t* __restrict__ plane, const int32_t* __restrict__ rowmap, int rows, Ox... ox) {
+     * tier passes (null map, rows 0). `fin` is the tier's optional finality map (u8 [blocks], 1 =
+     * the block's bytes are final): under STRICT a block that is not final is a cache event -- the
+     * copy is skipped and nothing latches. Nothing else in this kernel reads any of the three. */
+    const uint8_t* __restrict__ plane, const int32_t* __restrict__ rowmap,
+    const uint8_t* __restrict__ fin, int rows, Ox... ox) {
     static_assert(!Pre || Flat, "lever KVM: the pre-looked-up form rewrites over the flat entry space");
     static_assert(!Kvw || Pre, "lever KVW: the rewrite launch reads lever KVM's entry cache");
     static_assert(!Erw || (Pre && !Kvw), "lever KVE: the lookup launch's early rewrite, with the one-workgroup step 7 (not KVW's launch)");
@@ -1249,9 +1252,19 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
      * but refused: the copy is skipped and ctl[13] latches, so the engine fails the step by name
      * instead of serving a block whose bytes the store does not hold. (After S6 such a block can
      * only be one with no row at all: an adopted prefix block, or a row the policy took before the
-     * fetch refilled it.) */
+     * fetch refilled it.)
+     *
+     * NOT FINAL (the optional `fin` map, u8 [blocks]): a placed block whose bytes are not final is
+     * one this step never completed -- its bytes belong to the ring and the pass's mask, exactly as
+     * the tier's ensure() answers such a block (a cache event). The copy is skipped and nothing
+     * latches, so the ring keeps the pass's own bytes; only a FINAL block with no row is the strict
+     * refusal above. Without `fin` (an older host, or the mirror) the launch is today's, byte for
+     * byte. */
     const int  rn = rows < 0 ? -rows : rows;
     const bool strict = rows < 0;
+    /* One branch a placed block; reads one host byte (the tier's pinned map). */
+    const bool has_fin = strict && fin != nullptr;
+    auto kv_not_final = [&](int b) -> bool { return has_fin && fin[b] == 0; };
     auto kv_src = [&](int b) -> const uint8_t* {
         const int r = rowmap ? rowmap[b] : -1;
         if (r >= 0 && r < rn) return plane + (size_t)r * bbytes;
@@ -1260,8 +1273,10 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
     if (bbytes >= 16 && bbytes % 16 == 0) {
         const int vec = bbytes / 16;
         for (int k = tid >> 5; k < placed; k += kThreads / 32) {
-            const uint8_t* const s8 = kv_src(miss_block[k]);
-            if (!s8) {                       /* STRICT: no row and no mirror -- refuse the launch */
+            const int b = miss_block[k];
+            if (kv_not_final(b)) continue;   /* NOT FINAL: the ring's own bytes, no copy, no latch */
+            const uint8_t* const s8 = kv_src(b);
+            if (!s8) {                       /* STRICT: a FINAL block with no row and no mirror */
                 if (lane == 0) ctl[13] = 1;
                 continue;
             }
@@ -1280,8 +1295,10 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
         }
     } else {
         for (int k = tid >> 5; k < placed; k += kThreads / 32) {
-            const uint8_t* src = kv_src(miss_block[k]);
-            if (!src) {                      /* STRICT: no row and no mirror -- refuse the launch */
+            const int b = miss_block[k];
+            if (kv_not_final(b)) continue;   /* NOT FINAL: the ring's own bytes, no copy, no latch */
+            const uint8_t* src = kv_src(b);
+            if (!src) {                      /* STRICT: a FINAL block with no row and no mirror */
                 if (lane == 0) ctl[13] = 1;
                 continue;
             }
@@ -1427,8 +1444,8 @@ extern "C" int r4d_kv_stamp_set(int on) {
 template <bool Flat, bool Stamp, bool Fix, bool Pre = false, bool Crf = false, bool Kvw = false, bool Erw = false, int Kq = 0>
 static int kv_resolve_emit_t(long sel, long nsel, long res, long slot_block, long slot_state, long ctl, long host, long cache,
                              long miss_block, long miss_slot, int M, int blocks, int slots, int pitch, int bbytes, int sst_ld,
-                             int cap, int ecache, int vic, int32_t* occ, long plane, long rowmap, int rows,
-                             RadStream stream) {
+                             int cap, int ecache, int vic, int32_t* occ, long plane, long rowmap, long fin,
+                             int rows, RadStream stream) {
     long long g = 1;
     if constexpr (Pre) {
         const long long E = (long long)M * pitch;
@@ -1450,7 +1467,8 @@ static int kv_resolve_emit_t(long sel, long nsel, long res, long slot_block, lon
                             (int32_t*)sel, (const int32_t*)nsel, (int32_t*)res, (int32_t*)slot_block,
                             (int32_t*)slot_state, (int32_t*)ctl, (const uint8_t*)host, (uint8_t*)cache,
                             (int32_t*)miss_block, (int32_t*)miss_slot, M, blocks, slots, pitch,
-                            bbytes, sst_ld, cap, ecache, vic, (const uint8_t*)plane, (const int32_t*)rowmap, rows);
+                            bbytes, sst_ld, cap, ecache, vic, (const uint8_t*)plane, (const int32_t*)rowmap,
+                            (const uint8_t*)fin, rows);
     } else {
     /* levers K3B / K4A: their instance, the occupancy word (K3B; null under K4A alone) as the trailing argument */
     rc = R4D_EMIT(stream, (kv_resolve_kernel<Flat, Stamp, Fix, Pre, Crf, Kvw, Erw, Kq, int32_t*>), dim3(1), dim3(kThreads),
@@ -1458,7 +1476,8 @@ static int kv_resolve_emit_t(long sel, long nsel, long res, long slot_block, lon
                   (int32_t*)sel, (const int32_t*)nsel, (int32_t*)res, (int32_t*)slot_block,
                   (int32_t*)slot_state, (int32_t*)ctl, (const uint8_t*)host, (uint8_t*)cache,
                   (int32_t*)miss_block, (int32_t*)miss_slot, M, blocks, slots, pitch,
-                  bbytes, sst_ld, cap, ecache, vic, (const uint8_t*)plane, (const int32_t*)rowmap, rows, occ);
+                  bbytes, sst_ld, cap, ecache, vic, (const uint8_t*)plane, (const int32_t*)rowmap,
+                  (const uint8_t*)fin, rows, occ);
     }
     if constexpr (Kvw) {
         if (rc != RAD_OK) return rc;
@@ -1474,7 +1493,7 @@ static int r4d_kv_resolve_emit_k(long sel, long nsel, long res, long slot_block,
                                long ctl, long host, long cache, long miss_block, long miss_slot,
                                int M, int blocks, int slots, int pitch, int bbytes, int sst_ld,
                                int vic, int flat, int fix, bool kvm, bool kvw, bool erw, int32_t* occ,
-                               long plane, long rowmap, int rows, RadStream stream) {
+                               long plane, long rowmap, long fin, int rows, RadStream stream) {
     if (!sel || !nsel || !res || !slot_block || !slot_state || !ctl || !host || !cache ||
         !miss_block || !miss_slot)
         return R4D_NO(RAD_E_INVAL);
@@ -1500,13 +1519,13 @@ static int r4d_kv_resolve_emit_k(long sel, long nsel, long res, long slot_block,
 #define KV_EMIT_(F, S, X, C) return kv_resolve_emit_t<F, S, X, false, C, false, false, Kq>(sel, nsel, res, slot_block, slot_state, \
                                                                        ctl, host, \
                                                                        cache, miss_block, miss_slot, M, blocks, slots, pitch, \
-                                                                       bbytes, sst_ld, cap, ecache, vic, occ, plane, rowmap, \
+                                                                       bbytes, sst_ld, cap, ecache, vic, occ, plane, rowmap, fin, \
                                                                        rows, stream)
 #define KV_EMIT_KVM_(S, X, C, W) return kv_resolve_emit_t<true, S, X, true, C, W, false, Kq>(sel, nsel, res, slot_block, \
                                                                                slot_state, ctl, \
                                                                                host, cache, miss_block, miss_slot, M, blocks, \
                                                                                slots, pitch, bbytes, sst_ld, cap, ecache, vic, \
-                                                                               occ, plane, rowmap, rows, stream)
+                                                                               occ, plane, rowmap, fin, rows, stream)
     /* lever KVM (kvs_flat 2; the shim checked its rows and scratch): the lookup launch, then the one-workgroup kernel; lever KVW
      * (kvs_flat 3 on KVM's launches): + the rewrite launch, the one-workgroup kernel without step 7; lever KVE (kvs_flat 4): the
      * lookup launch rewrites the entries that read a slot, the one-workgroup kernel's step 7 the rest */
@@ -1514,7 +1533,7 @@ static int r4d_kv_resolve_emit_k(long sel, long nsel, long res, long slot_block,
                                                                                  slot_state, ctl, \
                                                                                  host, cache, miss_block, miss_slot, M, blocks, \
                                                                                  slots, pitch, bbytes, sst_ld, cap, ecache, vic, \
-                                                                                 occ, plane, rowmap, rows, stream)
+                                                                                 occ, plane, rowmap, fin, rows, stream)
     if (kvm && fl && erw) {
         if (stamp) {
             if (cr) KV_EMIT_KVE_(true, true, true);
@@ -1566,10 +1585,10 @@ static int r4d_kv_resolve_emit(long sel, long nsel, long res, long slot_block, l
                                long ctl, long host, long cache, long miss_block, long miss_slot,
                                int M, int blocks, int slots, int pitch, int bbytes, int sst_ld,
                                int vic, int flat, int fix, bool kvm, bool kvw, bool erw, int kq, int32_t* occ,
-                               long plane, long rowmap, int rows, RadStream stream) {
+                               long plane, long rowmap, long fin, int rows, RadStream stream) {
 #define KV_EMIT_K_(K) return r4d_kv_resolve_emit_k<K>(sel, nsel, res, slot_block, slot_state, ctl, host, cache, miss_block, \
                                                       miss_slot, M, blocks, slots, pitch, bbytes, sst_ld, vic, flat, fix, kvm, \
-                                                      kvw, erw, occ, plane, rowmap, rows, stream)
+                                                      kvw, erw, occ, plane, rowmap, fin, rows, stream)
     switch (kq) {
     case 0: KV_EMIT_K_(0);
     case 1: KV_EMIT_K_(1);
@@ -1702,9 +1721,11 @@ static int kv_k4a(const RadArgs* a) {
 }
 
 /* The shared body of the two resolve forms: today's operands and validation, plus the NVMe KV tier's
- * row plane (a byte operand of `plane_rows` rows, this layer's) and its i32 row map -- 0 / 0 / 0 when
- * there is no tier, which is a launch whose copy reads the host mirror as today. */
-static int kv_resolve_entry(const RadArgs* a, RadStream stream, long plane, long rowmap, int plane_rows) {
+ * row plane (a byte operand of `plane_rows` rows, this layer's), its i32 row map and its optional u8
+ * finality map -- 0 / 0 / 0 / 0 when there is no tier, which is a launch whose copy reads the host
+ * mirror as today. */
+static int kv_resolve_entry(const RadArgs* a, RadStream stream, long plane, long rowmap, long fin,
+                            int plane_rows) {
     /* `strict` 1 (the NOMIRROR rows form, arch/common/rad_arch.h): a block with no row is refused
      * (ctl[13]) instead of copied from a mirror that may not exist. Passed to the kernel as a
      * NEGATIVE plane_rows (see kv_resolve_kernel's kv_src), and it relaxes the `host` operand's
@@ -1804,26 +1825,31 @@ static int kv_resolve_entry(const RadArgs* a, RadStream stream, long plane, long
     /* tests/r4d_emu/test_kvk3b.cpp: 4 = the checking instance, 8 / 16 = its mutations (r4d_kv_resolve_emit's list) */
     kq |= (int)r4d_geti_or(a, "kvchk", 0);
 #endif
-    /* `plane`, `rowmap` and `plane_rows` are the tier's form's operands: 0 from r4d_rad_kv_resolve
-     * (today's source, the host mirror), the row plane and map from r4d_rad_kv_resolve_rows. */
+    /* `plane`, `rowmap`, `fin` and `plane_rows` are the tier's form's operands: 0 from
+     * r4d_rad_kv_resolve (today's source, the host mirror), the row plane, row map and optional
+     * finality map from r4d_rad_kv_resolve_rows. */
     return r4d_kv_resolve_emit(r4d_addr(se), r4d_addr(ns), r4d_addr(re), r4d_addr(sb),
                                r4d_addr(st), r4d_addr(ct), r4d_addr(ho), r4d_addr(ca),
                                (long)(uintptr_t)miss_block, (long)(uintptr_t)miss_slot,
                                (int)M, (int)blocks, (int)slots, (int)pitch, (int)bbytes,
                                (int)st->stride[0], kv_vic(a), fl, kv_fix(a), kvm,
                                kvm && fl == 3 && M >= r4d_geti_or(a, "kvw_min", kKvwMinRows), kvm && fl == 4, kq, occ,
-                               plane, rowmap, strict ? -plane_rows : plane_rows, stream);
+                               plane, rowmap, fin, strict ? -plane_rows : plane_rows, stream);
 }
 
 extern "C" int r4d_rad_kv_resolve(const RadArgs* a, RadStream stream) {
-    return kv_resolve_entry(a, stream, 0, 0, 0);
+    return kv_resolve_entry(a, stream, 0, 0, 0, 0);
 }
 
 /* The tier's form (design 1206 S2, op kv_resolve_rows): `kv_resolve` with a block's bytes read from
  * its ROW when the row map names one (core/mem/kvnvmetier.h lays a layer's rows out block to block,
  * so the row's address is today's expression with the row in place of the block id) and from the host
- * mirror otherwise. Placement, maps, counters and the rewritten selection are the same launch's. */
-enum { KR_PLANE = 8, KR_ROWMAP = 9 };
+ * mirror otherwise. Placement, maps, counters and the rewritten selection are the same launch's.
+ * `final` (optional, u8 [blocks], 1 = the block's bytes are final) is the tier's finality map: under
+ * STRICT a placed block with no row is refused only when it is FINAL; a block that is not final is a
+ * cache event (the ring holds the pass's own bytes), so its copy is skipped and nothing latches.
+ * Absent: the launch is today's, byte for byte. */
+enum { KR_PLANE = 8, KR_ROWMAP = 9, KR_FINAL = 10 };
 
 extern "C" int r4d_rad_kv_resolve_rows(const RadArgs* a, RadStream stream) {
     const RadTensor* pl = r4d_opt(a, KR_PLANE);
@@ -1836,13 +1862,19 @@ extern "C" int r4d_rad_kv_resolve_rows(const RadArgs* a, RadStream stream) {
      * for a selection this launch is allowed to make. */
     if (rm->dtype != RAD_I32 || r4d_numel(rm) < blocks || rm->stride[0] != 1)
         return R4D_NO(RAD_E_SHAPE);
+    /* The finality map (optional): one byte a block over the same id space, dense -- a shorter one
+     * would be read past for the same selection. */
+    const RadTensor* fm = r4d_opt(a, KR_FINAL);
+    if (fm && (fm->dtype != RAD_U8 || r4d_numel(fm) < blocks || fm->stride[0] != 1))
+        return R4D_NO(RAD_E_SHAPE);
     /* The plane: one row a block of this layer, dense, as the mirror is -- the row's pitch in bytes is
      * `block_bytes` and its trailing extents fill it. */
     long long pdense = 0;
     if (pl->rank < 2 || r4d_kv_block_row_bytes(pl, &pdense) != RAD_OK || (long long)pdense != bbytes)
         return R4D_NO(RAD_E_STRIDE);
     if (pl->shape[0] <= 0 || pl->shape[0] > INT32_MAX) return R4D_NO(RAD_E_SHAPE);
-    return kv_resolve_entry(a, stream, r4d_addr(pl), r4d_addr(rm), (int)pl->shape[0]);
+    return kv_resolve_entry(a, stream, r4d_addr(pl), r4d_addr(rm),
+                            fm ? r4d_addr(fm) : 0, (int)pl->shape[0]);
 }
 
 /* `next_pow2(slots)` block ids (a wide launch sorts its claims here), then `slots` slots, then `slots` ids of victim

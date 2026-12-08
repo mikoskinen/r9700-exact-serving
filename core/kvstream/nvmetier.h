@@ -216,6 +216,11 @@ std::string nvmetier_report();
 extern "C" int         rad_kv_nvme_on(void);
 extern "C" const int32_t* rad_kv_nvme_rows(const void* st, long long layer, long long* rows,
                                            const void** plane);
+/* The tier's per-block finality map (1 = the block's bytes are final), PINNED host memory, for a
+ * group's id space; `*blocks` is its length. The resolve's optional `final` operand
+ * (arch/common/rad_arch.h kv_resolve_issue): under NOMIRROR a selected block that is not final is a
+ * cache event -- its bytes belong to the ring -- not the strict refusal. Null when the tier is off. */
+extern "C" const uint8_t* rad_kv_nvme_final_map(const void* st, long long* blocks);
 extern "C" int         rad_kv_nvme_fetch(const void* st, const int32_t* ids, long long n);
 /* The block is FINAL (its bytes are complete); false when it is still being written. */
 extern "C" int         rad_kv_nvme_is_final(const void* st, long long block);

@@ -228,6 +228,12 @@ public:
      * address with no mapping). */
     const int32_t* row_map() const { return row_map_; }
 
+    /* The block-finality map, by block (1 = the block's bytes are final). PINNED HOST MEMORY, for the
+     * same reason as row_map(): the resolve kernel reads it on the card, as kv_resolve_rows' optional
+     * `final` operand (arch/common/rad_arch.h), so that a block the step never completed -- its bytes
+     * belong to the ring and the pass's mask -- is a cache event, not the strict refusal. */
+    const uint8_t* final_map() const { return final_; }
+
     /* Layer l's row plane: [rows][block_bytes]. Null when the plane is unbound. This is the pointer
      * the resolve's copy step reads a row from (the kernel's `plane` operand). */
     const uint8_t* plane_layer(int64_t layer) const;
@@ -538,7 +544,11 @@ private:
     int32_t*               row_map_ = nullptr;   /* by block: its row, or -1; pinned (see row_map()) */
     bool                   row_map_dev_ = false; /* row_map_ came from the device allocator (else rad_malloc's) */
     std::vector<uint8_t>   bad_;      /* by block: its payload was refused */
-    std::vector<uint8_t>   final_;    /* by block: its bytes are final (completed; cleared when the id is freed) */
+    /* By block: its bytes are final (completed; cleared when the id is freed). PINNED host memory and
+     * an operand of the resolve (final_map()): the kernel reads a non-final block as a cache event. */
+    uint8_t*               final_ = nullptr;
+    int64_t                final_n_ = 0;
+    bool                   final_dev_ = false;   /* final_ came from the device allocator (else rad_malloc's) */
     std::vector<uint64_t>  ext_inc_;  /* by block: the store incarnation of the extent this tier published for it (0 = none) */
     std::vector<int32_t>   free_rows_;
     std::deque<Wb>         wb_;

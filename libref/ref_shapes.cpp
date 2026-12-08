@@ -2235,10 +2235,11 @@ int ref_kv_resolve_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
 }
 
 /* The NVMe KV tier's form (design 1206 S2): kv_resolve's operands, then the layer's row plane (one
- * row a block, as the mirror is) and the i32 block -> row map over the id space. The plane is sized
- * at `blocks` rows -- the most a tier could hold, since the op's parameters do not carry the start's
- * geometry -- and the map starts with every block absent (-1), so a cold run resolves from the
- * mirror, which is what a row holds anyway. */
+ * row a block, as the mirror is), the i32 block -> row map over the id space, and the optional
+ * finality map (u8, one word a block; 1 = final). The plane is sized at `blocks` rows -- the most a
+ * tier could hold, since the op's parameters do not carry the start's geometry -- and the map starts
+ * with every block absent (-1), so a cold run resolves from the mirror, which is what a row holds
+ * anyway. */
 int ref_kv_resolve_rows_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = gi(p, n_p, "M", 0), blocks = gi(p, n_p, "blocks", 0);
     const int64_t slots = gi(p, n_p, "slots", 0), pitch = gi(p, n_p, "sel_pitch", 0);
@@ -2256,6 +2257,7 @@ int ref_kv_resolve_rows_shape(const RadParam* p, int n_p, int operand, RadOpdDes
     o.t((uint32_t)RAD_U8, { slots, bbytes });     /* kv_cache -- the layer's ring, a block a row */
     o.t((uint32_t)RAD_U8, { rows, bbytes });      /* plane -- the tier's rows, a block (a row) each */
     o.t_idx({ blocks }, rows - 1, -1, 0);         /* host_row -- block -> row, -1 absent */
+    o.t((uint32_t)RAD_U8, { blocks });            /* final -- not final: the ring's bytes (optional) */
     return o.finish("kv_resolve_rows", operand, out);
 }
 

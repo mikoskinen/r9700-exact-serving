@@ -10285,14 +10285,14 @@ struct KVF {
     T sel, nsel, res, sblk, sst, ctl, host, pool;
     /* The NVMe KV tier's form (design 1206 S2): a row a block, and the i32 block -> row map. A
      * fixture that never calls call_rows() leaves the map at -1, which is the mirror's source. */
-    T plane, rowmap;
+    T plane, rowmap, fin;   /* fin: the tier's optional finality map (1 = final), zero = not final */
 
     KVF(int64_t M_, int64_t blocks_, int64_t slots_, int64_t pitch_, int64_t bbytes_)
         : M(M_), blocks(blocks_), slots(slots_), pitch(pitch_), bbytes(bbytes_),
           sel(RAD_I32, {M, pitch}), nsel(RAD_I32, {M}), res(RAD_I32, {blocks_}),
           sblk(RAD_I32, {slots_}), sst(RAD_I32, {slots_, 2}), ctl(RAD_I32, {16}),
           host(RAD_U8, {blocks_, bbytes_}), pool(RAD_U8, {slots_, bbytes_}),
-          plane(RAD_U8, {blocks_, bbytes_}), rowmap(RAD_I32, {blocks_}) {
+          plane(RAD_U8, {blocks_, bbytes_}), rowmap(RAD_I32, {blocks_}), fin(RAD_U8, {blocks_}) {
         for (int64_t b = 0; b < blocks; ++b) st_int(rowmap.t.dtype, rowmap.t.data, b, -1);
     }
 
@@ -10315,11 +10315,13 @@ struct KVF {
             .i("block_bytes", bbytes);
         return run("kv_resolve", a);
     }
-    /* The tier's form: the same operands, then the layer's rows and the block -> row map. */
-    int call_rows() {
+    /* The tier's form: the same operands, then the layer's rows and the block -> row map. `strict`
+     * is the NOMIRROR policy; `with_final` appends the optional finality map (operand 10). */
+    int call_rows(int strict = 0, bool with_final = false) {
         A a; a.t(sel).t(nsel).t(res).t(sblk).t(sst).t(ctl).t(host).t(pool).t(plane).t(rowmap)
             .i("M", M).i("blocks", blocks).i("slots", slots).i("sel_pitch", pitch)
-            .i("block_bytes", bbytes);
+            .i("block_bytes", bbytes).i("strict", strict);
+        if (with_final) a.t(fin);
         return run("kv_resolve_rows", a);
     }
     /* Row `r` holds block `blk`'s bytes, exactly as the mirror has them (the bytes a fetch scatters),
@@ -10346,6 +10348,59 @@ struct KVF {
         for (size_t i_ = 0; i_ < want_.size(); ++i_) CHECK_EQ((T).iat((int64_t)i_), want_[i_]);   \
     } while (0)
 }  /* namespace */
+
+/* The tier's NOT-FINAL rule (design 1206 S2, op kv_resolve_rows' optional `final` operand): under
+ * NOMIRROR the strict resolve refuses a selected block only when it is FINAL and has no row. A block
+ * the step never completed has no final bytes -- its bytes belong to the ring and the pass's mask --
+ * so it is a cache event, exactly as the tier's ensure() answers it: the copy is skipped and nothing
+ * latches. The controls pin the two sides of the rule: final 1 with no row is the refusal, and so is
+ * a launch that passes no finality map at all (today's call, byte for byte); final 1 with a row
+ * copies the ROW's bytes, not the mirror's. */
+TEST(kv_resolve_rows_skips_a_non_final_block_and_refuses_a_final_one) {
+    /* Block 6 is the one selected block, it is a miss, and no row names it. */
+    auto setup = [](KVF& f) {
+        f.fill_host();
+        for (int64_t s = 0; s < f.slots; ++s) f.clear_slot(s);
+        f.res.n({ -1, -1, -1, -1, -1, -1, -1, -1 });
+        f.sblk.n({ -1, -1, -1, -1 });
+        f.sst.n({ 0, 0, 0, 0, 0, 0, 0, 0 });
+        f.ctl.n({ 0, 0, 0, 0 });
+        f.sel.n({ 6 });
+        f.nsel.n({ 1 });
+    };
+    /* A: not final (its bytes are the ring's) -- placed, not copied, nothing latched. */
+    KVF a(1, 8, 4, 1, 8);
+    setup(a);
+    a.fin.n({ 0, 0, 0, 0, 0, 0, 0, 0 });
+    REQUIRE_EQ(a.call_rows(/*strict=*/1, /*with_final=*/true), RAD_OK);
+    CHECK_ENTRIES(a.res, -1, -1, -1, -1, -1, -1, 0, -1);   /* placed: block 6 -> slot 0 */
+    CHECK_ENTRIES(a.sblk, 6, -1, -1, -1);
+    CHECK_ENTRIES(a.sel, 0);
+    CHECK_EQ(a.ctl.iat(2), 1);      /* placed */
+    CHECK_EQ(a.ctl.iat(13), 0);     /* no latch */
+    for (int64_t i = 0; i < a.bbytes; ++i) CHECK_EQ(a.slot(0, i), (int64_t)kKvNob);   /* no copy */
+
+    /* B: FINAL and no row -- the strict refusal, exactly today's call. */
+    KVF b(1, 8, 4, 1, 8);
+    setup(b);
+    b.fin.n({ 0, 0, 0, 0, 0, 0, 1, 0 });
+    REQUIRE_EQ(b.call_rows(/*strict=*/1, /*with_final=*/true), RAD_E_STATE);
+
+    /* C: no finality operand -- today's launch, byte for byte: the same refusal. */
+    KVF c(1, 8, 4, 1, 8);
+    setup(c);
+    REQUIRE_EQ(c.call_rows(/*strict=*/1, /*with_final=*/false), RAD_E_STATE);
+
+    /* D: FINAL with a row -- copied from the ROW (row 2 holds block 5's bytes), so the ring must hold
+     * block 5's bytes, not block 6's. */
+    KVF d(1, 8, 4, 1, 8);
+    setup(d);
+    d.fin.n({ 0, 0, 0, 0, 0, 0, 1, 0 });
+    d.put_row(2, 6, /*from=*/5);
+    REQUIRE_EQ(d.call_rows(/*strict=*/1, /*with_final=*/true), RAD_OK);
+    CHECK_EQ(d.ctl.iat(13), 0);
+    CHECK_SLOT_HOLDS(d, 0, 5);
+}
 
 /* The tier's form (design 1206 S2, op kv_resolve_rows) is the same launch, rule A at the seam: the
  * same fixture resolved as today and the same one resolved through the row cache -- every selected

@@ -157,12 +157,47 @@ int KVNvmeTier::open(const Cfg& c) {
         for (int64_t b = 0; b < c.blocks; ++b) row_map_[b] = -1;
     }
     bad_.assign((size_t)c.blocks, 0);
-    final_.assign((size_t)c.blocks, 0);
+    /* The block-finality map is the resolve's `final` operand (final_map()), read on the card like the
+     * row map above, so it takes the same pinned allocation path; a pageable buffer faults the first
+     * launch. One byte a block, zero = not final. */
+    {
+        const int64_t fin_bytes = c.blocks;
+        final_ = (uint8_t*)rad_device_allocator().alloc((size_t)fin_bytes, RAD_MEM_HOST_PINNED);
+        final_dev_ = final_ != nullptr;
+        if (!final_) final_ = (uint8_t*)rad_malloc_allocator().alloc((size_t)fin_bytes, RAD_MEM_HOST_PINNED);
+        if (!final_) {
+            if (row_map_) {
+                if (row_map_dev_) rad_device_allocator().free(row_map_, RAD_MEM_HOST_PINNED);
+                else               rad_malloc_allocator().free(row_map_, RAD_MEM_HOST_PINNED);
+                row_map_ = nullptr;
+                row_map_dev_ = false;
+            }
+            row_.clear();
+            bad_.clear();
+            store_.close();
+            return RAD_E_NOMEM;
+        }
+        std::memset(final_, 0, (size_t)fin_bytes);
+        final_n_ = c.blocks;
+    }
     ext_inc_.assign((size_t)c.blocks, 0);
     free_rows_.clear();
     for (int64_t r = rows - 1; r >= 0; --r) free_rows_.push_back((int32_t)r);   /* lowest first */
     stage_ = aligned_new(store_.pitch());
     if (!stage_) {
+        if (row_map_) {
+            if (row_map_dev_) rad_device_allocator().free(row_map_, RAD_MEM_HOST_PINNED);
+            else               rad_malloc_allocator().free(row_map_, RAD_MEM_HOST_PINNED);
+            row_map_ = nullptr;
+            row_map_dev_ = false;
+        }
+        if (final_) {
+            if (final_dev_) rad_device_allocator().free(final_, RAD_MEM_HOST_PINNED);
+            else            rad_malloc_allocator().free(final_, RAD_MEM_HOST_PINNED);
+            final_ = nullptr;
+            final_n_ = 0;
+            final_dev_ = false;
+        }
         store_.close();
         return RAD_E_NOMEM;
     }
@@ -239,7 +274,13 @@ void KVNvmeTier::close() {
             row_map_dev_ = false;
         }
         bad_.clear();
-        final_.clear();
+        if (final_) {
+            if (final_dev_) rad_device_allocator().free(final_, RAD_MEM_HOST_PINNED);
+            else            rad_malloc_allocator().free(final_, RAD_MEM_HOST_PINNED);
+            final_ = nullptr;
+            final_n_ = 0;
+            final_dev_ = false;
+        }
         ext_inc_.clear();
         free_rows_.clear();
         hot_mark_.clear();
@@ -442,7 +483,7 @@ void KVNvmeTier::dump_block(int32_t block) const {
                  block, r,
                  r >= 0 ? (int)row_[(size_t)r].kind : -1,
                  r >= 0 ? (int)row_[(size_t)r].pinned : -1,
-                 (int)(block >= 0 && (size_t)block < final_.size() && final_[(size_t)block]),
+                 (int)(block >= 0 && (int64_t)block < final_n_ && final_[(size_t)block]),
                  (int)(block >= 0 && (size_t)block < bad_.size() && bad_[(size_t)block]),
                  (int)store_.extent_of((uint64_t)block), (unsigned long long)ev_seq_);
     const size_t n = ev_.size();
@@ -509,7 +550,7 @@ int KVNvmeTier::store_block(int32_t block, bool force) {
 }
 
 bool KVNvmeTier::is_final(int32_t block) const {
-    return block >= 0 && (int64_t)block < (int64_t)final_.size() && final_[(size_t)block] != 0;
+    return block >= 0 && (int64_t)block < final_n_ && final_[(size_t)block] != 0;
 }
 
 void KVNvmeTier::forget_row(int32_t row) {

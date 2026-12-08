@@ -1686,7 +1686,10 @@ static const RadOperandSpec oKvResolve[] = {
  * with the NVMe KV tier's cache: `plane` is this layer's rows ([rows][block_bytes], a block to a row,
  * dense) and `host_row` an i32 [blocks] map of block -> row, -1 for a block with none. A missed block
  * is copied from its row, or from `host` when the map names none -- the same bytes, the same
- * placement, the same maps and counters. */
+ * placement, the same maps and counters. `final` (optional, u8 [blocks]) is the tier's finality map:
+ * 1 = the block's bytes are final. Under STRICT a placed block with no row is refused only when it is
+ * FINAL; a block that is not final is a cache event (its bytes belong to the ring), so the copy is
+ * skipped and nothing latches. Absent: today's launch, byte for byte. */
 static const RadOperandSpec oKvResolveRows[] = {
     { "sel",        RAD_OPD_INOUT, 0 },
     { "nsel",       RAD_OPD_IN,    0 },
@@ -1698,6 +1701,7 @@ static const RadOperandSpec oKvResolveRows[] = {
     { "kv_cache",   RAD_OPD_INOUT, 0 },
     { "plane",      RAD_OPD_IN,    0 },
     { "host_row",   RAD_OPD_IN,    0 },
+    { "final",      RAD_OPD_IN,    1 },
 };
 
 /* `qsa_score`, a new op whose schema this plugin fixes: the indexer's score of each compressed

@@ -121,10 +121,13 @@ int64_t row_bytes(const RadTensor* t, int64_t* dense) {
  * as the copy's source, design 1206 S2): `rowmap` is an i32 [blocks] map of block -> row and `plane`
  * this layer's rows ([rows][block_bytes]); a launch without them passes null and copies from the host
  * mirror, which is what a block's row holds anyway (the tier fills a row from the store's CRC-checked
- * extent or from the mirror itself). One index, no other difference: the epoch, the claims, the
- * canonical miss order, the CLOCK, the maps, the counters and the rewritten selection are shared. */
+ * extent or from the mirror itself). `fin` is the tier's optional u8 [blocks] finality map (1 = the
+ * block's bytes are final): under strict a placed block that is not final is a cache event, not the
+ * refusal. One index, no other difference: the epoch, the claims, the canonical miss order, the
+ * CLOCK, the maps, the counters and the rewritten selection are shared. */
 static int ref_kv_resolve_impl(const RadArgs* a, const int32_t* rowmap, const uint8_t* plane,
-                               int64_t rows, int want, bool strict = false) {
+                               int64_t rows, int want, bool strict = false,
+                               const uint8_t* fin = nullptr) {
     if (!have(a, want)) return RAD_E_INVAL;
     const RadTensor *sel = &a->t[0], *nsel = &a->t[1], *res = &a->t[2], *sblk = &a->t[3];
     const RadTensor *sst = &a->t[4], *ctl = &a->t[5], *host = &a->t[6], *pool = &a->t[7];
@@ -279,6 +282,11 @@ static int ref_kv_resolve_impl(const RadArgs* a, const int32_t* rowmap, const ui
     uint8_t* const pb = (uint8_t*)pool->data;
     for (int64_t k = 0; k < placed; ++k) {
         const int32_t b = miss[(size_t)k];
+        /* NOT FINAL (the tier's optional finality map, the kernel's `final`): a placed block whose
+         * bytes are not final is one the step never completed -- its bytes belong to the ring and the
+         * pass's mask, so this is a cache event, exactly as the tier's ensure() answers it: no copy,
+         * no refusal. Only a FINAL block with no row is refused below. */
+        if (strict && fin && fin[b] == 0) continue;
         const int32_t r = rowmap ? rowmap[b] : -1;
         /* STRICT (the NOMIRROR form): there is no mirror to fall back on, so a block with no row is
          * refused -- the kernel latches ctl[13] and copies nothing; the reference returns the state
@@ -326,17 +334,22 @@ int ref_kv_resolve(const RadArgs* a, RadStream) {
 int ref_kv_resolve_rows(const RadArgs* a, RadStream) {
     if (!have(a, 10)) return RAD_E_INVAL;
     /* Operands 8 and 9 are the tier's: this layer's rows (a byte plane, one row a block) and the i32
-     * block -> row map over the whole id space. */
+     * block -> row map over the whole id space. Operand 10 is optional: the finality map (u8, one
+     * word a block, 1 = final), absent on a launch that is today's byte for byte. */
     const RadTensor* plane = &a->t[8];
     const RadTensor* map   = &a->t[9];
+    const RadTensor* final = rad_arg_in(a, 10);
     const int64_t bbytes = p_int(a, "block_bytes", 0), blocks = p_int(a, "blocks", 0);
     if (bbytes <= 0 || blocks <= 0) return RAD_E_SHAPE;
     if (map->dtype != RAD_I32 || numel(map) < blocks || map->stride[0] != 1) return RAD_E_SHAPE;
+    if (final && (final->dtype != RAD_U8 || numel(final) < blocks || final->stride[0] != 1))
+        return RAD_E_SHAPE;
     int64_t hdense = 0;
     if (plane->rank < 2 || row_bytes(plane, &hdense) != bbytes ||
         hdense * rad_dtype_bytes(plane->dtype, 1) != bbytes)
         return RAD_E_STRIDE;
     if (plane->shape[0] <= 0) return RAD_E_SHAPE;
     return ref_kv_resolve_impl(a, (const int32_t*)map->data, (const uint8_t*)plane->data,
-                               plane->shape[0], 10, p_int(a, "strict", 0) > 0);
+                               plane->shape[0], 10, p_int(a, "strict", 0) > 0,
+                               final ? (const uint8_t*)final->data : nullptr);
 }

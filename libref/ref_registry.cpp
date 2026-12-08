@@ -639,11 +639,12 @@ static const RadOperandSpec oKvResolve[] = { INOUT("sel"), OPD("nsel"), INOUT("r
                                              INOUT("ctl"), OPD("host"), INOUT("kv_cache") };
 /* The NVMe KV tier's form of the same op (design 1206 S2, ref_kvstream.cpp): kv_resolve's operands
  * and parameters, plus the layer's row plane (one row a block, as `host` is) and the i32
- * block -> row map the copy's source is read through. */
+ * block -> row map the copy's source is read through; `final` (optional, u8 [blocks]) is the
+ * tier's finality map -- under strict a block that is not final is a cache event, not a refusal. */
 static const RadOperandSpec oKvResolveRows[] = { INOUT("sel"), OPD("nsel"), INOUT("res"),
                                                  INOUT("slot_block"), INOUT("slot_state"),
                                                  INOUT("ctl"), OPD("host"), INOUT("kv_cache"),
-                                                 OPD("plane"), OPD("host_row") };
+                                                 OPD("plane"), OPD("host_row"), OPD_O("final") };
 
 /* DFlash2's grouped convolution, libr4d's schema exactly. */
 static const RadParamSpec pDflashConv[] = { P_INT("T"), P_INT("hidden_size"), P_INT("taps"),
