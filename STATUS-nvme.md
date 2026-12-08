@@ -260,10 +260,28 @@ price the rows per admitted session (rows = sessions x ctx_blocks + ring slack) 
 (evictable selected rows + fetch-on-miss) must land.
 
 CELL 1 RE-RUN WITH A SIZED PLANE (05:12, runs/g9b-nm32ax, KVNVME_ROWS=786432 = 16.5 GiB a rank, a
-TEST setting): the tier opens 786432 rows (MemAvailable 76.9 GiB after the start), identity + loadid32
-identical, smoke 7/7; the AgentX c32 cell runs to its natural end (no STOP, no masking): it either
-passes (the finality fix proven under the load that killed the old binaries) or names a FINAL block.
-RESULT: below when it ends.
+TEST setting): the tier opens 786432 rows (MemAvailable 76.9 GiB after the start); smoke 7/7, identity
+and loadid32 identical, 1M cell COLDGATE 642.377 s / COLDSERVED 238.996 s (decode 157.23 / 122.98
+tok/s, gate text served True, c1 3.851 s cached 1,038,336, c4 True, audit 0 differ), mb c1 52.1 / c8
+326.9 / c16 512.9 / c32 751.7, cold 16k 16,571.3 / 64k 15,137.4 / 1M 2,545 tok/s. **AgentX c32 hit the
+ROW WALL AGAIN, now with every row in use**: the BLKDBG shows `reserve block 786431 -> row 786431`
+(the last row) and then `1024 block(s) this step writes have no row` -> the step-failure loop; the
+warm-up had completed 31 of 66 requests with 0 errors before it. Demand > 786,432 blocks (3.14M
+tokens) at the warm-up -- the c32 load is up to 32 concurrent agentic sessions of ~86k+ tokens
+(the tail much longer), i.e. ~2.75M+ tokens before any retention. I stopped that run with the STOP
+file after the loop was clear (the coordinator's note confirms the STOP was the gate's, not the
+engine's).
+CELL 1 CAP PROBE (06:23, runs/g9c-nm32ax, KVNVME_ROWS=1398101 = the whole id space, 29.3 GiB a
+rank / 117 GiB over 4): **the start does not come up** -- the engine dies during the load (before the
+tier's open; no "not healthy" detail, the container is gone). 117 GiB of pinned rows does not fit
+gpu01 with the engine's ~35 GiB. So the plane cannot be raised to the plan's own bound on this node.
+THE SIZING RULE, STATED: rows >= (peak live tokens)/4; the plan admits KVS_CTX 5,592,404 tokens, so a
+NOMIRROR plan that admits it needs 1,398,101 rows (the id-space cap, 29.3 GiB a rank) -- which
+neither the default 270,336 (1.08M tokens) nor 786,432 (3.14M tokens) covers, and which gpu01 cannot
+pin. The served shape therefore has to come from S3 (evictable selected rows + fetch-on-miss) or a
+hostfit that prices rows = admitted tokens / 4 and shrinks the plan to the node; the finality fix's
+own boundary is clean in both runs (0 `strict resolve refused`, 0 `HISTORY block`; the reference
+binaries died at ~1 min on the resolve, the fixed build ran the whole warm-up load).
 
 ## GATE ATTEMPT 1 AND THE ROW-ORDER FIX (08.12. 03:5x, commit caf13d18)
 Attempt 1 (03:51) failed its FIRST strict cell: `VIRHE: IDENTITY rule A (single request, strict):
