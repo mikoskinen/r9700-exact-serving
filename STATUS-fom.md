@@ -317,3 +317,54 @@ run, the stage's per-block `rad_kv_nvme_fetch`). The cost per staged pass is
 BATCHED fill (the misses of a piece fetched in one `ensure_ids` call so the O_DIRECT read pool,
 `RADIANCE_KV_NVME_READ_POOL`, serves them in parallel -- ~8x), and past that the plane has to hold the
 pass's set. Neither is in this lever.
+
+### The run (S3-P gate, gpu01, 08.12.: cell 1 stops in the served cold, by name -- the row wall is gone)
+
+Binaries: core `bld-fomr/radiance-fom` **0c974e2e** (staged as the kit's `lib/radiance-fom`), libr4d-fom
+**073338e3** (unchanged by the lever). Script `gatec-s3p.sh` = `gatec-s3.sh`'s cells with new names (the
+08.12 run's `s3-nm32ax` / `s3-nm40ax` kept); cell 1 `s3p-nm32ax` (NOMIRROR, store 32 GiB, the DEFAULT
+rows 270,336, AgentX c32), run `CELLS=1`. gpu01 `/data` 218.5 GiB free at the start; the store is sparse
+(24 GiB written at the stop, not the nominal 128).
+
+**Cell 1 passes every pre-measurement gate and the row wall's own cell:**
+
+| gate | result |
+|---|---|
+| SMOKE | rc 0, 7/7 phases |
+| identity rule A (id-a1, long-a1 strict; id-c8, long-c8 information) | IDENTICAL (20 / 20 / 10 / 10 answers) |
+| rule B (a1 vs c8, long a1 vs long c8) | IDENTICAL (20 / 10) |
+| loadid32 | 20/20 IDENTICAL |
+| 1M cold gate (qsa_split 253) | **COLDGATE PASSES: ttft 615.75 s / total 624.16 s (s5fin band ~644 s), 512 tok at 60.87 tok/s -- no `prefill stage block ... has no row`**; the 08.12 stop's step 4146 is passed |
+| the S3-P line | `nvme kv tier stage: window shut, 19367 row(s) re-adopted, 0 returned in-pass (0 kept: no store copy)` after the cold gate (38,736 by the served cold) |
+| cache | reserve 16,384 rows, lowered 89,729; doorbell 14 fetched (0 refused, 0 retried, 13 scans) on three ranks and 5,675 fetched (0 refused, 0 retried, 1,053 scans) on the fourth; completed 732,897 extents (failed 0), partials 8,767, plane full 0 |
+| row wall / strict / HISTORY | 0 `prefill stage block`, 0 `strict resolve refused`, 0 `blocks this step writes have no row`, 0 `HISTORY block` |
+
+The lever did what it was built for: the 1M cold's staged fill re-adopted the reserve's parked rows
+(19,367) instead of losing its set, and no in-pass return was needed at 270,336 rows.
+
+**The stop**: the served cold (qsa_split 637, the same prompt) ends `finish: "error"` after 13 generated
+tokens (ttft 292.69 s / total 295.94 s) and the engine stops at **step 4397**, by name:
+
+```
+E nvme kv tier: 1 partial block(s) (a sequence's tail) could not be written to the store: under NOMIRROR a selection of one has no source
+E nvme kv tier: step 4397 completed 1 block(s) in group 'kv_attn' and 0 could not be written to the store (called in the wrong phase): the step cannot be served from it
+E stopping: the step loop failed with called in the wrong phase
+```
+
+Client `COMB1M cold COLDSERVED FAILED: error rc 8`; CB rc 6; counts errors 0 / stalls 0 / refused 0 /
+**stepfail 1**; container exit 1, oom false. mb, the cold cells and AgentX never ran; cell 2
+(`s3p-nm64ax`) was not run (a failure by name is the result; both cells run this same served-cold phase).
+gpu01 was left container-free.
+
+**What the stop is**: NOT the row wall and NOT a strict refusal -- it is the commit's forced tail write
+(`write_partials`, `core/mem/kvnvmetier.cpp:877`): the step's own tail block did not become resident in the
+store (`store_.resident` false after flush + drain; io_fail 0, bad 0, absent 0), and under NOMIRROR
+`store_block(force)`'s source is the tail's ROW (S6) -- the loop reached the resident check, so the source
+rule's refusal is not the printed path; the next lane must name which half: the row taken/missed, or the
+store writer's staging (`stage.get()` null, a dropped claim). The seam is the S3 line's completion path
+(it is in 36fea011 too, which never reached this phase); S3-P's `stage_return` skips the step's pinned rows,
+so the lever itself is not implicated by inspection. The s5fin core passed this cell (COLDSERVED 255.1 s).
+
+**Next lever (named)**: `write_partials` under NOMIRROR -- the tail's source must exist at the commit, and
+a tail the engine did not row must fail earlier naming the block, never be turned into `RAD_E_STATE`
+("called in the wrong phase") at the store seam.
