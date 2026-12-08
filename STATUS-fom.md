@@ -493,3 +493,12 @@ the build takes them); all ten green (below).
 **AX re-run pending** (gpu01 is the coordinator's format lane): rows 540,672 (2x plane; the fit
 kept 5x1M) + reserve 240,000 so the pass's whole set (<= 230k blocks) fits without in-pass returns,
 floor 8,192 so the build always has its rows.
+
+### Stand-down (08.12. evening)
+
+The owner put S3 down for the night before the AX re-run could take the lane. State left for the next
+session: the fix is built and green (core **575321bf** installed as the kit's `lib/radiance-fom`;
+commit **bb464dbd**), `scratch/fom-ax-run.sh` runs the AX-only cell (rows 540,672 + reserve 240,000,
+floor 8,192) and clears its own harness dir; gpu01 was not started by this lane again after the last
+stop. The 1M/cold/identity cells are the tail-write core's evidence (bc0c4534); the AX cell is the
+fill floor's.
