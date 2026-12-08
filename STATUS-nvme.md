@@ -374,7 +374,8 @@ row`, no `strict resolve refused`, no `HISTORY block`, doorbell fetched > 0 / re
 steps**. Cell 2 s3-nm64ax = the same. PRECONDITION: the store is PER RANK, so /data needs 4 x GIB
 (cell 1 128 GiB, cell 2 256 GiB) -- check `df /data`; 32 GiB also covers the AgentX load. A cell
 that stops on a doorbell refusal with no free row, or on `block(s) this step writes have no row` at a
-build, raises `RADIANCE_KV_NVME_RESERVE` (default 16384, capped at rows/2; e.g. 32768).
+build, raises `RADIANCE_KV_NVME_RESERVE` (default 16384, capped at rows/2; e.g. 32768) -- the F
+script needs a one-line plumbing edit for it (beside its KVNVME_ROWS line, as in STATUS-fom.md).
 
 OPEN: the qwen-port libr4d needs the four kernel deltas (header refused word + kv_bell_refuse, the
 acquire fence after the ack, the 16-B static_assert, the comment) -- its current dirty hunk writes

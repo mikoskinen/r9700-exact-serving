@@ -174,7 +174,9 @@ gpu01 first; if short, run cell 2 with a GIB that fits (32 GiB = 4.8M tokens a r
 AgentX load). The reserve is `RADIANCE_KV_NVME_RESERVE` (default 16384); a gate that stops on a
 doorbell refusal with no free row -- or on `block(s) this step writes have no row` at a build, i.e. the
 commit's driver consumed the pool the next build needs -- should raise it (e.g. 32768; the reserve is
-capped at rows/2), priced as rows x 22528 B a rank.
+capped at rows/2), priced as rows x 22528 B a rank. The F script has no `KVNVME_RESERVE` plumbing
+yet: add `[ -n "${KVNVME_RESERVE:-}" ] && LEVENV="$LEVENV RADIANCE_KV_NVME_RESERVE=$KVNVME_RESERVE"`
+beside its `KVNVME_ROWS` line (a one-line kit edit).
 
 ### Open items (after this resume)
 
