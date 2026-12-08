@@ -997,6 +997,10 @@ int BatchBuilder::build_groups(const StepPlan& plan, const IKVManager& kv, Set& 
                                           ranks_[r].kv_streams ? ranks_[r].kv_streams[gi] : sv,
                                           ranks_[r].kv_streams != nullptr,
                                           ranks_[0].kv_base, ranks_[r].kv_base);
+            /* kv nvme S3: this view is rank r's -- its tier's store is the rank's own file (each
+             * rank writes and fetches its own block bytes under NOMIRROR). Stated here, before the
+             * pass is issued, so the tier never opens against another rank's file. */
+            if (b.stream) nvmetier_view_rank(b.stream, (int)r);
             /* kv nvme S6: give every block this step writes a row in THIS rank's tier (each rank
              * writes its own row plane). The row's bytes are the device's; only its presence word
              * is published here, before the release. */

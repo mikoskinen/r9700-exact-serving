@@ -78,6 +78,16 @@ struct NVMeTierView {
 NVMeTierView nvmetier_view(const RadKVStream* st, int64_t layer);
 bool         nvmetier_ready(const RadKVStream* st);
 
+/* THE RANK A STEP VIEW BELONGS TO (the engine states it where it builds each rank's view, batch.cpp /
+ * batch_wire.cpp: kvstream_step_view). Under NOMIRROR every rank's tier keeps its own STORE file --
+ * `RADIANCE_KV_NVME_PATH` with `.r<rank>` for rank > 0: each rank's block bytes are its own (the KV
+ * heads are sharded; two head-mates hold the same span but each rank's rows are its own allocation),
+ * one writer, one ring, no cross-rank lock (design §2 "Block format"). A view nobody stated is rank 0
+ * (a host test, or a single-view caller: one store, the path as given). The rank must be stated
+ * BEFORE the view's first call -- the batch build does it before the resolve is issued -- or the tier
+ * opens against the wrong file. */
+void nvmetier_view_rank(const RadKVStream* st, int rank);
+
 /* The fetch driver (S2's read path; S3's hot step when the policy is on): make every block the ring
  * holds resident in a row, so the next step reads it from there. With RADIANCE_KV_NVME_HOT=1 this is
  * the tier's hot_step -- the ring's ids are the selection that just ran (the same record lever PIN's
@@ -95,7 +105,14 @@ struct NVMeTierFeed {
     std::vector<int32_t> local;  /* each sequence's last `HotCfg.local` COMPLETE blocks, oldest first */
 };
 int nvmetier_fetch(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t* fetched = nullptr,
-                   int64_t* missing = nullptr, const NVMeTierFeed* feed = nullptr);
+                   int64_t* missing = nullptr, const NVMeTierFeed* feed = nullptr,
+                   std::vector<int32_t>* filled = nullptr);
+
+/* S3's PEER PREFETCH: fetch `ids` on one rank's tier -- the list rank 0's fetch driver moved bytes
+ * for -- so every rank's plane is a cache of the same selection. A rank's own misses the list does
+ * not cover ring its own doorbell. Under NOMIRROR a refused payload fails (the step's rule); a full
+ * plane defers, as in the driver. */
+int nvmetier_fetch_ids(const RadKVStream* st, const int32_t* ids, int64_t n);
 
 /* THE GROUP'S FETCH (the stage seam, S6 rows mode): make every id resident in EVERY rank's tier of
  * the group and answer ONE verdict for the whole group. Every rank's resolve and stage read their

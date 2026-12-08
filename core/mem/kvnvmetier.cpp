@@ -48,7 +48,23 @@ bool env_on(const char* k) {
     return e && *e && std::atoi(e) > 0;
 }
 
+/* S3: the free-row reserve the row cache leaves for the next step's build and its doorbell misses.
+ * RADIANCE_KV_NVME_RESERVE=<rows>; 16384 rows is 360 MiB a rank at the Qwen 4 geometry (22,528 B a
+ * row). It covers a prefill chunk's write set (max-num-batched-tokens / block_size + one tail a
+ * sequence, ~2,080 blocks at 8192 tokens) and a launch's misses many times over. */
+constexpr int64_t kDefaultReserve = 16384;
+
 }  /* namespace */
+
+/* The finality map's WHOLE allocation for an id space: the map, then the doorbell at
+ * align_up(blocks, 64) (layout in kvnvmetier.h, "the doorbell"). libr4d's kv_resolve_kernel computes
+ * the same address from its `fin` operand and `blocks`, and reads at most kBellCap entries; a
+ * mismatch between the two is a kernel reading past the allocation, so both carry the constant. */
+int64_t KVNvmeTier::bell_bytes(int64_t blocks) {
+    if (blocks <= 0) return 0;
+    const int64_t off = (blocks + kBellAlign - 1) / kBellAlign * kBellAlign;
+    return off + kBellHeader + kBellCap * kBellEntry;
+}
 
 KVNvmeTier::HotCfg KVNvmeTier::HotCfg::from_env() {
     HotCfg c;
@@ -159,9 +175,20 @@ int KVNvmeTier::open(const Cfg& c) {
     bad_.assign((size_t)c.blocks, 0);
     /* The block-finality map is the resolve's `final` operand (final_map()), read on the card like the
      * row map above, so it takes the same pinned allocation path; a pageable buffer faults the first
-     * launch. One byte a block, zero = not final. */
+     * launch. One byte a block, zero = not final. Under the row cache (NOMIRROR) the allocation
+     * continues past the map with the doorbell, in the same pinned area: the kernel reaches it from
+     * the `final` operand it already has (kvnvmetier.h, "the doorbell"). */
+    row_cache_    = c.nomirror && c.row_cache;
     {
-        const int64_t fin_bytes = c.blocks;
+        const char* e = std::getenv("RADIANCE_KV_NVME_RESERVE");
+        const long long v = (e && *e) ? std::atoll(e) : 0;
+        row_reserve_ = c.row_reserve > 0 ? c.row_reserve : (v > 0 ? (int64_t)v : (row_cache_ ? kDefaultReserve : 0));
+        /* A reserve never more than half the plane: the cache has to hold something. */
+        if (row_reserve_ > rows / 2) row_reserve_ = rows / 2;
+        if (!row_cache_) row_reserve_ = 0;
+    }
+    {
+        const int64_t fin_bytes = row_cache_ ? bell_bytes(c.blocks) : c.blocks;
         final_ = (uint8_t*)rad_device_allocator().alloc((size_t)fin_bytes, RAD_MEM_HOST_PINNED);
         final_dev_ = final_ != nullptr;
         if (!final_) final_ = (uint8_t*)rad_malloc_allocator().alloc((size_t)fin_bytes, RAD_MEM_HOST_PINNED);
@@ -179,6 +206,15 @@ int KVNvmeTier::open(const Cfg& c) {
         }
         std::memset(final_, 0, (size_t)fin_bytes);
         final_n_ = c.blocks;
+        bell_hdr_ = nullptr;
+        bell_n_   = nullptr;
+        bell_scan_ = 0;
+        if (row_cache_) {
+            /* The doorbell's header, at the map's aligned end; the entries follow it and are zeroed
+             * with the rest (req == ack == 0 there is "nothing pending"). */
+            bell_hdr_ = final_ + (c.blocks + kBellAlign - 1) / kBellAlign * kBellAlign;
+            bell_n_   = (uint32_t*)bell_hdr_;
+        }
     }
     ext_inc_.assign((size_t)c.blocks, 0);
     free_rows_.clear();
@@ -260,6 +296,10 @@ int KVNvmeTier::open(const Cfg& c) {
 
 void KVNvmeTier::close() {
     if (!open_) return;
+    /* The doorbell's service thread must not be inside bell_service() while the maps go away: the
+     * module deregisters this tier and waits for its in-flight pass (core/kvstream/nvmetier.cpp's
+     * bell registry; a direct caller with no registry has nothing registered). */
+    if (auto detach = kvnvme_bell_hooks().detach) detach(this);
     /* Stop the readers before the store they read through and the buffers they own go away. */
     pool_.reset();
     flush();
@@ -281,6 +321,12 @@ void KVNvmeTier::close() {
             final_n_ = 0;
             final_dev_ = false;
         }
+        bell_hdr_ = nullptr;
+        bell_n_ = nullptr;
+        bell_scan_ = 0;
+        row_cache_ = false;
+        row_reserve_ = 0;
+        reserve_cand_.clear();
         ext_inc_.clear();
         free_rows_.clear();
         hot_mark_.clear();
@@ -704,8 +750,12 @@ int KVNvmeTier::complete_blocks(const int32_t* blocks, int64_t n, int64_t* queue
             }
     }
     /* The write half: off by default (with the switch unset the store is fed exactly as S4 fed it,
-     * byte for byte). */
-    if (!wac_ || n <= 0) return RAD_OK;
+     * byte for byte). The row cache's reserve is kept in every mode that armed it, after the marking
+     * above (the rows are ordinary cache entries from here on). */
+    if (!wac_ || n <= 0) {
+        if (row_cache_) (void)maintain_reserve();
+        return RAD_OK;
+    }
     if (!blocks) return RAD_E_INVAL;
     /* Published in tranches, so a prefill chunk's thousands of blocks do not hold a write buffer
      * each (a buffer is one pitch): the transient memory is kTranche extents, and the total wait is
@@ -723,6 +773,7 @@ int KVNvmeTier::complete_blocks(const int32_t* blocks, int64_t n, int64_t* queue
      * pinned -- so a reuse/eviction in between left a FINAL block with neither row nor extent
      * (`completed 0`, then a fetch `absent`). The destructor restores the previous pin states on
      * every return. */
+    {
     std::vector<std::pair<int32_t, uint8_t>> pinned_now;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -800,6 +851,9 @@ int KVNvmeTier::complete_blocks(const int32_t* blocks, int64_t n, int64_t* queue
                 (long long)bad_n, (long long)n);
         return RAD_E_STATE;
     }
+    }   /* the completion's pin guard restores here, before the reserve may take the rows */
+    /* S3: keep the free-row reserve for the next step's build and its doorbell misses. */
+    (void)maintain_reserve();
     return RAD_OK;
 }
 
@@ -972,6 +1026,7 @@ int KVNvmeTier::ensure(int32_t block, int64_t* fetched) {
             ++prefetch_hit;
         }
         ++row_hits;
+        if (row_cache_) ++cache_hits;
         note_ev("ensure(hit)", block, row_map_[(size_t)block], (int64_t)r.kind, 0);
         return RAD_OK;
     }
@@ -1001,12 +1056,13 @@ int KVNvmeTier::ensure(int32_t block, int64_t* fetched) {
     return rc;
 }
 
-int KVNvmeTier::ensure_ids(const int32_t* ids, int64_t n, int64_t* fetched, int64_t* missing) {
+int KVNvmeTier::ensure_ids(const int32_t* ids, int64_t n, int64_t* fetched, int64_t* missing,
+                           std::vector<int32_t>* filled) {
     if (fetched) *fetched = 0;
     if (missing) *missing = 0;
     if (!open_) return RAD_OK;
     /* The read pool is a BATCH accelerator: one id is the sequential path's own synchronous read. */
-    if (pool_ && pool_->enabled() && n > 1) return ensure_ids_pooled(ids, n, fetched, missing);
+    if (pool_ && pool_->enabled() && n > 1) return ensure_ids_pooled(ids, n, fetched, missing, filled);
     int64_t f = 0, m = 0;
     for (int64_t i = 0; i < n; ++i) {
         const int32_t b = ids[i];
@@ -1014,8 +1070,17 @@ int KVNvmeTier::ensure_ids(const int32_t* ids, int64_t n, int64_t* fetched, int6
         if (b >= (int32_t)blocks_) continue;     /* not this group's id: nothing the tier can hold */
         int64_t got = 0;
         const int rc = ensure(b, &got);
+        if (rc == RAD_E_NOMEM && row_cache_) {
+            /* S3: the plane has no free row for it this step. Under NOMIRROR the row is a cache
+             * entry, not a requirement: the block is counted `missing` and the resolve's doorbell
+             * fetches it when (and only if) a launch actually needs it. A refused PAYLOAD is still
+             * the step's failure (above), never deferred. */
+            ++m;
+            continue;
+        }
         if (rc != RAD_OK) return rc;             /* a refused payload fails the whole step */
         f += got;                                /* RAD_OK: the block has a row */
+        if (got && filled) filled->push_back(b); /* S3: the peer ranks prefetch the same list */
     }
     if (fetched) *fetched = f;
     if (missing) *missing = m;
@@ -1023,7 +1088,7 @@ int KVNvmeTier::ensure_ids(const int32_t* ids, int64_t n, int64_t* fetched, int6
 }
 
 int KVNvmeTier::ensure_ids_pooled(const int32_t* ids, int64_t n, int64_t* fetched,
-                                  int64_t* missing) {
+                                  int64_t* missing, std::vector<int32_t>* filled) {
     if (fetched) *fetched = 0;
     if (missing) *missing = 0;
 
@@ -1035,7 +1100,7 @@ int KVNvmeTier::ensure_ids_pooled(const int32_t* ids, int64_t n, int64_t* fetche
 
     /* An ordered plan: one entry a usable id, in the caller's id order. The reserve pass below runs
      * singly (it is choose_row()'s order); only the store reads between the passes run in parallel. */
-    enum Act : uint8_t { ActHit = 0, ActMirror = 1, ActExt = 2, ActSkip = 3 };
+    enum Act : uint8_t { ActHit = 0, ActMirror = 1, ActExt = 2, ActSkip = 3, ActDefer = 4 };
     struct Plan {
         Act     act;
         int32_t block;
@@ -1090,7 +1155,13 @@ int KVNvmeTier::ensure_ids_pooled(const int32_t* ids, int64_t n, int64_t* fetche
         }
 
         const int32_t row = choose_row(b);
-        if (row < 0) { ++rows_full; ++fills_failed; rc = RAD_E_NOMEM; break; }
+        if (row < 0) {
+            /* S3: under NOMIRROR a full plane is a cache event, not the batch's failure -- the
+             * resolve's doorbell fetches the block if a launch needs it (the counters are taken in
+             * the publish pass, in id order, exactly as the sequential loop takes them). */
+            if (row_cache_) { plan.push_back(Plan{ActDefer, b, -1, -1}); continue; }
+            ++rows_full; ++fills_failed; rc = RAD_E_NOMEM; break;
+        }
 
         const int32_t ext = store_.extent_of((uint64_t)b);
         if (ext >= 0) {
@@ -1149,6 +1220,14 @@ int KVNvmeTier::ensure_ids_pooled(const int32_t* ids, int64_t n, int64_t* fetche
             ++not_final;
             continue;
         }
+        if (p.act == ActDefer) {
+            /* S3: no free row for it (the reserve ran out): the sequential path's counters, in id
+             * order, and the block left as a cache miss for the doorbell. */
+            ++rows_full;
+            ++fills_failed;
+            ++m;
+            continue;
+        }
         if (p.act == ActHit) {
             KVNvmeRow& r = row_[(size_t)p.row];
             r.lru = ++clock_;
@@ -1172,6 +1251,7 @@ int KVNvmeTier::ensure_ids_pooled(const int32_t* ids, int64_t n, int64_t* fetche
             row_map_[(size_t)p.block] = p.row;
             ++from_mirror;
             ++f;
+            if (filled) filled->push_back(p.block);
             continue;
         }
         /* ActExt: the pool already scattered the row on success; publish it, or report the failure.
@@ -1218,6 +1298,7 @@ int KVNvmeTier::ensure_ids_pooled(const int32_t* ids, int64_t n, int64_t* fetche
             row_map_[(size_t)p.block] = p.row;
             ++from_store;
             ++f;
+            if (filled) filled->push_back(p.block);
             ++pool_fetched;
         } else if (jrc[(size_t)p.job] == RAD_OK && jbytes[(size_t)p.job] == payload && (stale || vfail)) {
             /* Refused by the invariant / the audit: the row holds the store's payload; the mirror's
@@ -1243,6 +1324,7 @@ int KVNvmeTier::ensure_ids_pooled(const int32_t* ids, int64_t n, int64_t* fetche
             row_map_[(size_t)p.block] = p.row;
             ++from_mirror;
             ++f;
+            if (filled) filled->push_back(p.block);
         } else if (jrc[(size_t)p.job] == RAD_E_IO) {
             free_rows_.push_back(p.row);   /* the driver refused: no verdict on the bytes */
             ++io_fail;
@@ -1392,6 +1474,99 @@ void KVNvmeTier::lower_row(int32_t row) {
     r.lru    = 0;
     r.kind   = (uint8_t)KVRowKind::Free;
     retiring_.push_back(row);   /* free at the next per-commit call (hot_step / complete_blocks), never in this one */
+}
+
+/* ============================================================ S3: the row cache (design §4 S3) */
+
+int64_t KVNvmeTier::free_rows() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return (int64_t)free_rows_.size();
+}
+
+int64_t KVNvmeTier::maintain_reserve() {
+    if (!open_ || !row_cache_) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    return maintain_reserve_locked();
+}
+
+int64_t KVNvmeTier::maintain_reserve_locked() {
+    /* THE ONE-STEP LAG: a row lowered now is PARKED (retiring_) and becomes free only at the next
+     * release_parked, so the reserve is kept over `free + parked` -- the free rows serve the next
+     * step's build and doorbell misses, the parked ones the commit after that (THE GUARD, header).
+     * Only unpinned rows are candidates; lower_row() writes a block's bytes to the store before the
+     * row is reused, so nothing is lost by the lowering. One pass + a partial select a commit: the
+     * plane is a few hundred thousand rows and the victims are a few thousand. */
+    int64_t need = row_reserve_ - (int64_t)(free_rows_.size() + retiring_.size());
+    if (need <= 0) return 0;
+    reserve_cand_.clear();
+    for (size_t r = 0; r < row_.size(); ++r) {
+        const KVNvmeRow& x = row_[r];
+        if (x.block < 0 || x.pinned) continue;
+        reserve_cand_.emplace_back(x.lru, (int32_t)r);
+    }
+    if (reserve_cand_.empty()) return 0;
+    const int64_t n = std::min<int64_t>(need, (int64_t)reserve_cand_.size());
+    if (n < (int64_t)reserve_cand_.size())
+        std::nth_element(reserve_cand_.begin(), reserve_cand_.begin() + (size_t)n, reserve_cand_.end());
+    for (int64_t i = 0; i < n; ++i) lower_row(reserve_cand_[(size_t)i].second);
+    cache_evictions.fetch_add(n);
+    return n;
+}
+
+int KVNvmeTier::bell_fetch(int32_t block, int32_t* row) {
+    if (row) *row = -1;
+    if (block < 0 || (int64_t)block >= blocks_) return RAD_E_INVAL;
+    if (bad_[(size_t)block]) return RAD_E_STATE;
+    const int32_t have = row_map_[(size_t)block];
+    if (have >= 0) {
+        /* The commit's fetch driver (or an earlier entry of this launch) rowed it first: a hit. */
+        if (row) *row = have;
+        return RAD_OK;
+    }
+    if (!is_final(block)) return RAD_E_STATE;   /* the kernel never rings one: never a snapshot */
+    /* A FREE row, never a victim: the service runs while the step's launches are in flight, and a
+     * row it took back could still be named by one of them (THE GUARD's hazard). The reserve
+     * maintain_reserve() keeps is what makes this find a row; a miss without one is answered FAILED
+     * and the kernel's strict latch names the step (the alarm). */
+    const int32_t r = choose_row(block);
+    if (r < 0) { ++rows_full; return RAD_E_NOMEM; }
+    int64_t f = 0;
+    const int rc = fill_row(r, block, &f);
+    if (rc != RAD_OK) {
+        free_rows_.push_back(r);   /* nothing was written into it */
+        return rc;
+    }
+    if (row) *row = r;
+    ++bell_fetches;
+    note_ev("bell_fetch", block, r, 0, 0);
+    return RAD_OK;
+}
+
+int64_t KVNvmeTier::bell_service() {
+    if (!open_ || !bell_n_) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    /* The kernel's request count (a plain store after a system fence; see the header's layout).
+     * The scan bound only grows: a stale entry has req == ack and is skipped, so scanning past the
+     * current launch's count costs a few reads and serves nothing. */
+    const uint32_t n = *(volatile uint32_t*)bell_n_;
+    if ((int64_t)n > bell_scan_) bell_scan_ = (int64_t)n;
+    int64_t served = 0;
+    volatile uint32_t* const ent = (volatile uint32_t*)(bell_hdr_ + kBellHeader);
+    for (int64_t k = 0; k < bell_scan_ && k < kBellCap; ++k) {
+        volatile uint32_t* const e = ent + (size_t)(4 * k);
+        const uint32_t req = e[1];
+        if (req == e[2]) continue;                 /* answered, or never written */
+        const int32_t block = (int32_t)e[0];
+        int32_t row = -1;
+        const int rc = bell_fetch(block, &row);
+        if (rc != RAD_OK) ++bell_refused;
+        e[3] = (uint32_t)(rc == RAD_OK ? row : -1);   /* the answer... */
+        std::atomic_thread_fence(std::memory_order_release);
+        e[2] = req;                                    /* ...then the echo the kernel polls */
+        ++served;
+    }
+    if (served) ++bell_scans;
+    return served;
 }
 
 int KVNvmeTier::hot_step(const HotSet& s, int64_t* fetched, int64_t* missing) {
@@ -1554,6 +1729,20 @@ std::string KVNvmeTier::report() const {
                   (long long)io_fail.load(), (long long)fills_failed.load(),
                   (long long)rows_full.load());
     std::string out(b);
+    if (row_cache_) {
+        std::snprintf(b, sizeof(b),
+                      "\nnvme kv tier cache: reserve %lld rows (%lld free), lowered %lld, hits %lld, "
+                      "doorbell %lld fetched (%lld refused, %lld scans)",
+                      (long long)row_reserve_,
+                      (long long)([this] {
+                          std::lock_guard<std::mutex> lk(mu_);
+                          return (int64_t)free_rows_.size();
+                      }()),
+                      (long long)cache_evictions.load(), (long long)cache_hits.load(),
+                      (long long)bell_fetches.load(),
+                      (long long)bell_refused.load(), (long long)bell_scans.load());
+        out += b;
+    }
     if (hot_on_) {
         std::snprintf(b, sizeof(b),
                       "\nnvme kv tier hot: sink %lld, local %lld, prefetch %s (%lld a step); pinned %lld, "

@@ -27,6 +27,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <thread>
 
 namespace rad {
 
@@ -50,6 +51,85 @@ struct Entry {
 
 std::mutex                                 g_mu;
 std::map<uint64_t, std::unique_ptr<Entry>> g_e;   /* by kvstream_view_key, not a per-step view's address */
+/* The rank each step view belongs to (nvmetier_view_rank): the store's file is per rank under
+ * NOMIRROR. Absent = rank 0. */
+std::map<uint64_t, int>                    g_rank;
+
+/* ============================================================ S3's doorbell service
+ *
+ * The resolve kernel rings a group's doorbell when a FINAL block has no row (core/mem/kvnvmetier.h,
+ * "the doorbell"); this thread is what answers. It polls every bell-armed tier -- one per streamed
+ * group and rank -- and each pass is the tier's bell_service(): the extent's CRC-checked read into a
+ * free row, the map's publication, the answer the kernel polls for. Nothing here waits on the card
+ * and the card waits only for this thread's next pass (the kernel's spin is bounded and its timeout
+ * is the strict latch, so a service that never came fails the step by name instead of hanging it).
+ *
+ * The tier's lifetime: a pass holds bell_refs on each tier it is inside, and the tier's close()
+ * calls the detach hook BEFORE it tears anything down -- the hook removes the tier from the list and
+ * waits for that count to reach zero. The thread itself lives until the process's static destructors
+ * (where it is joined), so a process that opens its last tier keeps the loop idle-ish rather than
+ * tearing it down under a reopen. */
+struct BellRegistry {
+    std::mutex               mu;
+    std::vector<KVNvmeTier*> tiers;
+    std::thread              th;
+    std::atomic<bool>        stop{false};
+    bool                     started = false;
+    ~BellRegistry() {
+        stop.store(true, std::memory_order_relaxed);
+        if (th.joinable()) th.join();
+    }
+};
+
+BellRegistry& bell_registry() {
+    static BellRegistry r;
+    return r;
+}
+
+void bell_loop() {
+    BellRegistry& r = bell_registry();
+    std::vector<KVNvmeTier*> snap;
+    while (!r.stop.load(std::memory_order_relaxed)) {
+        int64_t served = 0;
+        {
+            std::lock_guard<std::mutex> lk(r.mu);
+            snap = r.tiers;
+            for (KVNvmeTier* t : snap) t->bell_refs.fetch_add(1, std::memory_order_acq_rel);
+        }
+        for (KVNvmeTier* t : snap) served += t->bell_service();
+        {
+            std::lock_guard<std::mutex> lk(r.mu);
+            for (KVNvmeTier* t : snap) t->bell_refs.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        /* A pass that answered something is followed up at once (a launch's misses arrive together);
+         * an idle pass backs off. The kernel's bound is 2 s, so the cadence only decides latency. */
+        std::this_thread::sleep_for(std::chrono::microseconds(served > 0 ? 20 : 200));
+    }
+}
+
+void bell_detach(KVNvmeTier* t) {
+    if (!t) return;
+    BellRegistry& r = bell_registry();
+    {
+        std::lock_guard<std::mutex> lk(r.mu);
+        auto it = std::find(r.tiers.begin(), r.tiers.end(), t);
+        if (it != r.tiers.end()) r.tiers.erase(it);
+    }
+    while (t->bell_refs.load(std::memory_order_acquire) > 0)
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+}
+
+/* Register a bell-armed tier and start the loop on the first one. Called under g_mu. */
+void bell_attach(KVNvmeTier* t) {
+    BellRegistry& r = bell_registry();
+    kvnvme_bell_hooks().detach = &bell_detach;   /* before the tier can close */
+    std::lock_guard<std::mutex> lk(r.mu);
+    if (std::find(r.tiers.begin(), r.tiers.end(), t) == r.tiers.end()) r.tiers.push_back(t);
+    if (!r.started) {
+        r.started = true;
+        r.th = std::thread(bell_loop);
+    }
+}
 
 /* The KV manager's free hook (nvmetier.h NVMeTierHooks): every open tier forgets the id. Under g_mu,
  * as every other entry lookup; the tier takes its own lock inside. */
@@ -91,6 +171,14 @@ std::string tier_path() {
     return std::string(e && *e ? e : "/data/kvnvme/kvnvme.ring");
 }
 
+/* The rank's own store file: the base path for rank 0 (every existing start's file, byte for byte),
+ * `<path>.r<rank>` above it. A restart's generation still truncates: the suffix is part of the name,
+ * not of the store's contract. */
+std::string tier_path_rank(int rank) {
+    const std::string base = tier_path();
+    return rank > 0 ? base + fmt(".r%d", rank) : base;
+}
+
 /* The group's open tier, or null (off, or refused). Caller holds g_mu. */
 Entry* entry_locked(const RadKVStream* st, const Geom& g) {
     /* The key is the group's memory, not this step's view: see the file header. */
@@ -99,7 +187,16 @@ Entry* entry_locked(const RadKVStream* st, const Geom& g) {
     if (it != g_e.end()) return it->second->failed ? nullptr : it->second.get();
     std::unique_ptr<Entry> e(new Entry);
     KVNvmeTier::Cfg c;
-    c.path       = tier_path();
+    /* Under NOMIRROR each rank's tier has its own store file and writes its own extents (the engine's
+     * completion calls every rank's tier); the rank is the one the engine stated with the view. With
+     * the mirror the store is one cache beside rank 0 (its old role) and the path is the base one. */
+    const bool nm = KVNvmeTier::nomirror_on();
+    int rank = 0;
+    if (nm) {
+        auto rit = g_rank.find(key);
+        if (rit != g_rank.end()) rank = rit->second;
+    }
+    c.path       = tier_path_rank(rank);
     c.cap_bytes  = envi("RADIANCE_KV_NVME_GIB", 8) << 30;
     c.blocks     = g.blocks;
     c.block_bytes = g.block_bytes;
@@ -109,7 +206,12 @@ Entry* entry_locked(const RadKVStream* st, const Geom& g) {
     c.rows       = rows;
     c.generation = 1;
     c.allow_buffered = env_on("RADIANCE_KV_NVME_BUFFERED");
-    c.nomirror   = KVNvmeTier::nomirror_on();
+    c.nomirror   = nm;
+    /* S3: under NOMIRROR the plane is a cache (a resolve's miss rings the doorbell); with the mirror
+     * it stays S2's plane of rows and nothing below runs. Every rank arms it: each rank writes and
+     * reads its OWN extents (the completion calls every rank's tier), so every rank's misses are
+     * servable from its own store. */
+    c.row_cache  = c.nomirror;
     /* the engine's NOMIRROR binds the carve-skip placeholder as `host`, never a payload source */
     c.mirror_placeholder = c.nomirror;
     c.write_at_completion = KVNvmeTier::write_at_completion_on();
@@ -134,6 +236,8 @@ Entry* entry_locked(const RadKVStream* st, const Geom& g) {
          * open, so a live program's policy cannot change under it. */
         const KVNvmeTier::HotCfg hc = KVNvmeTier::HotCfg::from_env();
         (void)e->tier.hot_cfg(hc);
+        /* S3: a NOMIRROR tier's rows are a cache and a resolve miss rings; give it the service. */
+        if (e->tier.bell_armed()) bell_attach(&e->tier);
         RAD_INFO("nvme kv tier: group at %p: %lld blocks, %lld layers x %lld B a block, %lld rows "
                  "(%lld MiB), %lld extents of %lld B at %s%s%s%s%s%s",
                  (const void*)st, (long long)g.blocks, (long long)g.n_layers, (long long)g.block_bytes,
@@ -173,6 +277,14 @@ int64_t nvmetier_admit_tokens(int64_t block_bytes, int64_t block_tokens) {
     const int64_t pitch = KVNvmeStore::row_pitch(block_bytes);
     const int64_t store_bytes = envi("RADIANCE_KV_NVME_GIB", 8) << 30;
     return kv_tier_admission_tokens(kvstream_ctx_budget_host_tokens(), store_bytes, pitch, block_tokens);
+}
+
+void nvmetier_view_rank(const RadKVStream* st, int rank) {
+    if (!st || rank < 0) return;
+    std::lock_guard<std::mutex> lk(g_mu);
+    const uint64_t key = kvstream_view_key(st);
+    if (rank == 0) g_rank.erase(key);   /* the default: no entry, the base path */
+    else           g_rank[key] = rank;
 }
 
 bool nvmetier_ready(const RadKVStream* st) {
@@ -215,7 +327,7 @@ static int32_t first_unserved(const Entry* e, const int32_t* ids, int64_t n) {
 }
 
 int nvmetier_fetch(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t* fetched,
-                   int64_t* missing, const NVMeTierFeed* feed) {
+                   int64_t* missing, const NVMeTierFeed* feed, std::vector<int32_t>* filled) {
     if (fetched) *fetched = 0;
     if (missing) *missing = 0;
     if (!nvmetier_on()) return RAD_OK;
@@ -244,9 +356,13 @@ int nvmetier_fetch(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t
         rc = e->tier.hot_step(s, &f, missing);
     } else {
         int64_t m = 0;
-        rc = e->tier.ensure_ids(ids, n, &f, &m);
+        rc = e->tier.ensure_ids(ids, n, &f, &m, filled);
         if (missing) *missing = m;
     }
+    /* S3: the fetch just took rows from the plane's reserve; lower the least recently used ones back
+     * into it, one step ahead of the launches that may still name them (THE GUARD). A no-op for a
+     * tier without the row cache. */
+    (void)e->tier.maintain_reserve();
     if (fetched) *fetched = f;
     if (rc != RAD_OK) {
         /* With the mirror this is a CACHE event (the plane had no row: the kernel reads the mirror),
@@ -269,6 +385,19 @@ int nvmetier_fetch(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t
                     (long long)e->tier.io_fail.load());
         }
     }
+    return rc;
+}
+
+int nvmetier_fetch_ids(const RadKVStream* st, const int32_t* ids, int64_t n) {
+    if (!nvmetier_on() || !ids || n <= 0) return RAD_OK;
+    const Geom g = geom_of(st);
+    if (g.blocks <= 0) return RAD_OK;
+    std::lock_guard<std::mutex> lk(g_mu);
+    Entry* e = entry_locked(st, g);
+    if (!e) return RAD_E_STATE;
+    int64_t f = 0, m = 0;
+    const int rc = e->tier.ensure_ids(ids, n, &f, &m);
+    (void)e->tier.maintain_reserve();
     return rc;
 }
 

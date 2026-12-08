@@ -2416,11 +2416,27 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
                  * nvmetier_fetch, and the block is left with no row, so no launch can read it from
                  * one. With the mirror the kernel's own fallback still holds the same bytes, which
                  * is why S2/S3 continue; with NOMIRROR there is no fallback, so the step fails. */
+                std::vector<int32_t> filled;
                 const int frc = nvmetier_fetch(sv, stream_sel_p_ + i * stream_sel_stride_, w, &f, &miss,
-                                               hc.on ? &feed : nullptr);
+                                               hc.on ? &feed : nullptr, &filled);
                 stream_tier_fetched_ += f;
                 stream_tier_missing_ += miss;
                 if (frc != RAD_OK && nvmetier_nomirror()) return frc;
+                /* S3: every rank's tier is a cache of the SAME selection, so the blocks rank 0's
+                 * fetch just moved are the list the group's other ranks want (their planes are their
+                 * own allocations; a rank's misses past the list ring that rank's own doorbell).
+                 * Without this the non-owner ranks' planes would hold only their write sets and their
+                 * resolves would fetch every selected block through the bell. */
+                if (!filled.empty() && nvmetier_nomirror()) {
+                    for (size_t r = 1; r < ranks_.size(); ++r) {
+                        const RadBatch* br = lsched().batch_for((int)r);
+                        const RadKVStream* s_r =
+                            br && (size_t)i < (size_t)br->n_kv_groups ? br->kv[i].stream : nullptr;
+                        if (!s_r) continue;
+                        const int prc = nvmetier_fetch_ids(s_r, filled.data(), (int64_t)filled.size());
+                        if (prc != RAD_OK) return prc;
+                    }
+                }
             }
         }
     }
@@ -2537,17 +2553,26 @@ int Engine::stream_complete_blocks(const RadBatch* b, const StepPlan& plan) {
         int64_t queued = 0, failed = 0;
         int rc = nvmetier_complete(sv, ids.empty() ? nullptr : ids.data(),
                                    (int64_t)ids.size(), &queued, &failed);
-        /* S6: the other ranks' tiers serve their own resolves from their own device-written rows
-         * but own no store: they only retire the tails' rows (and mark the blocks final), or their
-         * planes fill with pinned rows. */
+        /* S3: EVERY rank's tier writes its OWN extents, into its own store file. The resolve on a
+         * rank may find a FINAL block with no row -- the plane is a cache there too -- and the
+         * doorbell fetches it from that rank's own bytes (the rows the device wrote, which are this
+         * rank's KV shard, not rank 0's). The S6 form's note-only path for the other ranks is what
+         * the row cache replaces: a rank that owns no extent could never serve a miss. */
         if (rc == RAD_OK && !ids.empty())
             for (size_t r = 1; r < ranks_.size(); ++r) {
                 const RadBatch* br = lsched().batch_for((int)r);
                 const RadKVStream* s_r = br && i < (size_t)br->n_kv_groups ? br->kv[i].stream : nullptr;
-                if (s_r) (void)nvmetier_note_complete(s_r, ids.data(), (int64_t)ids.size());
+                if (!s_r) continue;
+                const int rr = nvmetier_complete(s_r, ids.data(), (int64_t)ids.size());
+                if (rr != RAD_OK) { rc = rr; break; }
             }
         if (rc == RAD_OK && !tails.empty())
             rc = nvmetier_write_partials(sv, tails.data(), (int64_t)tails.size());
+        for (size_t r = 1; rc == RAD_OK && !tails.empty() && r < ranks_.size(); ++r) {
+            const RadBatch* br = lsched().batch_for((int)r);
+            const RadKVStream* s_r = br && i < (size_t)br->n_kv_groups ? br->kv[i].stream : nullptr;
+            if (s_r) rc = nvmetier_write_partials(s_r, tails.data(), (int64_t)tails.size());
+        }
         if (rc != RAD_OK) {
             RAD_ERR("nvme kv tier: step %d completed %lld block(s) in group '%s' and %lld could not be "
                     "written to the store (%s): the step cannot be served from it",

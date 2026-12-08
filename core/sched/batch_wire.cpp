@@ -4,6 +4,7 @@
 #include "batch.h"
 #include "device/device.h"
 #include "kvstream/bind.h"
+#include "kvstream/nvmetier.h"
 #include "net/node_link.h"
 
 #include <cstring>
@@ -248,6 +249,7 @@ const RadBatch* BatchBuilder::wire_replay(const Wire& w, const char* span, int64
                                           ranks_[r].kv_streams ? ranks_[r].kv_streams[gi] : nullptr,
                                           ranks_[r].kv_streams != nullptr, ranks_[0].kv_base,
                                           ranks_[r].kv_base);
+            if (b.stream) nvmetier_view_rank(b.stream, (int)r);   /* S3: rank r's own store */
         }
     }
     for (size_t r = 0; r < ranks_.size(); ++r) {

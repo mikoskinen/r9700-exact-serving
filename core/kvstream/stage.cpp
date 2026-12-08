@@ -427,6 +427,16 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
                     dst_off += skip;
                     continue;
                 }
+                /* S3: the plane is a CACHE -- a FINAL block inside the space may have no row while
+                 * the store holds its extent. The stage knows its block list on the host, so it
+                 * fetches the block here (`ensure()` into a free row, the same CRC-checked read the
+                 * resolve's doorbell runs) and reads the row the fetch published: `rowmap` is the
+                 * tier's own pinned array, so the re-read sees it. A block the store cannot serve is
+                 * still the alarm below. */
+                const int32_t miss_blk = (int32_t)blk;
+                if (rad_kv_nvme_fetch && rad_kv_nvme_fetch((const void*)st, &miss_blk, 1) == RAD_OK &&
+                    rowmap[blk] >= 0 && (int64_t)rowmap[blk] < plane_rows)
+                    continue;   /* the row exists now: the loop re-reads it */
                 rowless = true;
                 if (rowless_blk < 0) rowless_blk = (int32_t)blk;
                 return;

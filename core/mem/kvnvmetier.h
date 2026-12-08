@@ -93,6 +93,18 @@
  * the blocks the next steps will read instead of filling once and answering RAD_E_NOMEM for ever.
  * Off unless RADIANCE_KV_NVME_HOT=1; off, every line of this file runs as S2's.
  *
+ * S3, THE ROW CACHE (this file's "the doorbell" below) makes the plane a cache under NOMIRROR: the
+ * rows no longer have to hold the whole live set. A block's row may be taken back between steps (the
+ * plane keeps a free-row RESERVE for the next step's build and misses, and the least recently used
+ * unpinned rows above it are lowered one step ahead, THE GUARD's rule); a resolve that then needs a
+ * block's bytes with no row rings the tier's DOORBELL -- a pinned host area past the finality map
+ * that the resolve kernel can write and poll -- and the tier's service fetches the block's extent
+ * (CRC-32C + incarnation checked) into a free row, publishes the row map and answers the kernel,
+ * which copies from the row exactly as if the device had put it there. The strict latch stays the
+ * alarm: FINAL + no row + no extent (the store does not hold it either) still fails the step by
+ * name, and so does a launch that rings past the bell's capacity or waits past its bound. The
+ * mirror's path never arms any of this: with NOMIRROR unset every line here is S2's/S3's.
+ *
  * Not here, by design: the scheduler's capacity accounting. The FIT is core/kvstream/tierfit.h and
  * the start line core/kvstream/nvmetier.cpp's nvmetier_fit_report (S4); admission still asks the
  * block manager, and no line of this file decides how many sessions fit. Rows are handed out
@@ -153,6 +165,15 @@ public:
                                   * start-time switch RADIANCE_KV_NVME_READ_POOL (0 / unset = off, the
                                   * sequential path byte for byte); 0 is off; n in [1, 64] is n
                                   * readers. A pure accelerator: it changes no geometry and no byte. */
+        /* S3's row cache ("the doorbell" below). Armed only when BOTH this and NOMIRROR are set; the
+         * engine arms it for every NOMIRROR group (core/kvstream/nvmetier.cpp), so a start's
+         * RADIANCE_KV_NVME_NOMIRROR is the switch a kit sees. A row is then a cache entry, not a
+         * requirement -- the plane keeps `row_reserve` free rows for the next step's build and
+         * misses, and a resolve's miss rings the doorbell. `row_reserve` 0 reads
+         * RADIANCE_KV_NVME_RESERVE (default 16384). A direct caller (a test) that leaves this false
+         * gets S4's plane of requirements, byte for byte. */
+        bool    row_cache = false;
+        int64_t row_reserve = 0;
     };
 
     KVNvmeTier() = default;
@@ -231,7 +252,12 @@ public:
     /* The block-finality map, by block (1 = the block's bytes are final). PINNED HOST MEMORY, for the
      * same reason as row_map(): the resolve kernel reads it on the card, as kv_resolve_rows' optional
      * `final` operand (arch/common/rad_arch.h), so that a block the step never completed -- its bytes
-     * belong to the ring and the pass's mask -- is a cache event, not the strict refusal. */
+     * belong to the ring and the pass's mask -- is a cache event, not the strict refusal.
+     *
+     * S3: the allocation continues past the map with the DOORBELL (bell_bytes(), "the doorbell"
+     * below), at final_map() + align_up(blocks, 64) -- which is where the resolve kernel looks for it
+     * under STRICT. The operand's declared extent stays `blocks` bytes; the kernel only reads that
+     * extent's map. */
     const uint8_t* final_map() const { return final_; }
 
     /* Layer l's row plane: [rows][block_bytes]. Null when the plane is unbound. This is the pointer
@@ -258,8 +284,12 @@ public:
     /* ensure() over the ids a selection named (the ring's contents, slot_block): the fetch driver.
      * With the mirror an absent block is not an error (nothing has been written back for it and the
      * mirror still has its bytes); with NOMIRROR it is (RAD_E_STATE, `absent`): the step must refuse
-     * it. `*missing` counts the ids that have no row when the call returns. */
-    int  ensure_ids(const int32_t* ids, int64_t n, int64_t* fetched = nullptr, int64_t* missing = nullptr);
+     * it. `*missing` counts the ids that have no row when the call returns (under the row cache, a
+     * full plane's ids are deferred there, not failed). `filled` (S3, optional) collects the ids this
+     * call moved bytes for: the engine hands the same list to the group's OTHER ranks, whose planes
+     * are caches of the same selection (a rank's own misses the list does not cover ring its bell). */
+    int  ensure_ids(const int32_t* ids, int64_t n, int64_t* fetched = nullptr, int64_t* missing = nullptr,
+                    std::vector<int32_t>* filled = nullptr);
 
     /* Whether the block's payload was refused (its extent failed the CRC or the read). */
     bool bad(int32_t block) const;
@@ -464,6 +494,68 @@ public:
     std::atomic<int64_t> prefetch_hit{0};      /* prefetched rows a read adopted (promoted) */
     std::atomic<int64_t> prefetch_drop{0};     /* prefetched rows the LRU took without a read */
 
+    /* ================================================== S3: the row cache (NOMIRROR only)
+     *
+     * THE DOORBELL. Under NOMIRROR the resolve kernel can be asked for a block's bytes when the plane
+     * has no row for it and the store does: the kernel appends (block, request) to a pinned host area
+     * -- the DOORBELL, past the finality map in the same allocation, so no new operand is passed --
+     * and polls the entry's answer. This side services it from a thread of its own (core/kvstream/
+     * nvmetier.cpp starts it): the block's extent is read (CRC-32C and the incarnation checked, the
+     * same read path ensure() uses), a FREE row is filled, the row map published, and the row number
+     * answered. The kernel then copies from the row exactly as it copies from a row the device wrote:
+     * the extent was written from that row at the block's completion (S5), so rule A's bytes are the
+     * same ones the mirror would have held.
+     *
+     * WHY A FREE ROW AND NOT A VICTIM: the service runs while the step's launches are in flight, so a
+     * row it takes back could still be named by a launch that read its presence word a moment earlier
+     * (THE GUARD's hazard). The plane therefore keeps a reserve of free rows at every commit
+     * (maintain_reserve(), below): the ones the previous commits lowered, one step old by THE GUARD.
+     * A miss with no free row is answered FAILED and the kernel's strict latch fails the step by name
+     * -- never a rewritten row.
+     *
+     * The layout, shared with libr4d's kv_resolve_kernel (r4d_kv_resolve.hip, "the doorbell"):
+     *
+     *   final_[blocks]                        the finality map (the resolve's `fin` operand)
+     *   align_up(blocks, 64)                  the header: u32 n = the entries this launch wrote
+     *   +64                                   entries[k], 16 B: { i32 block; u32 req; u32 ack; i32 row }
+     *
+     * The kernel writes block, then req = ack + 1 (a release), then raises n; the service finds every
+     * entry with req != ack, answers row (>= 0) or a negative refusal, then ack = req. Streams order
+     * the launches, so one entry has one writer at a time; a stale entry has req == ack and is
+     * skipped, and the scan bound only ever grows (bell_scan_), so a launch that writes a smaller n
+     * after a larger one hurts nothing. */
+    static constexpr int64_t kBellAlign  = 64;    /* the doorbell's offset alignment past the finality map */
+    static constexpr int64_t kBellHeader = 64;    /* u32 n (this launch's entry count), then spare */
+    static constexpr int64_t kBellCap    = 4096;  /* entries; a launch that needs more latches by name */
+    static constexpr int64_t kBellEntry  = 16;
+    /* The doorbell's bytes for an id space (`blocks`), as open() allocates them. 0 off. */
+    static int64_t bell_bytes(int64_t blocks);
+    /* Service every pending entry on the doorbell: read each block's extent into a FREE row, publish
+     * the row map, answer. Returns the entries served. Thread: the service thread; takes mu_. */
+    int64_t bell_service();
+    /* Whether this tier has a doorbell (NOMIRROR + the row cache). */
+    bool bell_armed() const { return bell_n_ != nullptr; }
+    /* The free rows the reserve must leave for the next step's build and misses (0 = the cache off). */
+    int64_t row_reserve() const { return row_reserve_; }
+    /* Lower the least recently used unpinned rows (never the caller's pins) one step ahead -- THE
+     * GUARD's delay -- so `row_reserve` rows are free for the next build and the doorbell. Called by
+     * the per-commit seams (complete_blocks, and the end of the fetch driver under NOMIRROR). */
+    int64_t maintain_reserve();
+    int64_t free_rows() const;
+    /* How many rows a launch may still take from the reserve without lowering anything: the caller's
+     * view for a report. */
+    int64_t cache_target() const { return row_cache_ ? row_reserve_ : 0; }
+
+    /* The service thread's lifetime guard (core/kvstream/nvmetier.cpp's bell registry): nonzero
+     * while a pass may be inside bell_service(). close() deregisters and waits for it. */
+    std::atomic<int> bell_refs{0};
+
+    std::atomic<int64_t> bell_fetches{0};      /* blocks the doorbell fetched into rows */
+    std::atomic<int64_t> bell_refused{0};      /* entries answered FAILED (no row: absent, bad, no room) */
+    std::atomic<int64_t> bell_scans{0};        /* service passes that found a pending entry */
+    std::atomic<int64_t> cache_evictions{0};   /* rows maintain_reserve() lowered to keep the reserve */
+    std::atomic<int64_t> cache_hits{0};        /* ensure() hits on a row the cache kept */
+
     std::string report() const;
 
 private:
@@ -510,11 +602,26 @@ private:
     void    forget_row(int32_t row);
     /* Re-hand the rows parked since the previous call (THE GUARD's delay). Caller holds mu_. */
     void    release_parked();
+    /* S3's row cache: lower unpinned rows until `row_reserve_` rows are free or parked. Caller holds mu_. */
+    int64_t maintain_reserve_locked();
+    /* One doorbell entry's fetch: the block's extent into a FREE row (never a victim: a launch in
+     * flight may name one). RAD_OK with the row published; RAD_E_* otherwise, no row made. Caller
+     * holds mu_. */
+    int     bell_fetch(int32_t block, int32_t* row);
+    /* The doorbell's state, null unless NOMIRROR + the row cache. */
+    uint8_t*  bell_hdr_ = nullptr;    /* align_up(blocks, 64) past final_ */
+    uint32_t* bell_n_ = nullptr;      /* the header's word 0 */
+    int64_t   bell_scan_ = 0;         /* the largest entry count this side has scanned (monotone) */
+    bool      row_cache_ = false;     /* Cfg::row_cache under NOMIRROR */
+    int64_t   row_reserve_ = 0;       /* Cfg::row_reserve (or the default) when the cache is armed */
+    /* maintain_reserve()'s scratch: (stamp, row), reused so a commit does not allocate. */
+    std::vector<std::pair<uint64_t, int32_t>> reserve_cand_;
     /* ensure_ids() on the read pool: reserve the batch's rows in id order, read every extent on the
      * pool, then publish in id order. Leaves the tier in exactly the state the sequential loop would
      * (same rows, same clock, same counters); a failure is reported at the same position in the id
      * order. Used only when pool_ is armed and the batch has more than one id. */
-    int     ensure_ids_pooled(const int32_t* ids, int64_t n, int64_t* fetched, int64_t* missing);
+    int     ensure_ids_pooled(const int32_t* ids, int64_t n, int64_t* fetched, int64_t* missing,
+                              std::vector<int32_t>* filled);
 
     KVNvmeStore store_;
     bool open_ = false;
@@ -575,5 +682,18 @@ private:
     std::atomic<int64_t> pool_batches{0};   /* ensure_ids batches that ran on the pool */
     std::atomic<int64_t> pool_fetched{0};   /* rows the pool's store reads filled */
 };
+
+/* The doorbell service registry's hook (core/kvstream/nvmetier.cpp installs it when a doorbell
+ * tier opens): close() calls it BEFORE anything is torn down, so the service thread's pass on this
+ * tier cannot be in flight; it deregisters the tier and waits for the pass. A plain function pointer
+ * (the slot hook's pattern, kvstream/slotc.h), so core/mem never links core/kvstream: a test binary
+ * that opens a tier without the module keeps it null and has no service thread to wait for. */
+struct KVNvmeBellHooks {
+    void (*detach)(KVNvmeTier*) = nullptr;
+};
+inline KVNvmeBellHooks& kvnvme_bell_hooks() {
+    static KVNvmeBellHooks h;
+    return h;
+}
 
 }  /* namespace rad */

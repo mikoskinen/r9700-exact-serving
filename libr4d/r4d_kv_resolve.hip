@@ -477,6 +477,57 @@ __global__ __launch_bounds__(kKvmThreads) void kv_rewrite_kernel(
     }
 }
 
+/* ================================================================== the NVMe KV tier's doorbell (S3)
+ *
+ * Under STRICT (op kv_resolve_rows, NOMIRROR) the tier's row plane is a CACHE: a selected FINAL block
+ * may have neither a row nor a copy in a mirror, while the store holds its extent (design 1206 §4 S3;
+ * core/mem/kvnvmetier.h, "the doorbell"). A launch that finds such a block rings the tier's bell -- a
+ * pinned host area PAST the finality map, at fin + align_up(blocks, 64), so no extra operand is
+ * declared: an old host that passes `fin` only has no bell there and the launch is today's -- and polls
+ * the entry's answer:
+ *
+ *   header (64 B, at the aligned end of fin)    u32 n   the entries a launch has written
+ *   entry k (16 B, at header + 64)              { i32 block; u32 req; u32 ack; i32 row }
+ *
+ * The kernel writes block, then req = ack + 1 (a system fence between them), raises the header's n and
+ * spins on ack == req. The tier's service thread (core/kvstream/nvmetier.cpp) reads the block's extent
+ * -- CRC-32C and incarnation checked -- into a FREE row, publishes the row map and writes row before
+ * ack; the kernel copies from that row exactly as from a row the device wrote (S5 writes an extent
+ * FROM the row at the block's completion, so rule A's bytes are the same). A refusal (row < 0: no
+ * extent, a refused payload, no free row) or a spin past kKvBellSpinNs keeps the strict refusal:
+ * ctl[13] latches, ctl[14] names the block, and the engine fails the step by name. Streams order the
+ * launches, so an entry has one writer at a time; a launch claims its entries with one shared counter,
+ * one per miss that needs one, in [0, kKvBellCap). */
+constexpr int kKvBellAlign = 64, kKvBellHeader = 64, kKvBellCap = 4096, kKvBellEntry = 16;
+constexpr unsigned long long kKvBellSpinNs = 2000000000ull;   /* 2 s; the service polls at 200 us */
+struct KvBellEnt {
+    volatile int32_t  block;
+    volatile uint32_t req;
+    volatile uint32_t ack;
+    volatile int32_t  row;
+};
+/* Lane 0's request for block `b` in entry `slot`; the row, or -1 when nothing answered. */
+__device__ __forceinline__ int kv_bell_ask(const uint8_t* fin, int blocks, int slot, int b) {
+    if (!fin || slot < 0 || slot >= kKvBellCap) return -1;
+    volatile uint8_t* const hdr = (volatile uint8_t*)(fin + (size_t)(((blocks + kKvBellAlign - 1) / kKvBellAlign) * kKvBellAlign));
+    KvBellEnt* const ent = (KvBellEnt*)(hdr + kKvBellHeader) + slot;
+    const uint32_t req = ent->ack + 1u;
+    ent->block = b;
+    __threadfence_system();                       /* the block id before the request that names it */
+    ent->req = req;
+    /* The scan bound, raised monotonically enough: the host keeps the largest n it has seen, so a
+     * smaller value written after a larger one only loses that entry's early service. */
+    if ((uint32_t)(slot + 1) > *(volatile uint32_t*)hdr) *(volatile uint32_t*)hdr = (uint32_t)(slot + 1);
+    __threadfence_system();
+    /* kv_now() is the kernel's clock (ns on the card; 0 in the host emulator, where the launch has no
+     * card clock -- the iteration bound is the backstop there). */
+    const unsigned long long t0 = kv_now();
+    for (unsigned long long it = 0; ent->ack != req; ++it) {
+        if (kv_now() - t0 > kKvBellSpinNs || it > 4000000ull) return -1;
+    }
+    return ent->row;
+}
+
 /* fn4 kvs_fix (Qwen loop round 54, QUEUE Q105, lever KVX; Fix = true): the passes a call with a miss makes over EVERY ring slot,
  * cut to one -- (1) step 3b's free count also counts the unstamped slots and their largest heat, which step 4b's check pass
  * re-read after step 4: step 4 (kvs_vic on, 4b to follow) only stamps the slots it places, one each (identity or a free slot,
@@ -560,6 +611,7 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
 
     __shared__ int s_epoch, s_lookups, s_nmiss, s_distinct, s_placed, s_overflow, s_claims, s_hits;
     __shared__ int s_free;
+    __shared__ int s_bell;   /* S3: the doorbell entries this launch has claimed (one a rowless miss) */
     /* lever KVM (Pre): the lookup launch's hit count, the lookups summed a row a thread */
     __shared__ int s_hpre, s_lkp;
     /* fn4 kvs_vic: step 4's hand-off to 4b */
@@ -591,6 +643,7 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
         s_placed = 0;
         s_overflow = 0;
         s_free = 0;
+        s_bell = 0;
         /* This call's miss count, cleared here: a call that claims nothing returns before the sweep. */
         ctl[2] = 0;
         /* kvs_fix: step 3b's pass sums 4b's unstamped count and largest heat here */
@@ -1248,11 +1301,12 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
      * null map, so this is today's address.
      *
      * STRICT (declared `strict` 1, the NOMIRROR form): a NEGATIVE `rows` says the mirror is not the
-     * authority. A FINAL block with no row is then not copied from the mirror at all -- there is
-     * none -- but refused: the copy is skipped and ctl[13] latches, so the engine fails the step by
-     * name instead of serving a block whose bytes the store does not hold. (After S6 such a block can
-     * only be one with no row at all: an adopted prefix block, or a row the policy took before the
-     * fetch refilled it.)
+     * authority. A FINAL block with no row is then RUNG on the tier's doorbell (this file's "the NVMe
+     * KV tier's doorbell"): the service thread fetches the block's extent into a free row and the copy
+     * reads it, so the row is a cache entry, not a requirement. A miss the service cannot answer -- no
+     * extent, a refused payload, no free row, or no answer within its bound -- keeps the old refusal:
+     * the copy is skipped and ctl[13] latches (ctl[14] naming the block), so the engine fails the step
+     * by name instead of serving bytes the store does not hold.
      *
      * NOT FINAL (the optional `fin` map, u8 [blocks]): a ROW ALWAYS WINS -- a block the map names a
      * row for is copied from it exactly as today, final or not (the step's own partial tail block is
@@ -1271,15 +1325,29 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
         if (r >= 0 && r < rn) return plane + (size_t)r * bbytes;
         return strict ? nullptr : host + (size_t)b * bbytes;
     };
+    /* S3: STRICT and no row -- ring the tier's doorbell for a FINAL block (lane 0 asks, the warp
+     * takes the answer) and use the row the service filled; -1 keeps the strict refusal. */
+    auto kv_bell_row = [&](int b) -> int {
+        int row = -1;
+        if (lane == 0) {
+            const int slot = atomicAdd(&s_bell, 1);
+            row = kv_bell_ask(fin, blocks, slot, b);
+        }
+        return __shfl(row, 0, 32);
+    };
     if (bbytes >= 16 && bbytes % 16 == 0) {
         const int vec = bbytes / 16;
         for (int k = tid >> 5; k < placed; k += kThreads / 32) {
             const int b = miss_block[k];
-            const uint8_t* const s8 = kv_src(b);
+            const uint8_t* s8 = kv_src(b);
             if (!s8) {                       /* STRICT and no row */
                 if (kv_not_final(b)) continue;   /* NOT FINAL: the ring's bytes, no copy, no latch */
-                if (lane == 0) ctl[13] = 1;      /* FINAL: the strict refusal */
-                continue;
+                const int row = kv_bell_row(b);  /* S3: the service fetches the extent into a row */
+                if (row < 0) {                   /* no extent / refused / no room / no answer */
+                    if (lane == 0) { ctl[13] = 1; ctl[14] = b; }   /* FINAL: the strict refusal */
+                    continue;
+                }
+                s8 = plane + (size_t)row * bbytes;
             }
             const kv_v16* __restrict__ const src = (const kv_v16*)s8;
             kv_v16* __restrict__ const dst = (kv_v16*)cache + (size_t)miss_slot[k] * vec;
@@ -1300,8 +1368,12 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
             const uint8_t* src = kv_src(b);
             if (!src) {                      /* STRICT and no row */
                 if (kv_not_final(b)) continue;   /* NOT FINAL: the ring's bytes, no copy, no latch */
-                if (lane == 0) ctl[13] = 1;      /* FINAL: the strict refusal */
-                continue;
+                const int row = kv_bell_row(b);  /* S3: the service fetches the extent into a row */
+                if (row < 0) {                   /* no extent / refused / no room / no answer */
+                    if (lane == 0) { ctl[13] = 1; ctl[14] = b; }   /* FINAL: the strict refusal */
+                    continue;
+                }
+                src = plane + (size_t)row * bbytes;
             }
             uint8_t* const dst = cache + (size_t)miss_slot[k] * bbytes;
             for (int i = lane; i < bbytes; i += 32) dst[i] = src[i];
