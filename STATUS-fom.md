@@ -96,7 +96,7 @@ copy); with WRITE_AT_COMPLETION (the kit's form) the extent is resident and that
    misses past that ring its own doorbell.
 5. M1 vs M2 A/B -- NOT in this stage: M1 (the 2 s spin) is the only form; the gate's `0 latched
    steps` decides whether M2 is needed.
-6. S3 gate measurements -- the counters exist (`beli_fetches`/`refused`/`retried`/`scans`,
+6. S3 gate measurements -- the counters exist (`bell_fetches`/`refused`/`retried`/`scans`,
    `cache_evictions`, `lower_kept`, `free_rows`) and the cache line prints under NOMIRROR; the gate
    itself is the next lane's (gpu01 has another owner).
 7. libref/emulator bell -- NOT built: libref keeps S6's strict semantics (a FINAL block with no row
@@ -114,10 +114,14 @@ copy); with WRITE_AT_COMPLETION (the kit's form) the extent is resident and that
 
 * `bld-fom` (clean, touch-all): `bin/radiance` (**36fea011** stripped, / 07b5cdbc unstripped),
   `radiance_home/kernels/libref.so` **a939479e** (== the s5fin libref, unchanged by S3),
-  `radiance_home/kernels/libr4d.so` **b3bc0739** (the mainline tree; the kit's LIBF is the qwen
-  tree's build), all eleven suite binaries (incl. the new `tests/kvnvmes3_test`).
-* `bld-foml` (the kit's qwen-port libr4d, resumed after the crash): see the line below when it lands.
-* The changed kernel `libr4d/r4d_kv_resolve.hip` compiles (the build's [258] object line).
+  `radiance_home/kernels/libr4d.so` (the mainline tree, rebuilt -- not the kit's LIBF, which is
+  the qwen tree's build), all eleven suite binaries (incl. the new `tests/kvnvmes3_test`).
+* The changed kernel `libr4d/r4d_kv_resolve.hip` compiles (the build's [258] object line); the
+  mainline `libr4d.so`'s link was still waiting on two unrelated DeepSeek kernel objects
+  (`r4d_ds41_ggml*`, `r4d_gemm_iqr`) at the lane's stop -- not a binary this lane ships.
+* `bld-foml` (the kit's qwen-port libr4d, resumed after the crash): its remaining DeepSeek kernel
+  (`r4d_ds41_wmk.hip`) compile was still in flight at the stop; no `libr4d.so` yet. The gate's LIBF
+  must be built from that tree after the four port deltas (below).
 
 ### Suites (host, ctest `-R`, ROCR_VISIBLE_DEVICES=99, `-perf_`)
 
@@ -167,8 +171,10 @@ blocked.
 head-mate pair dedup of the design is not built), so the node needs `n_ranks x KVNVME_GIB` of
 /data free: cell 1 = 4 x 32 GiB = 128 GiB, cell 2 = 4 x 64 GiB = 256 GiB. Check `df -h /data` on
 gpu01 first; if short, run cell 2 with a GIB that fits (32 GiB = 4.8M tokens a rank still covers the
-AgentX load). The reserve is `RADIANCE_KV_NVME_RESERVE` (default 16384); a gate that latches with a
-doorbell refusal (no free row) should raise it (e.g. 32768), priced as rows x 22528 B a rank.
+AgentX load). The reserve is `RADIANCE_KV_NVME_RESERVE` (default 16384); a gate that stops on a
+doorbell refusal with no free row -- or on `block(s) this step writes have no row` at a build, i.e. the
+commit's driver consumed the pool the next build needs -- should raise it (e.g. 32768; the reserve is
+capped at rows/2), priced as rows x 22528 B a rank.
 
 ### Open items (after this resume)
 

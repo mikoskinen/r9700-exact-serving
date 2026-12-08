@@ -345,11 +345,11 @@ the fit line states the row pricing (plan's blocks = admitted tokens / block_siz
 ring + one row a sequence + RESERVE).
 
 WHAT COMPILES: bld-fom clean (image radiance-ds41-build:main-e736c019): `bin/radiance` **36fea011**
-(stripped; 07b5cdbc unstripped), `libref.so` **a939479e** (== s5fin), mainline `libr4d.so`
-**b3bc0739**, all eleven suite binaries incl. the new `tests/kvnvmes3_test`. The changed kernel
-`libr4d/r4d_kv_resolve.hip` compiled ([258]). NOT built here: the kit's qwen-port libr4d (bld-foml was
-resumed; its remaining DeepSeek kernel objects are long) -- the gate must rebuild it after the four
-port deltas below.
+(stripped; 07b5cdbc unstripped), `libref.so` **a939479e** (== s5fin), all eleven suite binaries
+incl. the new `tests/kvnvmes3_test`. The changed kernel `libr4d/r4d_kv_resolve.hip` compiled ([258]);
+the mainline `libr4d.so`'s link still waited on two unrelated DeepSeek kernel objects at the stop (not
+shipped by this lane). NOT built: the kit's qwen-port libr4d (bld-foml resumed; its last DeepSeek
+kernel compile was in flight) -- the gate must rebuild it after the four port deltas below.
 
 SUITES (host, ctest, `ROCR_VISIBLE_DEVICES=99`, `-perf_`): ALL TEN TIER/KV SUITES PASS --
 kvnvme 18,057 checks / 9 cases, kvnvmetier 1,245/5, **kvnvmes3 (new) 135/7**, kvnvmes4 177/4,
@@ -372,7 +372,9 @@ the s5fin band (COLDGATE ~644 s / COLDSERVED ~246 s; mb c1 ~53/c8 ~325/c16 ~494/
 ~16.5k/64k ~15.2k/1M ~2.5k tok/s), and **AgentX c32 COMPLETES: no `blocks this step writes have no
 row`, no `strict resolve refused`, no `HISTORY block`, doorbell fetched > 0 / refused 0, 0 latched
 steps**. Cell 2 s3-nm64ax = the same. PRECONDITION: the store is PER RANK, so /data needs 4 x GIB
-(cell 1 128 GiB, cell 2 256 GiB) -- check `df /data`; 32 GiB also covers the AgentX load.
+(cell 1 128 GiB, cell 2 256 GiB) -- check `df /data`; 32 GiB also covers the AgentX load. A cell
+that stops on a doorbell refusal with no free row, or on `block(s) this step writes have no row` at a
+build, raises `RADIANCE_KV_NVME_RESERVE` (default 16384, capped at rows/2; e.g. 32768).
 
 OPEN: the qwen-port libr4d needs the four kernel deltas (header refused word + kv_bell_refuse, the
 acquire fence after the ack, the 16-B static_assert, the comment) -- its current dirty hunk writes
