@@ -319,3 +319,63 @@ grep -E 'SMOKE rc|IDENTITY|loadid32|THE 1M CELL|mb:|cold |AgentX harness|END CB'
 # the sized-plane probes: runs/g9b-nm32ax.out (the wall at 786,432 rows), runs/g9c-nm32ax.out (the cap cannot start)
 ```
 gpu01 must stay container-free between runs; gpu02/gpu03 are production (never touch).
+
+## S3 LANE (branch `build1206nvme/fom`, worktree `wt/wt/fom`) -- 08.12., after the crash resume
+The S3 fetch-on-miss work that the crashed Claude Code process left half-written is preserved and
+continued. Full detail: `STATUS-fom.md` in this worktree. gpu01 was NOT touched in this stage (it has
+another owner); gpu02/gpu03 untouched.
+
+COMMITS: **8e77d1aa** WIP (the dead agent's 9 files + `tests/kvnvmes3_test.cpp` + STATUS-fom.md,
+verbatim, +601/-33 off d09cbff7); **8a947a52** the resume fixes; a1dc03e1 the fom STATUS.
+
+WHAT IS IMPLEMENTED (S3: rows are a cache, a FINAL miss fetches from the store, the latch is only
+the alarm): the row cache (`Cfg::row_cache`/`row_reserve`, NOMIRROR only; `RADIANCE_KV_NVME_RESERVE`
+default 16384, capped at rows/2), the free-row reserve kept at every commit with THE GUARD's one-step
+parking (`maintain_reserve`, `lower_row` -- which KEEPS its row when the store refuses the only-copy
+write-back), the doorbell in the finality map's pinned allocation (header {u32 n, i32 refused} then
+4096 x 16 B entries {block, req, ack, row}), the per-process service thread (`bell_service`: FREE
+rows only, drain before the lock, a claimed-but-unpublished extent stays PENDING, capacity sweep every
+16th pass), the fetch driver's NOMIRROR deferral (a full plane counts `missing`, never fails the
+step), the per-rank store files (`.r<rank>`) with every rank's completion writing its own extents and
+rank 0's filled list fanning out to the peers, and the stage's host fetch for rowless FINAL blocks.
+Fixes from the audit: the refused block is named in the bell header, NOT ctl[14] (kvs_flat's claim
+counter) -- `rad_kv_nvme_refused_block`; acquire fences on both sides; `static_assert` on the 16-B
+entry; the bell registry is leaked so a tier closing at process exit cannot use a destroyed registry;
+the fit line states the row pricing (plan's blocks = admitted tokens / block_size; the cache needs
+ring + one row a sequence + RESERVE).
+
+WHAT COMPILES: bld-fom clean (image radiance-ds41-build:main-e736c019): `bin/radiance` **36fea011**
+(stripped; 07b5cdbc unstripped), `libref.so` **a939479e** (== s5fin), mainline `libr4d.so`
+**b3bc0739**, all eleven suite binaries incl. the new `tests/kvnvmes3_test`. The changed kernel
+`libr4d/r4d_kv_resolve.hip` compiled ([258]). NOT built here: the kit's qwen-port libr4d (bld-foml was
+resumed; its remaining DeepSeek kernel objects are long) -- the gate must rebuild it after the four
+port deltas below.
+
+SUITES (host, ctest, `ROCR_VISIBLE_DEVICES=99`, `-perf_`): ALL TEN TIER/KV SUITES PASS --
+kvnvme 18,057 checks / 9 cases, kvnvmetier 1,245/5, **kvnvmes3 (new) 135/7**, kvnvmes4 177/4,
+kvnvmes5 531/13, kvnvmehot 195/5, kvnvmpool 137/5, kvnvmegroup 89/4, kvcst 134/5, kvx_pieces 14,005
+checks / 2,000 cases. ref_test: 330 cases ok, 8 KNOWN drift failures unchanged (op_vocabulary 274 vs
+282, rope_rows, 6 sweep-geometry); both `kv_resolve_rows` cases ok (incl. final+no-row refusal).
+
+THE GATE (not run: gpu01 has another owner) -- install then run:
+```
+K=/home/mikoskinen/gpu/ds41/tp8/dev1130/next/qwen-base-q4g1kvc3
+cp /home/mikoskinen/gpu/build-1206-nvme/scratch/fom-out/radiance-fom $K/lib/radiance-fom
+cp <bld-foml>/radiance_home/kernels/libr4d.so $K/lib/libr4d-fom.so
+cd $K
+COREF_OVR=$K/lib/radiance-fom COREMD5_OVR=36fea011 \
+LIBF_OVR=$K/lib/libr4d-fom.so LIBMD5_OVR=<md5> bash gatec-s3.sh
+```
+(SOF/X3F/LIBREF stay s5fin; libref is the same binary.) MUST SHOW: cell 1 s3-nm32ax (NOMIRROR 32 GiB,
+rows 270,336, AgentX c32) = SMOKE 7/7 rc 0, identities + rule B identical, loadid32 20/20, cold/mb in
+the s5fin band (COLDGATE ~644 s / COLDSERVED ~246 s; mb c1 ~53/c8 ~325/c16 ~494/c32 ~758; cold 16k
+~16.5k/64k ~15.2k/1M ~2.5k tok/s), and **AgentX c32 COMPLETES: no `blocks this step writes have no
+row`, no `strict resolve refused`, no `HISTORY block`, doorbell fetched > 0 / refused 0, 0 latched
+steps**. Cell 2 s3-nm64ax = the same. PRECONDITION: the store is PER RANK, so /data needs 4 x GIB
+(cell 1 128 GiB, cell 2 256 GiB) -- check `df /data`; 32 GiB also covers the AgentX load.
+
+OPEN: the qwen-port libr4d needs the four kernel deltas (header refused word + kv_bell_refuse, the
+acquire fence after the ack, the 16-B static_assert, the comment) -- its current dirty hunk writes
+ctl[14] (the engine's fallback names the block; the claim-counter landmine stays). Head-mate store
+dedup (design "a pair writes once") not built -> the 2x disk. libref has no bell model. M1/M2 A/B,
+the row sizing R, and the gate measurements are the next stage's.
