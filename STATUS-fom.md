@@ -368,3 +368,93 @@ so the lever itself is not implicated by inspection. The s5fin core passed this 
 **Next lever (named)**: `write_partials` under NOMIRROR -- the tail's source must exist at the commit, and
 a tail the engine did not row must fail earlier naming the block, never be turned into `RAD_E_STATE`
 ("called in the wrong phase") at the store seam.
+
+## The tail-write step 4397 stop: fixed (08.12., core bc0c4534) -- and the S3-P gate re-run
+
+### What the stop was, from the code and the run's counters
+
+The message's premise was false: the tail's source was never missing. `write_partials` returns its
+`bad_n > 0` line only after `store_block(force)` returned RAD_OK, and every other return of
+`store_block` is an error code (no row / no payload / a refused claim). So the write WAS queued with
+the tail's row as its source; the run's counters confirm it landed: `bad 0, absent 0, io_fail 0`
+(a driver refusal would have counted io_fail in whoever applied it; a stale completion would have
+left the block with no extent, which the next fetch would have named). The refusal was the SETTLE
+CHECK: `store_.resident()` false after `flush()` + `drain()`.
+
+`KVNvmeStore::done()` (`core/mem/kvnvme.cpp:257`) swapped the completion log under one lock and
+applied it under a SECOND (`got.swap(done_)` ... release ... re-lock ... apply). Between them a
+completion is out of the log but not in the index, so another caller's `done()` sees an empty log,
+returns, and reads the index as `writing` (state 1) for a write that had landed. The doorbell
+SERVICE THREAD is exactly such a caller: `bell_service()` runs `drain()` on every bell pass
+(`core/mem/kvnvmetier.cpp:1718`), and the served cold's first decode commits after the 1M cold are
+where it is busiest (5,675 fetches / 1,053 scans on the fourth rank at the stop). The tier's settle
+checks (`complete_blocks`, `write_partials`) read the index right after `drain()`, so the race turned
+a landed tail write into "a selection of one has no source" -- and would have done the same to a
+completed block's write.
+
+Fix: the swap and the apply are ONE critical section, so "the index is current when done() returns"
+holds for every caller. No data-path change: same rows, same gather, same CRC/incarnation
+invariants, rule A/B untouched. Also: `write_partials`' refusal now names the block, and the tier
+report carries the store's own counts (`nvme kv tier store: N write(s) (0 failed, 0 stale), 0
+eviction(s), 0 read(s) absent, 0 CRC refused`), so this seam is visible in every later run.
+
+Suites (FRESH build dir `bld-fomw`, never `bld-l-qnvme`; `cmake`+`ninja -j 12`): **10/10 green** --
+kvnvme 24,209 / kvnvmetier 1,245 / kvnvmes3 225 / kvnvmes4 177 / kvnvmes5 531 / kvnvmehot 195 /
+kvnvmpool 1,680 / kvnvmegroup (rc 0) / kvcst 134 / kvx_pieces 2,000 cases / 14,005 checks, 0 FAIL.
+
+### The gate re-run (cell 1 `s3pw-nm32ax`, NOMIRROR 32 GiB, default rows 270,336)
+
+Binaries: core **bc0c4534** (`bld-fomw/bin/radiance`, stripped into the kit as `lib/radiance-fom`),
+libr4d-fom **073338e3** unchanged. Script `gatec-s3pw.sh` = `gatec-s3p.sh` with the new core md5 and
+run names; `CELLS=1`.
+
+| gate | result |
+|---|---|
+| SMOKE | rc 0, 7/7 phases |
+| identity rule A + batched | IDENTICAL: id-a1 20 / id-c8 20 / long-a1 10 / long-c8 10 |
+| rule B (a1 vs c8) | IDENTICAL 20 / 10 |
+| loadid32 | 20/20 IDENTICAL |
+| 1M cell | COLDGATE **615.221 s** / **COLDSERVED 296.201 s** (decode 61.07 / 58.59 tok/s) -- **the served cold COMPLETES** (the 08.12 stop was step 4397); gate text = served, first differing char -1; c1 re-serve ttft **7.357 s with 1,038,336 tokens cached**; c4 True; ends at 637 |
+| stage line after the colds | `window shut, 109,619 row(s) re-adopted, 0 returned in-pass` |
+| cache / store | reserve 16,384 rows; lowered 298,314 (rank 0) / 319,548; doorbell 614 / 21,681 fetched (0 refused); store 1,892,842 write(s), **0 failed, 0 stale**, 0 evictions |
+| mb | 4/4 phases |
+| cold 16k / 64k / 1M | 13,895.4 tok/s (1.143 s) / 11,942.1 tok/s (5.299 s) / ttft 454.088 s |
+| row wall / strict / HISTORY / partial | **0** of each |
+| AgentX c32 | **STOPPED at 30 min**: `kv group 1: rank 0: 719 block(s) this step writes have no row in the NVMe tier's plane (out of memory)` -> `build_groups -> out of memory` |
+| END CB | rc 6 (VIRHE: AGENTX FAIL FAST + harness exit 9, no summary) |
+
+The tail-write seam is gone: the 1M cell (cold + served) passes end to end for the first time, and the
+store line shows 0 failed / 0 stale / 0 absent writes across the whole run.
+
+### The AgentX c32 stop: (b) a free-pool / return-ordering gap, not a capacity shortfall
+
+Numbers from the saved container log (`/data/q4g1kvc3-s3pw-nm32ax-container.log`, 1,668,865 lines):
+
+* the plane is 270,336 rows; the cell serves 32 sequences whose contexts reach **161,792 tokens**
+  (`ctx=157,696` + a 4,096-token chunk = **40,448 blocks** for one sequence), so the live set is far
+  larger than the plane BY DESIGN: rows are a cache. It behaved as one -- **173,682 blocks served
+  from the store**, 5,225 full-plane fetches deferred as cache events, **0 refused, 0 bad, 0 absent,
+  0 failed/stale writes**. More rows would not have prevented this stop.
+* the build's write rows are a HARD requirement (S6: the device writes each block's row in the pass),
+  and `reserve_rows` needs FREE rows at every build. At the stop it wanted **719-1,024** rows and
+  `free_rows_` was empty, while the previous pass had **16,176 rows parked** (the S3-P re-adoption set,
+  re-adopted 11,056 -> 12,080 -> ... -> 16,176 over the last six prefill steps).
+* the parked pool is deliberately unavailable to the build: it is re-adopted inside the staged pass
+  (`stage_open`, AFTER the build) or released at the NEXT commit (`release_parked`) -- THE GUARD's
+  one-commit delay. So the build's headroom is `reserve - parked carry`: with reserve 16,384, carry
+  16,176 and a write set of 1,024 the headroom is **208 rows** -- the arithmetic of the stop.
+
+So the lever's parking (which is what makes the 1M cold read nothing extra) competes for the same
+16,384-row pool with the build's write set, and the pool is one staged set too small.
+
+### The fix: `KVNVME_RESERVE`, plumbed and sized to the measured staged set
+
+Kit copy `run-base-q4g1kvc3aFW.sh` (= `run-base-q4g1kvc3aF.sh` + the one-line `KVNVME_RESERVE`
+plumbing the STATUS's sizing note asked for + `AXONLY=1`, which skips the cells that already passed:
+no baseline re-runs). The re-run uses **KVNVME_RESERVE=65536** (24 % of the plane; the reserve costs no
+RAM -- the plane is allocated whole -- it only partitions it): 65,536 - 40,448 (largest staged set) -
+2,048 (largest chunk write set) leaves ~23,000 rows of headroom at every build, and the pass still
+re-adopts its whole carry (no in-pass returns). Rows stay at the cell's 270,336 (the measurement says
+the plan's cache is not the bind). gpu01: AX-only `s3pw-ax` cell, same core and libr4d.
+
+**Result**: to be filled by the `s3pw-ax` run (same commit).

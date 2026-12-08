@@ -255,17 +255,21 @@ void KVNvmeStore::run() {
 }
 
 std::vector<KVNvmeStore::Done> KVNvmeStore::done() {
-    std::vector<Completion> got;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        got.swap(done_);
-    }
+    /* THE SWAP AND THE APPLY ARE ONE CRITICAL SECTION. As two, a completion could be out of `done_`
+     * but not yet applied while another thread's done() ran: that caller saw an empty log, returned,
+     * and read the index as `writing` (state 1) for a write that had landed -- `resident()` false.
+     * The tier's settle checks read the index right after drain(), so a concurrent drain (the
+     * doorbell service thread runs its own drain() on every bell pass) turned a successful tail
+     * write into "a partial block could not be written ... has no source" (the 08.12 S3-P gate,
+     * step 4397, with writes/bad/absent/io_fail all consistent with a write that had in fact
+     * succeeded). Callers may read the index as soon as done() returns; that promise is only true
+     * when the apply cannot lag the swap. The writer thread needs this lock only to push a
+     * completion, and the apply is a handful of stores each, so holding it across the loop costs
+     * microseconds, never a wait it could hang on. */
     std::vector<Done> out;
-    out.reserve(got.size());
-    if (got.empty()) return out;
-
     std::lock_guard<std::mutex> lk(mu_);
-    for (const Completion& c : got) {
+    out.reserve(done_.size());
+    for (const Completion& c : done_) {
         out.push_back(Done{c.tag, c.ext, c.ok});
         if (c.ext < 0 || c.ext >= extents_) continue;
         Ext& e = ext_[(size_t)c.ext];
@@ -297,6 +301,7 @@ std::vector<KVNvmeStore::Done> KVNvmeStore::done() {
         if (c.ok) stale_write.fetch_add(1, std::memory_order_relaxed);
         else write_fail.fetch_add(1, std::memory_order_relaxed);
     }
+    done_.clear();
     return out;
 }
 

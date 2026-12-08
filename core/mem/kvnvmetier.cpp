@@ -905,9 +905,15 @@ int KVNvmeTier::write_partials(const int32_t* blocks, int64_t n, int64_t* writte
     partials.fetch_add(ok_n);
     if (written) *written = ok_n;
     if (bad_n > 0) {
+        /* Name the block (a tail of one of this step's sequences): the row it was gathered from is
+         * the only source under NOMIRROR, so a real failure here is either "no row" (the engine did
+         * not reserve one -- a bug to fix at the build) or "the store did not publish the extent". */
+        int32_t first_bad = -1;
+        for (int32_t b : todo)
+            if (b >= 0 && (int64_t)b < blocks_ && !store_.resident((uint64_t)b)) { first_bad = b; break; }
         RAD_ERR("nvme kv tier: %lld partial block(s) (a sequence's tail) could not be written to the "
-                "store: under NOMIRROR a selection of one has no source",
-                (long long)bad_n);
+                "store (first block %d): under NOMIRROR a selection of one has no source",
+                (long long)bad_n, first_bad);
         return RAD_E_STATE;
     }
     return RAD_OK;
@@ -1929,6 +1935,17 @@ std::string KVNvmeTier::report() const {
                       stage_pass_.load() ? "open" : "shut",
                       (long long)stage_readopts.load(), (long long)stage_returns.load(),
                       (long long)stage_kept.load());
+        out += b;
+        /* The store's own verdict on those writes: a completion whose claim moved (`stale`), a
+         * driver refusal (`failed`) and the extents the ring had to take back. A settle check that
+         * says "not written" while this line says `stale 0, failed 0` is the store's publication,
+         * not the write (the 08.12 step-4397 seam). */
+        std::snprintf(b, sizeof(b),
+                      "\nnvme kv tier store: %lld write(s) (%lld failed, %lld stale), %lld eviction(s), "
+                      "%lld read(s) absent, %lld CRC refused",
+                      (long long)store_.writes.load(), (long long)store_.write_fail.load(),
+                      (long long)store_.stale_write.load(), (long long)store_.evicted.load(),
+                      (long long)store_.read_absent.load(), (long long)store_.crc_fail.load());
         out += b;
     }
     if (hot_on_) {
