@@ -10353,9 +10353,10 @@ struct KVF {
  * NOMIRROR the strict resolve refuses a selected block only when it is FINAL and has no row. A block
  * the step never completed has no final bytes -- its bytes belong to the ring and the pass's mask --
  * so it is a cache event, exactly as the tier's ensure() answers it: the copy is skipped and nothing
- * latches. The controls pin the two sides of the rule: final 1 with no row is the refusal, and so is
- * a launch that passes no finality map at all (today's call, byte for byte); final 1 with a row
- * copies the ROW's bytes, not the mirror's. */
+ * latches. A row ALWAYS wins: a block the map names a row for is copied from it as today, final or
+ * not (the step's own tail block is written into its row every step). The controls pin every side:
+ * final 1 with no row is the refusal, and so is a launch that passes no finality map at all (today's
+ * call, byte for byte); final 1 and final 0 with a row both copy the ROW's bytes, not the mirror's. */
 TEST(kv_resolve_rows_skips_a_non_final_block_and_refuses_a_final_one) {
     /* Block 6 is the one selected block, it is a miss, and no row names it. */
     auto setup = [](KVF& f) {
@@ -10400,6 +10401,17 @@ TEST(kv_resolve_rows_skips_a_non_final_block_and_refuses_a_final_one) {
     REQUIRE_EQ(d.call_rows(/*strict=*/1, /*with_final=*/true), RAD_OK);
     CHECK_EQ(d.ctl.iat(13), 0);
     CHECK_SLOT_HOLDS(d, 0, 5);
+
+    /* E: NOT FINAL with a row -- A ROW ALWAYS WINS: the block is copied from its row exactly as today
+     * (the step's own tail block is stored into its row every step, and its bytes are the freshest
+     * there), so the ring holds block 5's bytes and nothing latches. */
+    KVF e(1, 8, 4, 1, 8);
+    setup(e);
+    e.fin.n({ 0, 0, 0, 0, 0, 0, 0, 0 });
+    e.put_row(2, 6, /*from=*/5);
+    REQUIRE_EQ(e.call_rows(/*strict=*/1, /*with_final=*/true), RAD_OK);
+    CHECK_EQ(e.ctl.iat(13), 0);
+    CHECK_SLOT_HOLDS(e, 0, 5);
 }
 
 /* The tier's form (design 1206 S2, op kv_resolve_rows) is the same launch, rule A at the seam: the

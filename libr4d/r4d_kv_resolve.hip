@@ -1248,18 +1248,19 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
      * null map, so this is today's address.
      *
      * STRICT (declared `strict` 1, the NOMIRROR form): a NEGATIVE `rows` says the mirror is not the
-     * authority. A block with no row is then not copied from the mirror at all -- there is none --
-     * but refused: the copy is skipped and ctl[13] latches, so the engine fails the step by name
-     * instead of serving a block whose bytes the store does not hold. (After S6 such a block can
+     * authority. A FINAL block with no row is then not copied from the mirror at all -- there is
+     * none -- but refused: the copy is skipped and ctl[13] latches, so the engine fails the step by
+     * name instead of serving a block whose bytes the store does not hold. (After S6 such a block can
      * only be one with no row at all: an adopted prefix block, or a row the policy took before the
      * fetch refilled it.)
      *
-     * NOT FINAL (the optional `fin` map, u8 [blocks]): a placed block whose bytes are not final is
-     * one this step never completed -- its bytes belong to the ring and the pass's mask, exactly as
-     * the tier's ensure() answers such a block (a cache event). The copy is skipped and nothing
-     * latches, so the ring keeps the pass's own bytes; only a FINAL block with no row is the strict
-     * refusal above. Without `fin` (an older host, or the mirror) the launch is today's, byte for
-     * byte. */
+     * NOT FINAL (the optional `fin` map, u8 [blocks]): a ROW ALWAYS WINS -- a block the map names a
+     * row for is copied from it exactly as today, final or not (the step's own partial tail block is
+     * reserved and stored into its row every step, and its bytes are the freshest there). Finality
+     * decides ONLY a block with NO row under STRICT: NOT FINAL -> the block this step never
+     * completed, its bytes belong to the ring and the pass's mask (the tier's ensure() answers a
+     * cache event), so the copy is skipped and nothing latches; FINAL -> the strict refusal. Without
+     * `fin` (an older host, or the mirror) the launch is today's, byte for byte. */
     const int  rn = rows < 0 ? -rows : rows;
     const bool strict = rows < 0;
     /* One branch a placed block; reads one host byte (the tier's pinned map). */
@@ -1274,10 +1275,10 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
         const int vec = bbytes / 16;
         for (int k = tid >> 5; k < placed; k += kThreads / 32) {
             const int b = miss_block[k];
-            if (kv_not_final(b)) continue;   /* NOT FINAL: the ring's own bytes, no copy, no latch */
             const uint8_t* const s8 = kv_src(b);
-            if (!s8) {                       /* STRICT: a FINAL block with no row and no mirror */
-                if (lane == 0) ctl[13] = 1;
+            if (!s8) {                       /* STRICT and no row */
+                if (kv_not_final(b)) continue;   /* NOT FINAL: the ring's bytes, no copy, no latch */
+                if (lane == 0) ctl[13] = 1;      /* FINAL: the strict refusal */
                 continue;
             }
             const kv_v16* __restrict__ const src = (const kv_v16*)s8;
@@ -1296,10 +1297,10 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
     } else {
         for (int k = tid >> 5; k < placed; k += kThreads / 32) {
             const int b = miss_block[k];
-            if (kv_not_final(b)) continue;   /* NOT FINAL: the ring's own bytes, no copy, no latch */
             const uint8_t* src = kv_src(b);
-            if (!src) {                      /* STRICT: a FINAL block with no row and no mirror */
-                if (lane == 0) ctl[13] = 1;
+            if (!src) {                      /* STRICT and no row */
+                if (kv_not_final(b)) continue;   /* NOT FINAL: the ring's bytes, no copy, no latch */
+                if (lane == 0) ctl[13] = 1;      /* FINAL: the strict refusal */
                 continue;
             }
             uint8_t* const dst = cache + (size_t)miss_slot[k] * bbytes;

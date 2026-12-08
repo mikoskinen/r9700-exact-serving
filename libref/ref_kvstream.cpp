@@ -122,8 +122,9 @@ int64_t row_bytes(const RadTensor* t, int64_t* dense) {
  * this layer's rows ([rows][block_bytes]); a launch without them passes null and copies from the host
  * mirror, which is what a block's row holds anyway (the tier fills a row from the store's CRC-checked
  * extent or from the mirror itself). `fin` is the tier's optional u8 [blocks] finality map (1 = the
- * block's bytes are final): under strict a placed block that is not final is a cache event, not the
- * refusal. One index, no other difference: the epoch, the claims, the canonical miss order, the
+ * block's bytes are final): under strict, of a placed block with NO row, a final one is the refusal
+ * and a not-final one is a cache event; a row always wins. One index, no other difference: the
+ * epoch, the claims, the canonical miss order, the
  * CLOCK, the maps, the counters and the rewritten selection are shared. */
 static int ref_kv_resolve_impl(const RadArgs* a, const int32_t* rowmap, const uint8_t* plane,
                                int64_t rows, int want, bool strict = false,
@@ -282,18 +283,22 @@ static int ref_kv_resolve_impl(const RadArgs* a, const int32_t* rowmap, const ui
     uint8_t* const pb = (uint8_t*)pool->data;
     for (int64_t k = 0; k < placed; ++k) {
         const int32_t b = miss[(size_t)k];
-        /* NOT FINAL (the tier's optional finality map, the kernel's `final`): a placed block whose
-         * bytes are not final is one the step never completed -- its bytes belong to the ring and the
-         * pass's mask, so this is a cache event, exactly as the tier's ensure() answers it: no copy,
-         * no refusal. Only a FINAL block with no row is refused below. */
-        if (strict && fin && fin[b] == 0) continue;
         const int32_t r = rowmap ? rowmap[b] : -1;
-        /* STRICT (the NOMIRROR form): there is no mirror to fall back on, so a block with no row is
-         * refused -- the kernel latches ctl[13] and copies nothing; the reference returns the state
-         * error the emulator compares against. */
-        if (strict && !(r >= 0 && (int64_t)r < rows)) return RAD_E_STATE;
-        const uint8_t* const src = (r >= 0 && (int64_t)r < rows) ? plane + (int64_t)r * bbytes
-                                                                 : hb + (int64_t)b * bbytes;
+        const bool has_row = r >= 0 && (int64_t)r < rows;
+        /* STRICT (the NOMIRROR form): there is no mirror to fall back on. A FINAL block with no row
+         * is refused -- the kernel latches ctl[13] and copies nothing; the reference returns the
+         * state error the emulator compares against. A NOT-FINAL block with no row (the tier's
+         * optional finality map, the kernel's `final`) is one the step never completed: its bytes
+         * belong to the ring and the pass's mask, a cache event exactly as the tier's ensure()
+         * answers it -- no copy, no refusal. A ROW ALWAYS WINS: a block the map names a row for is
+         * copied from it as today, final or not (the step's own tail block is stored into its row
+         * every step). */
+        if (strict && !has_row) {
+            if (fin && fin[b] == 0) continue;
+            return RAD_E_STATE;
+        }
+        const uint8_t* const src = has_row ? plane + (int64_t)r * bbytes
+                                           : hb + (int64_t)b * bbytes;
         std::memcpy(pb + (int64_t)R[b] * bbytes, src, (size_t)bbytes);
     }
 
