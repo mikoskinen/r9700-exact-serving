@@ -519,6 +519,13 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
                      * `rowmap` is the tier's own pinned array, so the re-read sees it. A block the
                      * store cannot serve is still the alarm below. */
                     const int32_t miss_blk = (int32_t)blk;
+                    /* THE BUILD'S FLOOR (08.12., the AgentX c32 stop at every reserve size): a piece
+                     * may not fetch the tier's floor's rows -- the next build's write rows. Stopping
+                     * here lands the piece; its rows come back (stage_return) and the walk resumes
+                     * with a fresh budget, so the pass never drains the pool below the floor. Only a
+                     * pass that CAN piece stops: a riding pass's list is its whole set by protocol
+                     * and must fit the plane, exactly as before. */
+                    if (pieces && nvmetier_free_above_floor(st) <= 0) return false;
                     if (rad_kv_nvme_fetch && rad_kv_nvme_fetch((const void*)st, &miss_blk, 1) == RAD_OK &&
                         rowmap[blk] >= 0 && (int64_t)rowmap[blk] < plane_rows)
                         continue;   /* the row exists now: the loop re-reads it */

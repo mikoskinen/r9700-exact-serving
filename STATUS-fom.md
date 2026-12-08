@@ -447,14 +447,49 @@ Numbers from the saved container log (`/data/q4g1kvc3-s3pw-nm32ax-container.log`
 So the lever's parking (which is what makes the 1M cold read nothing extra) competes for the same
 16,384-row pool with the build's write set, and the pool is one staged set too small.
 
-### The fix: `KVNVME_RESERVE`, plumbed and sized to the measured staged set
+### The sizing arm, measured four times: NOT the reserve
 
 Kit copy `run-base-q4g1kvc3aFW.sh` (= `run-base-q4g1kvc3aF.sh` + the one-line `KVNVME_RESERVE`
-plumbing the STATUS's sizing note asked for + `AXONLY=1`, which skips the cells that already passed:
-no baseline re-runs). The re-run uses **KVNVME_RESERVE=65536** (24 % of the plane; the reserve costs no
-RAM -- the plane is allocated whole -- it only partitions it): 65,536 - 40,448 (largest staged set) -
-2,048 (largest chunk write set) leaves ~23,000 rows of headroom at every build, and the pass still
-re-adopts its whole carry (no in-pass returns). Rows stay at the cell's 270,336 (the measurement says
-the plan's cache is not the bind). gpu01: AX-only `s3pw-ax` cell, same core and libr4d.
+plumbing + `AXONLY=1`, which skips the cells that already passed: no baseline re-runs). Four AX-only
+runs, each on the same plan (KVS_CTX 5,592,404), each stopped by the same line:
 
-**Result**: to be filled by the `s3pw-ax` run (same commit).
+| run | rows | reserve | build's write set | carry parked by the last commit | free at the build |
+|---|---|---|---|---|---|
+| 1 | 270,336 | 16,384 | 719 | 16,176 | 208 |
+| 2 | 270,336 | 65,536 | 1,024 | 64,880 | 656 |
+| 3 | 270,336 | 131,072 | 1,024 | 130,864 | 208 |
+| 4 | 540,672 | 200,000 | 1,024 | 199,440 | 560 |
+
+The carry is `reserve - ~500` in EVERY run, independently of the plane's size: the staged pass's
+fill consumes the whole free pool whenever its set fits, `maintain_reserve` parks R rows, and the
+NEXT build -- which runs before the next `release_parked` (THE GUARD's one-commit delay) -- finds
+`free_rows_` at zero. **No reserve value can fix it**; rows 2x kept the plan byte for byte
+(`HOST FIT ... KVS_CTX 5592404`, the fit's row term is priced once, so the doubled plane did not
+shrink it) but not the build's rows.
+
+### The fix: THE FILL FLOOR (code, not a knob)
+
+`KVNvmeTier::kFillFloor` (8,192 rows -- the slack the 1M cold has by construction: 262,144 staged
+blocks + 8,192 = 270,336 rows; every write set the engine has measured is <= 2,048, a 8,192-token
+chunk). A **cache fill** now stops at that line instead of at zero:
+
+* `choose_row(block, above_floor)` (`core/mem/kvnvmetier.{h,cpp}`): the fetch driver (`ensure`,
+  `ensure_ids_pooled`, the policy's prefetch and hot set) passes true; the build's reservation and
+  the resolve's doorbell pass false -- the floor is exactly theirs (S6's write rows and a launch's
+  miss).
+* `core/kvstream/stage.cpp`: the staged fill's walk stops its piece when the tier reports no rows
+  above the floor (`nvmetier_free_above_floor`); the piece lands, `stage_return` hands its rows back
+  and the walk resumes with a fresh budget. Only a pass that CAN piece stops (`pieces`): a riding
+  pass's list is its whole set by protocol and still must fit the plane.
+* The floor is `kFillFloor` on a served plane and 0 on a plane smaller than four floors (a host
+  fixture's, whose exact fills the S3 tests pin); `Cfg::fill_floor` pins it in a test.
+
+The effect: the free pool never drains below the floor, so every build finds its write rows; the
+pass still re-adopts its whole carry when the plane holds the set, so the 1M cold's fill (262,144
+blocks in 270,336 rows) is unchanged. Suites: `kvnvmes3_test` gains
+`the_fill_leaves_the_next_builds_rows` (8 rows, floor 3: the fills stop at 3 free, the driver defers,
+the build takes them); all ten green (below).
+
+**AX re-run pending** (gpu01 is the coordinator's format lane): rows 540,672 (2x plane; the fit
+kept 5x1M) + reserve 240,000 so the pass's whole set (<= 230k blocks) fits without in-pass returns,
+floor 8,192 so the build always has its rows.

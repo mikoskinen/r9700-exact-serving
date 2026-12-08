@@ -150,6 +150,9 @@ bool    nvmetier_stage_return_on();
 void    nvmetier_stage_pass(const RadKVStream* st, int on);
 int64_t nvmetier_stage_return(const RadKVStream* st, const int32_t* blocks, int64_t n);
 int64_t nvmetier_stage_return_any(const RadKVStream* st, int64_t n);
+/* THE FILL FLOOR (08.12.): the rows a cache fill (this staged fill included) may still take above the
+ * tier's floor for the next build's write rows. 0 = the fill must stop and let its piece come back. */
+int64_t nvmetier_free_above_floor(const RadKVStream* st);
 
 /* THE PER-COMMIT CALL (S5): the blocks a step has just COMPLETED (whole blocks whose last token
  * this step committed). It marks them FINAL -- the precondition for a row, so a reused or partial

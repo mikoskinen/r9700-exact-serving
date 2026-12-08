@@ -185,6 +185,10 @@ int KVNvmeTier::open(const Cfg& c) {
         row_reserve_ = c.row_reserve > 0 ? c.row_reserve : (v > 0 ? (int64_t)v : (row_cache_ ? kDefaultReserve : 0));
         /* A reserve never more than half the plane: the cache has to hold something. */
         if (row_reserve_ > rows / 2) row_reserve_ = rows / 2;
+        /* THE FILL FLOOR (header): the rows every cache fill must leave for the next build. A plane
+         * smaller than four floors is a host fixture's: it keeps the exact fills the S3 tests pin. */
+        row_fill_floor_ = c.fill_floor > 0 ? c.fill_floor
+                        : (rows >= 4 * kFillFloor ? kFillFloor : 0);
         if (!row_cache_) row_reserve_ = 0;
     }
     {
@@ -332,6 +336,7 @@ void KVNvmeTier::close() {
         bell_pass_ = 0;
         row_cache_ = false;
         row_reserve_ = 0;
+        row_fill_floor_ = 0;
         reserve_cand_.clear();
         ext_inc_.clear();
         free_rows_.clear();
@@ -506,13 +511,17 @@ int64_t KVNvmeTier::drain() {
     return n;
 }
 
-int32_t KVNvmeTier::choose_row(int32_t /*block*/) {
+int32_t KVNvmeTier::choose_row(int32_t /*block*/, bool above_floor) {
     /* A FREE row only. The tier never reuses a row on its own: the engine issues a step ahead, so a
      * launch still in flight on the card may be reading any row this side still maps, and re-scattering
      * one under it would serve another block's bytes (the hazard bks.h's slot rule names for slots).
      * The statement that nothing reads a block any more is the caller's: evict() for one row, and a
      * quiesce point (hot_step, this file's "the hot-cache policy") for the policy's LRU -- which is
-     * why the policy's victims go through lower_row() and come back one step later, never here. */
+     * why the policy's victims go through lower_row() and come back one step later, never here.
+     *
+     * `above_floor`: a CACHE FILL may not take the floor's rows (see the header). The build's
+     * reservation and the doorbell pass false -- the floor is theirs. */
+    if (above_floor && (int64_t)free_rows_.size() <= row_fill_floor_) return -1;
     if (free_rows_.empty()) return -1;
     const int32_t r = free_rows_.back();   /* lowest first */
     free_rows_.pop_back();
@@ -1068,7 +1077,7 @@ int KVNvmeTier::ensure(int32_t block, int64_t* fetched) {
         note_ev("ensure(not_final)", block, -1, 0, 0);
         return RAD_OK;
     }
-    const int32_t row = choose_row(block);
+    const int32_t row = choose_row(block, /*above_floor=*/true);   /* a cache fill: leave the build's */
     if (row < 0) { ++rows_full; ++fills_failed; return RAD_E_NOMEM; }
     const int rc = fill_row(row, block, fetched);
     note_ev(rc == RAD_OK ? "ensure(fill:store)" : "ensure(fill refused)", block, row, (int64_t)rc, 0);
@@ -1177,7 +1186,7 @@ int KVNvmeTier::ensure_ids_pooled(const int32_t* ids, int64_t n, int64_t* fetche
             continue;
         }
 
-        const int32_t row = choose_row(b);
+        const int32_t row = choose_row(b, /*above_floor=*/true);   /* a cache fill: leave the build's */
         if (row < 0) {
             /* S3: under NOMIRROR a full plane is a cache event, not the batch's failure -- the
              * resolve's doorbell fetches the block if a launch needs it (the counters are taken in
@@ -1819,7 +1828,7 @@ int KVNvmeTier::hot_step(const HotSet& s, int64_t* fetched, int64_t* missing) {
             if (b < 0 || (int64_t)b >= blocks_) continue;
             if (row_map_[(size_t)b] >= 0 || bad_[(size_t)b]) continue;
             if (!is_final(b)) continue;              /* a partial block is never copied (incarnation) */
-            const int32_t r = choose_row(b);
+            const int32_t r = choose_row(b, /*above_floor=*/true);   /* a prediction: never the floor */
             if (r < 0) break;                        /* the plane is full: prefetch takes nothing */
             int64_t f = 0;
             if (fill_row(r, b, &f, /*probe=*/true) != RAD_OK) { free_rows_.push_back(r); continue; }
@@ -1855,7 +1864,7 @@ int KVNvmeTier::hot_step(const HotSet& s, int64_t* fetched, int64_t* missing) {
             if (!r.pinned) { r.pinned = 1; ++hot_pins; }
             continue;
         }
-        int32_t r = choose_row(b);
+        int32_t r = choose_row(b, /*above_floor=*/true);   /* the hot set is a cache fill: leave the build's */
         if (r < 0) {
             /* No free row: take the LRU's oldest, which is a row of an EARLIER hot set and, by THE
              * GUARD, is re-handed only at the next step -- so this hot id has no row this step and is
