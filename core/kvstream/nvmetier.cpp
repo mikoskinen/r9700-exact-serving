@@ -440,6 +440,52 @@ int nvmetier_fetch_group(const RadKVStream* const* sv, int n_ranks, const int32_
     return rc;
 }
 
+bool nvmetier_stage_return_on() {
+    /* Read once: a start-time knob. On by default in the rows mode (S3's own mode); =0 turns the
+     * staged pass's row return off and every line of the fill runs as before. */
+    static const bool on = [] {
+        const char* e = std::getenv("RADIANCE_KV_NVME_STAGE_RETURN");
+        return !(e && *e && std::atoi(e) == 0);
+    }();
+    return on && nvmetier_rows_mode();
+}
+
+void nvmetier_stage_pass(const RadKVStream* st, int on) {
+    if (!nvmetier_stage_return_on() || !st) return;
+    const Geom g = geom_of(st);
+    if (g.blocks <= 0) return;
+    std::lock_guard<std::mutex> lk(g_mu);
+    Entry* e = entry_locked(st, g);
+    if (!e) return;
+    if (on) {
+        const int64_t n = e->tier.stage_open();
+        if (n > 0)
+            RAD_INFO("nvme kv tier S3-P: a staged pass's fill begins: %lld row(s) the policy had parked "
+                     "are re-adopted (their bytes unmoved); the reserve waits for the commit",
+                     (long long)n);
+    } else {
+        e->tier.stage_close();
+    }
+}
+
+int64_t nvmetier_stage_return(const RadKVStream* st, const int32_t* blocks, int64_t n) {
+    if (!nvmetier_stage_return_on() || !st || !blocks || n <= 0) return 0;
+    const Geom g = geom_of(st);
+    if (g.blocks <= 0) return 0;
+    std::lock_guard<std::mutex> lk(g_mu);
+    Entry* e = entry_locked(st, g);
+    return e ? e->tier.stage_return(blocks, n) : 0;
+}
+
+int64_t nvmetier_stage_return_any(const RadKVStream* st, int64_t n) {
+    if (!nvmetier_stage_return_on() || !st || n <= 0) return 0;
+    const Geom g = geom_of(st);
+    if (g.blocks <= 0) return 0;
+    std::lock_guard<std::mutex> lk(g_mu);
+    Entry* e = entry_locked(st, g);
+    return e ? e->tier.stage_return_any(n) : 0;
+}
+
 int nvmetier_complete(const RadKVStream* st, const int32_t* blocks, int64_t n, int64_t* queued,
                       int64_t* failed) {
     if (queued) *queued = 0;
@@ -663,6 +709,7 @@ extern "C" void rad_kv_nvme_dump_block(const void* st, long long block) {
 extern "C" int rad_kv_nvme_fetch(const void* st, const int32_t* ids, long long n) {
     return rad::nvmetier_fetch((const RadKVStream*)st, ids, (int64_t)n);
 }
+
 
 /* The block a strict refusal named. The kernel writes it into the doorbell's header (word 1), NOT
  * into ctl[14] -- that word is kvs_flat 2/3's claim counter, read and zeroed by the resolve's own

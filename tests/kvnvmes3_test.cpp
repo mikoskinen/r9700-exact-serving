@@ -28,6 +28,11 @@
  *      the batch answers RAD_OK; without the row cache it is S4's RAD_E_NOMEM, byte for byte.
  *   7. NOTHING IS ARMED WITHOUT NOMIRROR OR WITHOUT THE CACHE: the mirror's tier has no doorbell and
  *      every line of it is S2's/S3's.
+ *   8. S3-P: A STAGED PASS'S FILL RE-ADOPTS THE PARKED ROWS (no byte moved, no store read) and the
+ *      reserve lowers nothing until the window closes -- the arithmetic the 1M cold's NOMIRROR stop
+ *      is made of.
+ *   9. S3-P: A ROW WHOSE COPIES HAVE LANDED IS TAKEN BACK IN THE PASS (free at once, its extent the
+ *      re-fetch's source), a pinned row is never taken, and without a window the parking is S3's.
  *
  * Geometry is the miniature the other tier tests use: three layers of 2 KiB a block (one block 6,144
  * B, extent 8,192 B).
@@ -401,6 +406,100 @@ TEST(the_cache_is_nomirror_only) {
      * allocates: align_up(64, 64) + 64 bytes of header + 4096 entries of 16 B. */
     CHECK_EQ(KVNvmeTier::bell_bytes(kBlocks),
              int64_t{64 + KVNvmeTier::kBellHeader + KVNvmeTier::kBellCap * KVNvmeTier::kBellEntry});
+}
+
+/* -------------------- (8) S3-P: a staged pass's fill re-adopts the parked rows and keeps them */
+TEST(a_staged_pass_readopts_the_parked_rows_and_holds_the_reserve) {
+    /* The 1M cold's arithmetic at the miniature: 8 rows, 8 staged blocks, the reserve 4 (clamped to
+     * rows/2). Without the window the policy parks 4 of the 8 the pass stages -- the pass then reads
+     * them back from the store and has no free row left for its own tail (the gate's `plane full 1`).
+     * With the window open the parked rows are re-adopted (no byte moved, no store read) and the
+     * reserve waits for the commit. */
+    Fixture f;
+    REQUIRE_EQ(f.open(/*rows=*/8, /*nomirror=*/true, /*wac=*/true, /*row_cache=*/true,
+                      /*reserve=*/4, "s3k"), RAD_OK);
+    const std::vector<int32_t> done = {0, 1, 2, 3, 4, 5, 6, 7};
+    REQUIRE_EQ(f.complete(done), RAD_OK);
+    for (int32_t b : done) REQUIRE_EQ(f.tier.ensure(b), RAD_OK);
+    CHECK_EQ(f.tier.free_rows(), int64_t{0});
+
+    /* THE WINDOW: every staged row stays, and the reserve lowers nothing while it is open. (No
+     * maintain_reserve ran before the window, so nothing is parked yet: stage_open adopts 0 and the
+     * suppression is what keeps the eight staged rows in the plane.) */
+    CHECK_EQ(f.tier.stage_open(), int64_t{0});
+    CHECK(f.tier.stage_pass());
+    CHECK_EQ(f.tier.maintain_reserve(), int64_t{0});   /* suppressed: the free rows are the fill's */
+    for (int32_t b : done) CHECK(f.tier.row_of(b) >= 0);
+    const int64_t from_store = f.tier.from_store.load();
+    for (int32_t b : done) REQUIRE_EQ(f.tier.ensure(b), RAD_OK);   /* every one a HIT */
+    CHECK_EQ(f.tier.from_store.load(), from_store);
+
+    /* A WINDOW OPENED ON PARKED ROWS RE-ADOPTS THEM: the reserve's four, bytes unmoved, no read. */
+    Fixture p;
+    REQUIRE_EQ(p.open(/*rows=*/8, /*nomirror=*/true, /*wac=*/true, /*row_cache=*/true,
+                      /*reserve=*/4, "s3k2"), RAD_OK);
+    REQUIRE_EQ(p.complete(done), RAD_OK);
+    for (int32_t b : done) REQUIRE_EQ(p.tier.ensure(b), RAD_OK);
+    CHECK_EQ(p.tier.maintain_reserve(), int64_t{4});   /* parked: free 0, four rows parked */
+    CHECK_EQ(p.tier.free_rows(), int64_t{0});
+    const int64_t parked_store = p.tier.from_store.load();
+    CHECK_EQ(p.tier.stage_open(), int64_t{4});
+    CHECK_EQ(p.tier.stage_readopts.load(), int64_t{4});
+    for (int32_t b : done) CHECK(p.tier.row_of(b) >= 0);
+    CHECK_EQ(p.tier.from_store.load(), parked_store);  /* re-adoption moves no byte */
+    CHECK_EQ(p.tier.maintain_reserve(), int64_t{0});
+
+    /* THE END OF THE WINDOW: the commit's reserve is kept as before -- 4 lowered, parked. */
+    p.tier.stage_close();
+    CHECK(!p.tier.stage_pass());
+    const int64_t ev_before = p.tier.cache_evictions.load();
+    CHECK_EQ(p.tier.maintain_reserve(), int64_t{4});
+    CHECK_EQ(p.tier.cache_evictions.load(), ev_before + 4);
+}
+
+/* --------------------------- (9) S3-P: a row whose copies have landed is taken back in the pass */
+TEST(a_staged_fill_takes_back_the_rows_whose_copies_landed) {
+    Fixture f;
+    REQUIRE_EQ(f.open(/*rows=*/4, /*nomirror=*/true, /*wac=*/true, /*row_cache=*/true,
+                      /*reserve=*/1, "s3l"), RAD_OK);
+    const std::vector<int32_t> done = {0, 1, 2, 3};
+    REQUIRE_EQ(f.complete(done), RAD_OK);
+    for (int32_t b : done) REQUIRE_EQ(f.tier.ensure(b), RAD_OK);
+    CHECK_EQ(f.tier.free_rows(), int64_t{0});
+    REQUIRE_EQ(f.tier.stage_open(), int64_t{0});
+
+    /* Pinned rows are the caller's (the step's own written blocks and its tails): never taken. */
+    REQUIRE_EQ(f.tier.pin(0), RAD_OK);
+    const std::vector<int32_t> take = {0, 1};
+    CHECK_EQ(f.tier.stage_return(take.data(), (int64_t)take.size()), int64_t{1});
+    CHECK_EQ(f.tier.row_of(0) >= 0, true);             /* the pinned one stays */
+    CHECK_EQ(f.tier.row_of(1), int32_t{-1});
+    CHECK_EQ(f.tier.free_rows(), int64_t{1});
+    CHECK_EQ(f.tier.stage_returns.load(), int64_t{1});
+    /* Its extent is the row's bytes (write-on-eviction found it resident): the re-fetch is exact. */
+    int64_t fetched = 0;
+    REQUIRE_EQ(f.tier.ensure(1, &fetched), RAD_OK);
+    CHECK_EQ(fetched, int64_t{1});
+    CHECK_EQ(f.mismatch(1), int64_t{0});
+
+    /* With no list in flight the fill may take any unpinned row: the LRU first (2 is the oldest --
+     * 0 is pinned, 1 is the newest re-fetch). */
+    CHECK_EQ(f.tier.stage_return_any(1), int64_t{1});
+    CHECK_EQ(f.tier.row_of(2), int32_t{-1});
+    CHECK_EQ(f.tier.row_of(1) >= 0, true);
+    CHECK_EQ(f.tier.stage_kept.load(), int64_t{0});
+    CHECK_EQ(f.tier.stage_returns.load(), int64_t{2});
+
+    /* THE CONTROL: without a window every line is S3's -- a parked row is freed only at the commit. */
+    Fixture g;
+    REQUIRE_EQ(g.open(/*rows=*/4, /*nomirror=*/true, /*wac=*/true, /*row_cache=*/true,
+                      /*reserve=*/1, "s3m"), RAD_OK);
+    REQUIRE_EQ(g.complete(done), RAD_OK);
+    for (int32_t b : done) REQUIRE_EQ(g.tier.ensure(b), RAD_OK);
+    CHECK_EQ(g.tier.maintain_reserve(), int64_t{1});
+    CHECK_EQ(g.tier.free_rows(), int64_t{0});          /* parked, not free (THE GUARD) */
+    CHECK_EQ(g.tier.stage_returns.load(), int64_t{0});
+    CHECK_EQ(g.tier.stage_readopts.load(), int64_t{0});
 }
 
 RAD_TEST_MAIN()

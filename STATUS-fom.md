@@ -220,3 +220,100 @@ Both cells pass every pre-measurement gate, then stop in the 1M cold by name:
 4. libref's bell model (item 7).
 5. M2 (latch + rollback) if the gate's latched count is not 0.
 6. The row sizing `R` computation (item 8).
+
+## S3-P: the staged pass's row return (09.12., branch `build1206nvme/fom`)
+
+### What was diagnosed
+
+A staged pass fills the stage ONE LAYER at a time out of the tier's rows (core/kvstream/stage.cpp,
+`stage_src`), and every staged block must have a row when that layer's DMA list is armed. Rows are
+only freed at the commit, so a pass whose staged set exceeds `RADIANCE_KV_NVME_ROWS` - reserve stops
+by name (`a prefill stage block N has no row in the NVMe tier (NOMIRROR)`). The 08.12 1M cold is that
+wall exactly: 262,144 staged blocks + the 16,384-row RESERVE > 270,336 rows. AgentX c32 stages ~700k
+blocks into the same plane, so more rows cannot carry it (they would be pinned host RAM).
+
+### The lever (switch `RADIANCE_KV_NVME_STAGE_RETURN`, default on in the rows mode; =0 = the old code)
+
+* `core/mem/kvnvmetier.{h,cpp}` -- the tier's staged-pass window:
+  `stage_open()` re-adopts the rows the policy PARKED (the same block published into the same row --
+  nothing is scattered into a parked row, so this is not the reuse THE GUARD forbids) and
+  `maintain_reserve()` lowers nothing until the commit restores the reserve;
+  `stage_return(blocks, n)` / `stage_return_any(n)` lower a row (store first) and release it INSIDE the
+  pass instead of parking it to the commit; `stage_close()` ends the window (a pass that does not
+  stage, or the commit). Counters: `stage_readopts` / `stage_returns` / `stage_kept` (the cache line).
+* `core/kvstream/nvmetier.{h,cpp}` -- `nvmetier_stage_return_on()`, `nvmetier_stage_pass(st, on)`,
+  `nvmetier_stage_return()`, `nvmetier_stage_return_any()`: the per-rank entry, and the switch.
+* `core/kvstream/stage.cpp` -- `kvstream_enter` opens the window for a STAGED, NON-RIDING pass (such a
+  pass issues no resolve, so its rows' only readers are the host-built stage lists; a riding pass
+  resolves its decode rows on the card and keeps every row until the commit). `stage_src` fills a
+  layer in PIECES when the free rows cannot take the whole list: a piece is copied into the stage and
+  HOST-WAITED (new `stage_copy_now`, the pipe's own list protocol, no ride), its rows are then taken
+  back, and the walk resumes at the block it stopped on; the LAST piece keeps today's arm/ride
+  protocol. A plane that holds the staged set therefore runs the old code byte for byte (the window's
+  only effect there is the re-adoption and the reserve's delay).
+
+### Why a row return is exact (rule A / rule B)
+
+The returned row's block's extent is written before the row is released (write-on-eviction; with
+write-at-completion it is already resident), and every read validates the CRC-32C and the
+incarnation, so a later layer's need is one exact re-fetch: a cache event, never a data-path change.
+A row is handed to another fetch only after every launch that could read it has completed: the stage
+lists are host-built and host-waited (a piece's rows go back only after its list landed), the store's
+launches read only the step's own written blocks -- whose rows the engine reserved and PINNED, and took
+rows never are -- and a non-riding staged pass issues no resolve. Pinned rows (tails, reserved blocks)
+are never taken.
+
+### Build + suites (FRESH dir `bld-fomr` -- `bld-l-qnvme` is a mixed dir with stale objects)
+
+`scratch/fom-build-r.sh` (image `radiance-ds41-build:main-e736c019`, configure + `ninja -j 12`, suite
+targets only); `scratch/fom-suite-counts-r.sh` builds and runs each binary. The engine for the gate:
+`ninja radiance` in the same dir + `strip` -> `bld-fomr/radiance-fom` (**0c974e2e**, 16.2 MB; the
+kit's name). Suites (host, `ROCR_VISIBLE_DEVICES=99`), ALL TEN GREEN:
+
+| suite | result | counts (this tree; the task's list was the pre-S3 tree: kvnvme 18,057 / 9, pool 137) |
+|---|---|---|
+| kvnvme_test | PASS | 24,209 checks / 10 cases |
+| kvnvmetier_test | PASS | 1,245 / 5 |
+| kvnvmes3_test | PASS | 225 / 9 (was 135 / 7: +the two S3-P cases) |
+| kvnvmes4_test | PASS | 177 / 4 |
+| kvnvmes5_test | PASS | 531 / 13 |
+| kvnvmehot_test | PASS | 195 / 5 |
+| kvnvmpool_test | PASS | 1,680 / 6 |
+| kvnvmegroup_test | PASS | 89 / 4 |
+| kvcst_test | PASS | 134 / 5 |
+| kvx_pieces_test | PASS | 2,000 cases / 14,005 checks, 0 FAIL |
+
+### The gate (gpu01, NOT run by this lane -- gpu01 was in an FP8 cell)
+
+Install the core built here and the kit's libr4d (the S3 one, 073338e3, unchanged by this lever: no
+kernel and no operand changed), then run cell 1 with the lever's default (on):
+
+```
+K=/home/mikoskinen/gpu/ds41/tp8/dev1130/next/qwen-base-q4g1kvc3
+cp /home/mikoskinen/gpu/build-1206-nvme/bld-fomr/radiance-fom $K/lib/radiance-fom   # 0c974e2e
+cd $K
+COREF_OVR=$K/lib/radiance-fom  COREMD5_OVR=0c974e2e \
+LIBF_OVR=$K/lib/libr4d-fom.so  LIBMD5_OVR=073338e3 \
+bash gatec-s3.sh
+```
+
+**Cell 1 `s3-nm32ax` (NOMIRROR 32 GiB, rows 270,336, AgentX c32) must show**: SMOKE rc 0 / 7 phases;
+identity id-a1 / id-c8 / long-a1 / long-c8 IDENTICAL and rule B identical; loadid32 20/20 identical;
+the cold 16k / 64k / 1M and mb in the s5fin band (COLDGATE ~644 s / COLDSERVED ~246 s, decode
+~159/~118 tok/s, mb c1 ~53 / c8 ~325 / c16 ~494 / c32 ~758, cold 16k ~16,500 / 64k ~15,200 / 1M
+~2,523 tok/s); **the 1M cold and AgentX c32 complete -- no `prefill stage block ... has no row`, no
+`strict resolve refused`, no `block(s) this step writes have no row`**; the tier's new line reads
+`nvme kv tier stage: window ... N row(s) re-adopted, M returned in-pass`; 0 latched steps. The 1M
+cold is the cell this lever was built for: with 270,336 rows its pass re-adopts the rows the reserve
+had parked instead of losing its staged set, so it reads NOTHING extra from the store.
+
+### Open item -- what the c32 cell costs (named, not hidden)
+
+AgentX c32 (~700k staged blocks, plane 270,336) cannot hold its set: the fill will take rows back
+inside each pass, and a later layer re-fetches them one block at a time (~1.9 ms a block on the 08.12
+run, the stage's per-block `rad_kv_nvme_fetch`). The cost per staged pass is
+`(staged - rows) x n_layers` extents = ~430k x 11 = ~4.7M reads (~116 GB) -- minutes a pass at the
+08.12 rate. The gate cell therefore decides the wall (gone) and the price; the price's fix is a
+BATCHED fill (the misses of a piece fetched in one `ensure_ids` call so the O_DIRECT read pool,
+`RADIANCE_KV_NVME_READ_POOL`, serves them in parallel -- ~8x), and past that the plane has to hold the
+pass's set. Neither is in this lever.

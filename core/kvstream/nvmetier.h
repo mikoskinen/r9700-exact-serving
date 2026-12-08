@@ -126,6 +126,31 @@ int nvmetier_fetch_group(const RadKVStream* const* sv, int n_ranks, const int32_
                          int64_t* fetched = nullptr, int64_t* missing = nullptr,
                          int* bad_rank = nullptr, int32_t* bad_block = nullptr);
 
+/* S3-P -- THE STAGED PASS'S ROW RETURN (core/mem/kvnvmetier.h, "the staged pass's row return").
+ * RADIANCE_KV_NVME_STAGE_RETURN=0 turns it off; it is otherwise part of the rows mode (NOMIRROR +
+ * the row cache) and does nothing when the tier is off or the mirror is the authority.
+ *
+ *   nvmetier_stage_pass(st, 1)  the host states that a STAGED pass of this group is about to fill its
+ *                               stage (kvstream_enter): the tier re-adopts the rows the policy parked
+ *                               (no byte moved) and stops lowering rows to keep the reserve until the
+ *                               commit, so the pass's staged set is not evicted out from under it.
+ *   nvmetier_stage_pass(st, 0)  the pass is over / this pass does not stage.
+ *   nvmetier_stage_return(st)   the fill states that the blocks whose copies have LANDED (or, with an
+ *                               empty list, that no list is in flight) may have their rows taken back
+ *                               now: released inside the pass, not parked to the commit. The bytes are
+ *                               not lost -- the extent is written first and a re-fetch is CRC- and
+ *                               incarnation-checked -- so it is a cache event (rule A / rule B exact).
+ *                               Returns the rows taken; pinned rows are never taken (the step's own
+ *                               written blocks and its tails are its own).
+ * The contract is the caller's: a row may be returned only when no launch of the pass can read its
+ * block's bytes again. In a non-riding staged pass the only readers are the host-built stage lists
+ * (the pass issues no resolve), and a list is waited for before the next fill -- which is exactly the
+ * point stage_return() is called at (core/kvstream/stage.cpp). */
+bool    nvmetier_stage_return_on();
+void    nvmetier_stage_pass(const RadKVStream* st, int on);
+int64_t nvmetier_stage_return(const RadKVStream* st, const int32_t* blocks, int64_t n);
+int64_t nvmetier_stage_return_any(const RadKVStream* st, int64_t n);
+
 /* THE PER-COMMIT CALL (S5): the blocks a step has just COMPLETED (whole blocks whose last token
  * this step committed). It marks them FINAL -- the precondition for a row, so a reused or partial
  * block id can never be served from another block's row (the 07.12 gate A exactness defect) -- and,

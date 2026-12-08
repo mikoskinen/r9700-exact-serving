@@ -19,6 +19,12 @@ namespace rad {
 namespace {
 /* The layer staged most recently on this rank thread; reset at every pass. */
 thread_local int g_last_layer = -1;
+/* S3-P: has this pass's fill waited for the compute stream yet? The FIRST row a staged pass takes
+ * back must not race a resolve an EARLIER pass of the same step issued: the ranks are synchronized
+ * per pass, the device streams are not, so one host wait is taken before the first take (a riding or
+ * ring pass before us resolves its decode rows on the card). Once a pass, and only when the fill
+ * actually runs out of rows. */
+thread_local bool g_stage_synced = false;
 /* What the pass staged, reported at the next pass's start. */
 struct PassStage {
     uint64_t layers = 0, bytes = 0, batches = 0, descs = 0;
@@ -58,6 +64,7 @@ void report_pass() {
 static void kvstage_begin_pass() {
     report_pass();
     g_last_layer = -1;
+    g_stage_synced = false;
     g_pass = PassStage();
 }
 
@@ -119,6 +126,16 @@ void kvstream_run_ids(const std::vector<KVStageRun>& runs, int64_t block_bytes,
     ids->erase(std::unique(ids->begin(), ids->end()), ids->end());
 }
 
+/* S3-P: state a pass's fill window to the group's tier (core/mem/kvnvmetier.h, "the staged pass's
+ * row return"). It is opened for a STAGED, NON-RIDING pass only: such a pass issues no resolve (its
+ * selection stays block ids), so its rows' only readers are the host-built stage lists, and the fill
+ * may take a row back once the list that read it has landed. A riding pass resolves its decode rows on
+ * the card, so every row stays until the commit there and the window stays shut. */
+static void stage_window(const RadKVStream* st, const KVPoolBinding* kb) {
+    if (!st) return;
+    nvmetier_stage_pass(st, kb && kb->depth == 1 && !kb->ride ? 1 : 0);
+}
+
 void kvstream_enter(Ctx* c, const RadBatch* b) {
     kvstage_begin_pass();
     if (!c || !b) return;
@@ -137,6 +154,7 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
             kb->slot_on = true;
             kb->ride = false;
             kv_binding_enter_slots(*kb);
+            stage_window(b->kv[i].stream, kb);
             continue;
         }
         kb->slot_on = false;
@@ -168,6 +186,7 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
                                      "its build's translation");
                     continue;
                 }
+                stage_window(b->kv[i].stream, kb);
                 if (kb->stage.bytes > 0 && b->kv[i].stream->block_bytes > 0) {
                     const int64_t reach = b->max_ctx_len + b->max_q_len;
                     const int64_t live_blocks = (reach + b->kv[i].block_size - 1) / std::max<int64_t>(1, b->kv[i].block_size);
@@ -191,6 +210,7 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
             kb->ride = kb->depth == 1 && kb->stage_apart && kvstream_ride_step(b);
             kb->stage_runs = kb->ride ? kb->stage_runs_ride : kb->stage_runs_full;
         }
+        stage_window(b->kv[i].stream, kb);
         /* Back on the ring after a staged pass, the residency maps describe bytes the stage has
          * overwritten. A staged pass copies whole layers to the pool at block-id identity (block b
          * at base + b * block_bytes), which overlaps the ring's slots of other layers, and the
@@ -361,6 +381,11 @@ struct StageSrc {
     int64_t               bytes = 0;      /* the ranges' total */
 };
 
+/* Defined below: whether the card has the DMA queue the pipelined path needs, and the piece copy the
+ * staged pass's fill waits for (S3-P). */
+bool dma_stage(Ctx* c);
+bool stage_copy_now(Ctx* c, const StageSrc& s);
+
 bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, StageSrc* o) {
     const KVPoolBinding* b = ctx->kv_binding(group);
     const RadKVStream* st = kvb ? kvb->stream : nullptr;
@@ -393,106 +418,194 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
         }
         return o->bytes > 0;
     }
+    if (!rowmap) {
+        /* The mirror is the authority (no NOMIRROR): today's path, byte for byte -- one range a run
+         * of the step's block table, clipped to the layer's row (add()'s rule), or the whole row when
+         * the step names no blocks. */
+        auto add = [&](int64_t off, int64_t n) {
+            if (off >= end) return;
+            n = std::min(n, end - off);
+            if (n <= 0) return;
+            o->src.push_back((uint64_t)(uintptr_t)(row + off));
+            o->dst.push_back((uint64_t)(uintptr_t)((uint8_t*)b->base + off));
+            o->len.push_back((uint64_t)n);
+            o->bytes += n;
+        };
+        if (b->stage_runs.empty()) add(0, end);
+        for (const KVStageRun& r : b->stage_runs) add(r.off, r.bytes);
+        return o->bytes > 0;
+    }
     /* S6: under NOMIRROR the mirror is not the host copy -- the device store writes the tier's rows --
      * so the stage is filled from the ROWS. A row is one block, and a lever CST run is TRANSLATED
      * (source offset `off` to stage offset `dst`), so the copy is byte-exact within each run, split
      * at block boundaries to read each block from its own row: a copy that wrote the source offset
      * into the stage would put blocks where the attention does not read them (the 07.12 gate C
      * long-prompt divergence). A block with no row cannot be staged: refuse the fill (the caller
-     * fails the step by name). */
+     * fails the step by name).
+     *
+     * S3-P, THE FILL IN PIECES (09.12.). One layer's list names every staged block, and every one of
+     * them must have a row when the list is armed; a plane smaller than the pass's set cannot hold
+     * them all at once (the 1M cold: 262,144 staged blocks + 16,384 reserve > 270,336 rows; AgentX
+     * c32: ~700k blocks). The fill therefore copies the layer in PIECES: a piece is the prefix of the
+     * layer's ranges whose misses the free rows can take. It is copied into the stage and WAITED FOR
+     * HERE, and its rows are then taken back (stage_return: the blocks' extents are in the store, so
+     * the next layer's copy re-fetches them, CRC- and incarnation-checked -- a cache event, never a
+     * data-path change). The LAST piece is left in `*o` for the caller's own arm, so a plane that
+     * holds the whole set runs exactly today's code (one list, the pipe's protocol, the ride).
+     *
+     * Why taking a piece's rows back is safe: a pass on the stage view issues no resolve (its
+     * selection stays block ids, arch/common/rad_block_attn_gated_fp8.h), so the only reader of a
+     * row is a stage list, and a list is built and waited for on this thread. When the next piece (or
+     * the next layer) is built, every list that read the piece has landed -- and the store's launches
+     * read only the step's own written blocks, whose rows the engine reserved and pinned. */
     bool rowless = false;
     int32_t rowless_blk = -1;
-    auto copy_row = [&](int64_t off, int64_t dst_off, int64_t n) {
-        const int64_t bb = st->block_bytes;
-        int64_t pos = off;
-        const int64_t lim = off + n;
-        while (pos < lim) {
-            const int64_t blk = pos / bb;
-            const bool past = blk >= st->host_layer_stride / bb;
-            const int32_t r = past ? -1 : rowmap[blk];
-            if (r < 0 || (int64_t)r >= plane_rows) {
-                /* A block PAST the id space names nothing the tier can hold (a translated run whose
-                 * slot lies outside the space), and a block still being written has no row and no
-                 * extent by design: the pass's mask covers the latter's positions, exactly as the
-                 * mirror path's stale bytes are. Both are SKIPPED -- and the cursors advance by the
-                 * skipped span: a `continue` that left `pos` where it was spins here forever, which
-                 * is exactly the block-15 d1 smoke stop (07.12.). Only a FINAL block inside the
-                 * space with neither a row nor an extent is the alarm the fill refuses by name. */
-                const int64_t in_blk = pos - blk * bb;
-                if (past || !rad_kv_nvme_is_final((const void*)st, (long long)blk)) {
-                    const int64_t skip = std::min({ lim - pos, bb - in_blk,
-                                                    (int64_t)b->bytes - dst_off });
-                    if (skip <= 0) return;
-                    pos += skip;
-                    dst_off += skip;
-                    continue;
-                }
-                /* S3: the plane is a CACHE -- a FINAL block inside the space may have no row while
-                 * the store holds its extent. The stage knows its block list on the host, so it
-                 * fetches the block here (`ensure()` into a free row, the same CRC-checked read the
-                 * resolve's doorbell runs) and reads the row the fetch published: `rowmap` is the
-                 * tier's own pinned array, so the re-read sees it. A block the store cannot serve is
-                 * still the alarm below. */
-                const int32_t miss_blk = (int32_t)blk;
-                if (rad_kv_nvme_fetch && rad_kv_nvme_fetch((const void*)st, &miss_blk, 1) == RAD_OK &&
-                    rowmap[blk] >= 0 && (int64_t)rowmap[blk] < plane_rows)
-                    continue;   /* the row exists now: the loop re-reads it */
-                rowless = true;
-                if (rowless_blk < 0) rowless_blk = (int32_t)blk;
-                return;
-            }
-            const int64_t in_blk = pos - blk * bb;
-            int64_t c = std::min(lim - pos, bb - in_blk);
-            c = std::min(c, (int64_t)b->bytes - dst_off);      /* never past the stage slot */
-            if (c <= 0) return;
-            /* MERGE: consecutive blocks whose rows are consecutive are one contiguous readable
-             * span (plane + r*bb), so they go out as ONE descriptor. A 1M-token pass would
-             * otherwise hand the DMA ring a descriptor a block -- tens of thousands a list, and
-             * the ring stalls (07.12 gate C: the cold 1M cell hung on a full DMA ring under
-             * NOMIRROR while the mirror mode, which copies CST's runs whole, decoded the same
-             * cell). The bytes and their order are the copy above, byte for byte. */
-            int64_t cur = c;
-            if (in_blk == 0 && c == bb) {
-                while (pos + cur < lim && dst_off + cur < (int64_t)b->bytes) {
-                    const int64_t nb = (pos + cur) / bb;
-                    const int32_t nr = nb < st->host_layer_stride / bb ? rowmap[nb] : -1;
-                    if (nr < 0 || (int64_t)nr >= plane_rows) break;
-                    if ((int64_t)nr != (int64_t)r + (cur / bb)) break;
-                    if ((int64_t)b->bytes - (dst_off + cur) < bb) break;
-                    cur += std::min(lim - (pos + cur), bb);
-                }
-            }
-            o->src.push_back((uint64_t)(uintptr_t)(plane + (int64_t)r * bb + in_blk));
-            o->dst.push_back((uint64_t)(uintptr_t)((uint8_t*)b->base + dst_off));
-            o->len.push_back((uint64_t)cur);
-            o->bytes += cur;
-            pos += cur;
-            dst_off += cur;
-        }
-    };
-    auto add = [&](int64_t off, int64_t n) {
-        if (off >= end) return;
-        n = std::min(n, end - off);
-        if (n <= 0) return;
-        if (rowmap) { copy_row(off, off, n); return; }
-        o->src.push_back((uint64_t)(uintptr_t)(row + off));
-        o->dst.push_back((uint64_t)(uintptr_t)((uint8_t*)b->base + off));
-        o->len.push_back((uint64_t)n);
-        o->bytes += n;
-    };
-    if (rowmap && b->cst_on) {
-        /* the translated runs, byte exact: source off -> stage dst (the mirror branch's rule) */
+    const int64_t bb = st->block_bytes;
+    const int64_t id_blocks = st->host_layer_stride / bb;
+    const bool pieces = nvmetier_stage_return_on() && !b->ride && dma_stage(ctx);
+    /* The layer's source spans, in walk order. A CST build's runs are translated (validated as the
+     * mirror branch validates them -- never clipped: a run past either end is a translation bug);
+     * every other range is identity, and a group with no ranges copies the whole row. */
+    thread_local std::vector<KVStageRun> spans;
+    thread_local std::vector<int32_t> piece_ids;
+    spans.clear();
+    if (b->cst_on) {
         for (const KVStageRun& r : b->stage_runs) {
             if (r.dst < 0 || r.off < 0 || r.bytes <= 0 || r.off + r.bytes > st->host_layer_stride ||
                 r.dst + r.bytes > b->bytes)
                 return false;
-            copy_row(r.off, r.dst, r.bytes);
-            if (rowless) break;
+            spans.push_back(r);
         }
+    } else if (b->stage_runs.empty()) {
+        if (end > 0) spans.push_back(KVStageRun{0, end, -1});
     } else {
-        /* Only the step's ranges (stage.h, "Volume"); none set copies the row. */
-        if (b->stage_runs.empty()) add(0, end);
-        for (const KVStageRun& r : b->stage_runs) add(r.off, r.bytes);
+        for (const KVStageRun& r : b->stage_runs) {
+            if (r.off < 0 || r.bytes <= 0 || r.off >= end) continue;
+            const int64_t n = std::min(r.bytes, end - r.off);   /* the mirror branch's clip */
+            if (n > 0) spans.push_back(KVStageRun{r.off, n, -1});
+        }
+    }
+    /* The walk's resume point: span `si`, `so` bytes into it. A miss leaves BOTH where they are, so
+     * the next walk retries the same block after the caller has made room. */
+    size_t  si = 0;
+    int64_t so = 0;
+    auto walk = [&](StageSrc* p) -> bool {   /* true = the walk finished */
+        for (; si < spans.size(); ++si, so = 0) {
+            const KVStageRun& r = spans[si];
+            const int64_t d0 = r.dst >= 0 ? r.dst : r.off;
+            while (so < r.bytes) {
+                const int64_t src = r.off + so;
+                const int64_t dsto = d0 + so;
+                const int64_t blk = src / bb;
+                const bool past = blk >= id_blocks;
+                const int32_t rw = past ? -1 : rowmap[blk];
+                int64_t in_blk = src - blk * bb;
+                if (rw < 0 || (int64_t)rw >= plane_rows) {
+                    /* A block PAST the id space names nothing the tier can hold (a translated run
+                     * whose slot lies outside the space), and a block still being written has no row
+                     * and no extent by design: the pass's mask covers the latter's positions, exactly
+                     * as the mirror path's stale bytes are. Both are SKIPPED -- and the cursors
+                     * advance by the skipped span: a `continue` that left the cursor where it was
+                     * spins here forever, which is exactly the block-15 d1 smoke stop (07.12.). Only a
+                     * FINAL block inside the space with neither a row nor an extent is the alarm the
+                     * fill refuses by name. */
+                    const int64_t c = std::min({ r.bytes - so, bb - in_blk, (int64_t)b->bytes - dsto });
+                    if (c <= 0) { so = r.bytes; break; }
+                    if (past || !rad_kv_nvme_is_final((const void*)st, (long long)blk)) { so += c; continue; }
+                    /* S3: the plane is a CACHE -- a FINAL block inside the space may have no row
+                     * while the store holds its extent. The stage knows its block list on the host,
+                     * so it fetches the block here (`ensure()` into a free row, the same CRC-checked
+                     * read the resolve's doorbell runs) and reads the row the fetch published:
+                     * `rowmap` is the tier's own pinned array, so the re-read sees it. A block the
+                     * store cannot serve is still the alarm below. */
+                    const int32_t miss_blk = (int32_t)blk;
+                    if (rad_kv_nvme_fetch && rad_kv_nvme_fetch((const void*)st, &miss_blk, 1) == RAD_OK &&
+                        rowmap[blk] >= 0 && (int64_t)rowmap[blk] < plane_rows)
+                        continue;   /* the row exists now: the loop re-reads it */
+                    return false;   /* stopped at this block: the piece's caller makes room */
+                }
+                int64_t c = std::min({ r.bytes - so, bb - in_blk, (int64_t)b->bytes - dsto });
+                if (c <= 0) { so = r.bytes; break; }
+                /* MERGE: consecutive blocks whose rows are consecutive are one contiguous readable
+                 * span (plane + r*bb), so they go out as ONE descriptor. A 1M-token pass would
+                 * otherwise hand the DMA ring a descriptor a block -- tens of thousands a list, and
+                 * the ring stalls (07.12 gate C: the cold 1M cell hung on a full DMA ring under
+                 * NOMIRROR while the mirror mode, which copies CST's runs whole, decoded the same
+                 * cell). The bytes and their order are the copy above, byte for byte. */
+                int64_t cur = c;
+                if (in_blk == 0 && c == bb) {
+                    while (so + cur < r.bytes && dsto + cur < (int64_t)b->bytes) {
+                        const int64_t nb = (src + cur) / bb;
+                        const int32_t nr = nb < id_blocks ? rowmap[nb] : -1;
+                        if (nr < 0 || (int64_t)nr >= plane_rows) break;
+                        if ((int64_t)nr != (int64_t)rw + (cur / bb)) break;
+                        if ((int64_t)b->bytes - (dsto + cur) < bb) break;
+                        cur += std::min(r.bytes - (so + cur), bb);
+                    }
+                }
+                p->src.push_back((uint64_t)(uintptr_t)(plane + (int64_t)rw * bb + in_blk));
+                p->dst.push_back((uint64_t)(uintptr_t)((uint8_t*)b->base + dsto));
+                p->len.push_back((uint64_t)cur);
+                p->bytes += cur;
+                /* The blocks the descriptor covers: the rows this piece's copy makes dead. */
+                if (pieces)
+                    for (int64_t k = 0; k < cur; k += bb - ((src + k) % bb)) {
+                        const int32_t id = (int32_t)((src + k) / bb);
+                        if (piece_ids.empty() || piece_ids.back() != id) piece_ids.push_back(id);
+                    }
+                so += cur;
+            }
+        }
+        return true;
+    };
+    /* The piece loop: walk, and on a miss make room (a piece that has been copied and waited for may
+     * give its rows back; with nothing built yet, no list is in flight at all, so any unpinned row
+     * may go). Without the lever the first missed block is the alarm, exactly as before. */
+    int64_t stalled = 0;
+    for (;;) {
+        piece_ids.clear();
+        if (walk(o)) break;
+        if (!pieces) { rowless = true; rowless_blk = (int32_t)((spans[si].off + so) / bb); break; }
+        if (!g_stage_synced) {
+            /* THE FIRST TAKE of this pass: no launch of an EARLIER pass may still be reading a row
+             * (a riding/ring pass resolves on the card; the per-pass rank barrier orders the host,
+             * not the streams). One host wait, and only on the path that needs the rows. */
+            g_stage_synced = true;
+            if (rad_stream_sync(ctx->stream()) < 0) {
+                rowless = true;
+                rowless_blk = (int32_t)((spans[si].off + so) / bb);
+                break;
+            }
+        }
+        if (o->src.empty()) {
+            /* nothing built yet: no list names a row, so any unpinned row may go (the fill's
+             * statement). A fetch that fails for another reason (a payload the store refuses) would
+             * otherwise drain the plane a row at a time: bound the retries and name the block. */
+            if (nvmetier_stage_return_any(st, 1) <= 0 || ++stalled > 8) {
+                rowless = true;
+                rowless_blk = (int32_t)((spans[si].off + so) / bb);
+                break;
+            }
+            continue;   /* the same block is retried */
+        }
+        /* The piece's bytes must be in the stage before its rows may be reused -- and before the
+         * layer's store writes this step's tokens into them. A copy that cannot be issued or does not
+         * land in 20 s fails the fill by name (the caller's wait would read a half-filled stage). */
+        if (!stage_copy_now(ctx, *o)) {
+            RAD_ERR("kv streaming: a staged pass's piece (layer %d, %lld segment(s), %lld B) could not "
+                    "be copied into the stage; the fill fails by name", layer,
+                    (long long)o->len.size(), (long long)o->bytes);
+            return false;
+        }
+        g_pass.bytes += (uint64_t)o->bytes;
+        const int64_t took = nvmetier_stage_return(st, piece_ids.data(), (int64_t)piece_ids.size());
+        o->src.clear(); o->dst.clear(); o->len.clear(); o->bytes = 0;
+        if (took <= 0 && ++stalled > 2) {
+            rowless = true;
+            rowless_blk = (int32_t)((spans[si].off + so) / bb);
+            break;
+        }
+        if (took > 0) stalled = 0;
     }
     if (rowless) {
         /* BLKDBG: the refused block's whole row-map history (reserve/fill/forget/evict with the
@@ -512,6 +625,49 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
 bool dma_stage(Ctx* c) {
     static const bool on = rad_xp_supported(c->device()) != 0;
     return on;
+}
+
+/* S3-P: ONE PIECE's copy, issued and WAITED FOR ON THE HOST here: the caller takes the piece's rows
+ * back and the layer's store writes over them, so the bytes must be in the stage before this call
+ * returns. The list protocol is the pipe's own (a DMA list writes its completion word; the host polls
+ * it, 20 s bound), but with no ride: a ride is released by the compute stream, and this call must not
+ * depend on a stream that may be parked behind the layer's own work. Bounded like arm_and_submit's
+ * split: no list is longer than the ring's room in dwords. */
+bool stage_copy_now(Ctx* c, const StageSrc& s) {
+    if (s.len.empty()) return true;
+    static thread_local uint32_t* word = nullptr;
+    if (!word) word = (uint32_t*)rad_dev_alloc_uncached(64);
+    if (!word) return false;
+    const int cf = fn4::core_form();
+    const bool kvx = (cf & 64) != 0;
+    const bool kvt = (cf & 32) != 0;
+    const unsigned flags = RAD_XP_NO_YIELD | (kvx ? RAD_XP_ENGINE0 : 0u) | (kvt ? RAD_XP_GATE_AR : 0u);
+    const int64_t ring = rad_xp_depth(c->device());
+    const int64_t n = (int64_t)s.len.size();
+    /* A range whose own packets exceed the ring's room can never be issued: fail the fill by name
+     * (the caller refuses the step) rather than block inside the queue's room check. */
+    if (ring > 0)
+        for (int64_t k = 0; k < n; ++k)
+            if (kvx::xp_range_dwords(s.len[(size_t)k], kvt) > ring - kvx::kXpListSlack) return false;
+    int64_t done = 0;
+    while (done < n) {
+        int64_t take = n - done;
+        if (ring > 0) take = kvx::xp_batch_segments(n - done, s.len.data() + done, kvt, ring);
+        if (take <= 0) return false;
+        *word = 1u;   /* host store before the submit; the list writes 0 at its end */
+        if (rad_xp_list(c->device(), nullptr, (int)take, s.src.data() + done, s.dst.data() + done,
+                        s.len.data() + done, word, 0, flags) != RAD_OK)
+            return false;
+        const auto t0 = std::chrono::steady_clock::now();
+        while (*(volatile uint32_t*)word != 0u &&
+               std::chrono::steady_clock::now() - t0 < std::chrono::seconds(20))
+            std::this_thread::yield();
+        if (*(volatile uint32_t*)word != 0u) return false;
+        done += take;
+    }
+    ++g_pass.batches;
+    g_pass.descs += (uint64_t)n;
+    return true;
 }
 
 /* The one list in flight per rank thread: the layer it fills and the ride it waits on. */

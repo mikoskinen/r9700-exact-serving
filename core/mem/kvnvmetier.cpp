@@ -270,6 +270,8 @@ int KVNvmeTier::open(const Cfg& c) {
     hot_mark_.clear();
     hot_ids_.clear();
     retiring_.clear();
+    parked_.clear();
+    stage_pass_ = false;
     /* The O_DIRECT read pool: a start that armed RADIANCE_KV_NVME_READ_POOL builds its readers now,
      * over this store, with the store's own pitch and the group's payload. A pool that cannot be made
      * (no memory, no threads) leaves the tier on the sequential path -- the switch is an accelerator,
@@ -336,6 +338,8 @@ void KVNvmeTier::close() {
         hot_mark_.clear();
         hot_ids_.clear();
         retiring_.clear();
+        parked_.clear();
+        stage_pass_ = false;
         hot_on_ = false;
         hot_epoch_ = 0;
     }
@@ -626,6 +630,12 @@ void KVNvmeTier::release_parked() {
     for (int32_t r : retiring_)
         if (r >= 0 && (size_t)r < row_.size() && row_[(size_t)r].block < 0) free_rows_.push_back(r);
     retiring_.clear();
+    /* S3-P: the policy's parked rows (lower_row). Their block's bytes are in the store, so a plain
+     * free is exact; a staged pass's fill re-adopts them first when it can (stage_open). */
+    for (const auto& pr : parked_)
+        if (pr.second >= 0 && (size_t)pr.second < row_.size() && row_[(size_t)pr.second].block < 0)
+            free_rows_.push_back(pr.second);
+    parked_.clear();
 }
 
 int KVNvmeTier::forget_block(int32_t block) {
@@ -707,6 +717,9 @@ int KVNvmeTier::complete_blocks(const int32_t* blocks, int64_t n, int64_t* queue
     drain();
     {
         std::lock_guard<std::mutex> lk(mu_);
+        /* S3-P: the commit ENDS a staged pass's fill window: from here the reserve is kept again
+         * (maintain_reserve() below) and a parked row is an ordinary one. */
+        stage_pass_ = false;
         release_parked();
         /* The deferred frees of the commits before this one: the step recorded then has run, so a
          * row it held is no longer read. Skipped when the id was re-reserved since (a newer epoch):
@@ -1421,6 +1434,7 @@ int KVNvmeTier::hot_cfg(const HotCfg& c) {
     hot_epoch_ = 0;
     hot_ids_.clear();
     retiring_.clear();
+    parked_.clear();
     if (hot_on_) hot_mark_.assign((size_t)blocks_, 0);
     else         hot_mark_.clear();
     return RAD_OK;
@@ -1483,7 +1497,10 @@ bool KVNvmeTier::lower_row(int32_t row) {
     r.pinned = 0;
     r.lru    = 0;
     r.kind   = (uint8_t)KVRowKind::Free;
-    retiring_.push_back(row);   /* free at the next per-commit call (hot_step / complete_blocks), never in this one */
+    /* S3-P: the block is remembered beside the row so a staged pass's fill can RE-ADOPT it
+     * (stage_open): the bytes are still the block's, nothing is scattered into a parked row. */
+    if (b >= 0) parked_.emplace_back(b, row);   /* parked at the next per-commit call, never in this one */
+    else        retiring_.push_back(row);
     return true;
 }
 
@@ -1501,13 +1518,18 @@ int64_t KVNvmeTier::maintain_reserve() {
 }
 
 int64_t KVNvmeTier::maintain_reserve_locked() {
-    /* THE ONE-STEP LAG: a row lowered now is PARKED (retiring_) and becomes free only at the next
-     * release_parked, so the reserve is kept over `free + parked` -- the free rows serve the next
+    /* THE ONE-STEP LAG: a row lowered now is PARKED (retiring_ / parked_) and becomes free only at the
+     * next release_parked, so the reserve is kept over `free + parked` -- the free rows serve the next
      * step's build and doorbell misses, the parked ones the commit after that (THE GUARD, header).
      * Only unpinned rows are candidates; lower_row() writes a block's bytes to the store before the
      * row is reused, so nothing is lost by the lowering. One pass + a partial select a commit: the
-     * plane is a few hundred thousand rows and the victims are a few thousand. */
-    int64_t need = row_reserve_ - (int64_t)(free_rows_.size() + retiring_.size());
+     * plane is a few hundred thousand rows and the victims are a few thousand.
+     *
+     * S3-P: NOT while a staged pass's fill is running. During the pass the free rows are the fill's
+     * own capacity -- the staged set is exactly the kind of row this would lower -- and the reserve is
+     * restored at the commit, which closes the window (stage_open / stage_close). */
+    if (stage_pass_) return 0;
+    int64_t need = row_reserve_ - (int64_t)(free_rows_.size() + retiring_.size() + parked_.size());
     if (need <= 0) return 0;
     reserve_cand_.clear();
     for (size_t r = 0; r < row_.size(); ++r) {
@@ -1523,6 +1545,107 @@ int64_t KVNvmeTier::maintain_reserve_locked() {
     for (int64_t i = 0; i < n; ++i)
         if (lower_row(reserve_cand_[(size_t)i].second)) ++done;
     cache_evictions.fetch_add(done);
+    return done;
+}
+
+/* ============================================================ S3-P: the staged pass's row return */
+
+int64_t KVNvmeTier::stage_open() {
+    if (!open_ || !row_cache_) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    stage_pass_ = true;
+    /* RE-ADOPT the policy's parked rows. The bytes are still the block's (nothing is scattered into a
+     * parked row), the block is still final (a freed id's row went to retiring_ instead, forget_row),
+     * and its presence word is -1 -- so publishing the same row for the same block is exact, and it is
+     * not a reuse THE GUARD forbids: no launch can observe a byte that changed. A row that cannot be
+     * re-adopted (the id was re-rowed by a fetch, or became non-final) is freed instead. */
+    int64_t adopt = 0;
+    for (const auto& pr : parked_) {
+        const int32_t b = pr.first, r = pr.second;
+        if (r < 0 || (size_t)r >= row_.size()) continue;
+        KVNvmeRow& x = row_[(size_t)r];
+        if (x.block >= 0) continue;                       /* already re-handed by release_parked */
+        if (b < 0 || (int64_t)b >= blocks_) { free_rows_.push_back(r); continue; }
+        if (row_map_[(size_t)b] >= 0) { free_rows_.push_back(r); continue; }   /* fetched again since */
+        if (!is_final(b)) { free_rows_.push_back(r); continue; }               /* never publish a changed block */
+        x.block  = b;
+        x.pinned = 0;
+        x.kind   = (uint8_t)KVRowKind::Selected;
+        x.lru    = ++clock_;
+        std::atomic_thread_fence(std::memory_order_release);
+        row_map_[(size_t)b] = r;
+        note_ev("stage(readopt)", b, r, 0, 0);
+        ++adopt;
+    }
+    parked_.clear();
+    stage_readopts.fetch_add(adopt);
+    return adopt;
+}
+
+void KVNvmeTier::stage_close() {
+    if (!open_) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    stage_pass_ = false;
+}
+
+int64_t KVNvmeTier::stage_return(const int32_t* blocks, int64_t n) {
+    /* Only inside a window: the caller's statement ("no launch of the pass reads them again") is the
+     * one a staged pass's fill can make, and outside it a row may be the row of a launch in flight. */
+    if (!open_ || !row_cache_ || !stage_pass_ || !blocks || n <= 0) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    int64_t done = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        const int32_t b = blocks[i];
+        if (b < 0 || (int64_t)b >= blocks_) continue;
+        const int32_t r = row_map_[(size_t)b];
+        if (r < 0) continue;
+        KVNvmeRow& x = row_[(size_t)r];
+        if (x.pinned) continue;   /* the step's own written blocks: never the fill's to take */
+        /* The bytes must survive the taking: write-on-eviction puts the block's extent first (with
+         * write-at-completion it is already resident, so this costs nothing), exactly as the policy's
+         * lowering does. Under NOMIRROR a refused write means the row is the block's only copy: keep
+         * it and count it. */
+        const int wrc = store_block(b);
+        if (wrc != RAD_OK && nomirror_) { ++stage_kept; continue; }
+        std::atomic_thread_fence(std::memory_order_release);
+        if (row_map_[(size_t)b] == r) row_map_[(size_t)b] = -1;
+        if (x.kind == (uint8_t)KVRowKind::Prefetched) ++prefetch_drop;
+        x.block  = -1;
+        x.pinned = 0;
+        x.lru    = 0;
+        x.kind   = (uint8_t)KVRowKind::Free;
+        free_rows_.push_back(r);   /* FREE NOW: the fill's next fetch takes it (the caller's statement) */
+        note_ev("stage(return)", b, r, 0, 0);
+        ++done;
+    }
+    stage_returns.fetch_add(done);
+    return done;
+}
+
+int64_t KVNvmeTier::stage_return_any(int64_t n) {
+    if (!open_ || !row_cache_ || !stage_pass_ || n <= 0) return 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    int64_t done = 0;
+    for (int64_t k = 0; k < n; ++k) {
+        const int32_t r = victim_row();
+        if (r < 0) break;   /* every row is pinned (the step's own): nothing the fill may take */
+        const int32_t b = row_[(size_t)r].block;
+        if (b < 0) break;
+        const int wrc = store_block(b);
+        if (wrc != RAD_OK && nomirror_) { ++stage_kept; break; }
+        std::atomic_thread_fence(std::memory_order_release);
+        if (b < blocks_ && row_map_[(size_t)b] == r) row_map_[(size_t)b] = -1;
+        KVNvmeRow& x = row_[(size_t)r];
+        if (x.kind == (uint8_t)KVRowKind::Prefetched) ++prefetch_drop;
+        x.block  = -1;
+        x.pinned = 0;
+        x.lru    = 0;
+        x.kind   = (uint8_t)KVRowKind::Free;
+        free_rows_.push_back(r);
+        note_ev("stage(return-any)", b, r, 0, 0);
+        ++done;
+    }
+    stage_returns.fetch_add(done);
     return done;
 }
 
@@ -1797,6 +1920,15 @@ std::string KVNvmeTier::report() const {
                       (long long)bell_fetches.load(),
                       (long long)bell_refused.load(), (long long)bell_retries.load(),
                       (long long)bell_scans.load(), (long long)lower_kept.load());
+        out += b;
+        /* S3-P: a staged pass's fill -- the rows it re-adopted from the parked list and the ones it
+         * took back inside the pass (each is one CRC-checked re-fetch for a later layer). */
+        std::snprintf(b, sizeof(b),
+                      "\nnvme kv tier stage: window %s, %lld row(s) re-adopted, %lld returned in-pass "
+                      "(%lld kept: no store copy)",
+                      stage_pass_.load() ? "open" : "shut",
+                      (long long)stage_readopts.load(), (long long)stage_returns.load(),
+                      (long long)stage_kept.load());
         out += b;
     }
     if (hot_on_) {

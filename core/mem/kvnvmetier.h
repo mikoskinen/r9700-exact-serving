@@ -105,6 +105,13 @@
  * name, and so does a launch that rings past the bell's capacity or waits past its bound. The
  * mirror's path never arms any of this: with NOMIRROR unset every line here is S2's/S3's.
  *
+ * S3-P, THE STAGED PASS'S ROW RETURN (09.12.), makes a staged pass work with a plane smaller than
+ * the set it stages: at the pass's fill the parked rows are RE-ADOPTED (their blocks published again,
+ * no byte moved) and the reserve is held until the commit, and a row whose block's copies have landed
+ * is released INSIDE the pass so the fill can fetch the next block (see "the staged pass's row return"
+ * below). It never changes a served byte: a taken row's extent stays valid in the store, so a later
+ * layer's need is one CRC-checked re-fetch.
+ *
  * Not here, by design: the scheduler's capacity accounting. The FIT is core/kvstream/tierfit.h and
  * the start line core/kvstream/nvmetier.cpp's nvmetier_fit_report (S4); admission still asks the
  * block manager, and no line of this file decides how many sessions fit. Rows are handed out
@@ -557,6 +564,48 @@ public:
      * view for a report. */
     int64_t cache_target() const { return row_cache_ ? row_reserve_ : 0; }
 
+    /* ================================================== S3-P: the staged pass's row return (09.12.)
+     *
+     * WHY. A staged pass copies ONE layer of every staged block out of the rows into the device stage,
+     * layer after layer, and the HOST builds each layer's DMA list (core/kvstream/stage.cpp). Its only
+     * readers of a row are those lists: a pass on the stage view issues no resolve (arch/common/
+     * rad_block_attn_gated_fp8.h, "a pass on the stage view leaves sel as block ids and never
+     * resolves"), the store names only the step's own written blocks (whose rows the engine reserved
+     * and PINNED -- reserve_rows), and a list is built and waited for on the host. So the moment the
+     * fill of layer L+1 runs is a point where no launch can still name a row layer L's copy read --
+     * the window this family exists for.
+     *
+     *   stage_open()    the fill begins. Every row the policy PARKED (lower_row) is RE-ADOPTED: its
+     *                   block's presence word is published again, the bytes unmoved. Re-publishing the
+     *                   same block into the same row is NOT the reuse THE GUARD forbids -- nothing was
+     *                   scattered into a parked row, so a launch that read the old word and one that
+     *                   reads the new one see one block's bytes (a row lowered because its id was
+     *                   FREED, forget_row, is not re-adopted: it is not in the parked list). This is
+     *                   what keeps a pass whose staged set fits the plane from losing it to the next
+     *                   step's reserve (the 1M cold's NOMIRROR stop: 262,144 staged blocks + 16,384
+     *                   reserve > 270,336 rows). While the window is open maintain_reserve() lowers
+     *                   NOTHING: the free rows are the fill's own capacity, and the reserve is
+     *                   restored at the commit, which closes the window.
+     *   stage_return()  the fill states that the blocks whose copies have just LANDED may have their
+     *                   rows taken back NOW (released inside the pass, not parked to the commit). The
+     *                   caller's statement is that no launch of the pass can read them again; the
+     *                   bytes are not lost -- store_block() writes the extent first and the read
+     *                   invariant (CRC-32C + incarnation) makes a later re-fetch exact -- so the
+     *                   taking is a CACHE event, never a data-path change (rule A, rule B).
+     *   stage_return_any(n)  the same statement for the n least recently used unpinned rows (the fill
+     *                   has not built the layer's list yet: an empty list names nothing).
+     *   stage_close()   the window ends (a pass that does not stage, or the commit).
+     * With the window shut every line of this file is S2's/S3's: a lowered row is parked one commit
+     * and freed at it, and maintain_reserve() runs as before. */
+    int64_t stage_open();
+    void    stage_close();
+    int64_t stage_return(const int32_t* blocks, int64_t n);
+    int64_t stage_return_any(int64_t n);
+    bool    stage_pass() const { return stage_pass_.load(); }
+    std::atomic<int64_t> stage_readopts{0};   /* parked rows a staged fill re-adopted */
+    std::atomic<int64_t> stage_returns{0};    /* rows the fill took back inside the pass (re-fetchable) */
+    std::atomic<int64_t> stage_kept{0};       /* takings refused: the store held no copy (the row stays) */
+
     /* The service thread's lifetime guard (core/kvstream/nvmetier.cpp's bell registry): nonzero
      * while a pass may be inside bell_service(). close() deregisters and waits for it. */
     std::atomic<int> bell_refs{0};
@@ -659,6 +708,11 @@ private:
     std::vector<uint32_t> hot_mark_;   /* by block: the epoch that last named it (a step dedupes) */
     std::vector<int32_t>  hot_ids_;    /* the step's hot set, in pin order (sink, local, selection) */
     std::vector<int32_t>  retiring_;   /* rows lowered since the last per-commit call: free at this one */
+    /* S3-P: the rows lower_row() lowered, as (block, row) -- the policy's parked rows are the ones a
+     * staged pass's fill may re-adopt (stage_open). forget_row's rows are NOT here: their block's
+     * incarnation ended, so their bytes are never published again. */
+    std::vector<std::pair<int32_t, int32_t>> parked_;
+    std::atomic<bool>     stage_pass_{false};     /* a staged pass's fill is running (S3-P) */
     /* S6: frees that landed on a RESERVED row (an ahead-issued step's plan, whose store has not run
      * yet). Applied one commit later, after the recorded step has read the row (this file's
      * forget_block); a re-reservation in between (res_epoch) cancels the free. */
