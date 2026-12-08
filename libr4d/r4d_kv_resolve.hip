@@ -379,8 +379,9 @@ __device__ __forceinline__ unsigned long long* kv_st_base(int32_t* miss_slot, in
  * stamper alone bumps its heat (atomicExch at device scope: one winner a slot a call, the only writer of that heat in step 2),
  * the claim list is sorted in step 3 so the order of claims never reaches the placement, the claim and hit counts are the
  * CAS winners and the first stampers, and the entry cache holds what each entry's lookup read (step 7 re-reads the map for
- * an entry absent then, as kvs_flat 1). The counts go through ctl[14] (claims) and ctl[15] (hits), which no other part of the
- * op uses and which the one-workgroup kernel reads and zeroes in step 1 (ctl ends as libref's). The claim list and the entry
+ * an entry absent then, as kvs_flat 1). The counts go through ctl[14] (claims) and ctl[15] (hits), which the one-workgroup
+ * kernel reads and zeroes in step 1 (ctl ends as libref's). ctl[13] is the strict resolve's latch and nothing else; the
+ * block a strict refusal names is written into the bell header past `fin` (kv_bell_refuse), never into ctl[14]. The claim list and the entry
  * cache sit in the row scratch past the stamp area: `E` ids of claims, then `E` entry values, E = M * pitch (kv_kvm_base;
  * the shim takes this form only when the scratch holds them and the launch has kKvmMinRows..kKvmMaxRows rows). */
 constexpr int kKvmThreads = 256, kKvmU = 4, kKvmMinRows = 16, kKvmMaxRows = 128, kKvmCtlClaims = 14, kKvmCtlHits = 15;
@@ -486,7 +487,8 @@ __global__ __launch_bounds__(kKvmThreads) void kv_rewrite_kernel(
  * declared: an old host that passes `fin` only has no bell there and the launch is today's -- and polls
  * the entry's answer:
  *
- *   header (64 B, at the aligned end of fin)    u32 n   the entries a launch has written
+ *   header (64 B, at the aligned end of fin)    u32 n   nonzero once a launch has rung
+ *                                              i32 refused  the last block refused (word 1)
  *   entry k (16 B, at header + 64)              { i32 block; u32 req; u32 ack; i32 row }
  *
  * The kernel writes block, then req = ack + 1 (a system fence between them), raises the header's n and
@@ -495,10 +497,14 @@ __global__ __launch_bounds__(kKvmThreads) void kv_rewrite_kernel(
  * ack; the kernel copies from that row exactly as from a row the device wrote (S5 writes an extent
  * FROM the row at the block's completion, so rule A's bytes are the same). A refusal (row < 0: no
  * extent, a refused payload, no free row) or a spin past kKvBellSpinNs keeps the strict refusal:
- * ctl[13] latches, ctl[14] names the block, and the engine fails the step by name. Streams order the
- * launches, so an entry has one writer at a time; a launch claims its entries with one shared counter,
- * one per miss that needs one, in [0, kKvBellCap). */
+ * ctl[13] latches, the header's `refused` word names the block, and the engine fails the step by name
+ * (the name is NOT ctl[14]: that word is kvs_flat 2/3's claim counter, read and zeroed by this op's
+ * step 1 -- writing it here corrupted the next launch's claim count). Streams order the launches, so
+ * an entry has one writer at a time; a launch claims its entries with one shared counter, one per miss
+ * that needs one, in [0, kKvBellCap). A lossy raise of `n` only delays an entry's service, never loses
+ * it: the host keeps the largest n it has seen AND sweeps the whole capacity every few passes. */
 constexpr int kKvBellAlign = 64, kKvBellHeader = 64, kKvBellCap = 4096, kKvBellEntry = 16;
+constexpr int kKvBellRefusedOff = 4;   /* the header's word 1: the block the last refusal named */
 constexpr unsigned long long kKvBellSpinNs = 2000000000ull;   /* 2 s; the service polls at 200 us */
 struct KvBellEnt {
     volatile int32_t  block;
@@ -506,6 +512,8 @@ struct KvBellEnt {
     volatile uint32_t ack;
     volatile int32_t  row;
 };
+static_assert(sizeof(KvBellEnt) == (size_t)kKvBellEntry,
+              "the doorbell entry is the host's layout (core/mem/kvnvmetier.h, the doorbell)");
 /* Lane 0's request for block `b` in entry `slot`; the row, or -1 when nothing answered. */
 __device__ __forceinline__ int kv_bell_ask(const uint8_t* fin, int blocks, int slot, int b) {
     if (!fin || slot < 0 || slot >= kKvBellCap) return -1;
@@ -515,8 +523,9 @@ __device__ __forceinline__ int kv_bell_ask(const uint8_t* fin, int blocks, int s
     ent->block = b;
     __threadfence_system();                       /* the block id before the request that names it */
     ent->req = req;
-    /* The scan bound, raised monotonically enough: the host keeps the largest n it has seen, so a
-     * smaller value written after a larger one only loses that entry's early service. */
+    /* The scan bound (this launch's entry count). The raise races between warps and can lose a larger
+     * value; the host therefore also sweeps the WHOLE capacity every few passes, so a lost raise only
+     * delays that entry's service (the kernel's 2 s spin is the bound), never loses it. */
     if ((uint32_t)(slot + 1) > *(volatile uint32_t*)hdr) *(volatile uint32_t*)hdr = (uint32_t)(slot + 1);
     __threadfence_system();
     /* kv_now() is the kernel's clock (ns on the card; 0 in the host emulator, where the launch has no
@@ -525,7 +534,24 @@ __device__ __forceinline__ int kv_bell_ask(const uint8_t* fin, int blocks, int s
     for (unsigned long long it = 0; ent->ack != req; ++it) {
         if (kv_now() - t0 > kKvBellSpinNs || it > 4000000ull) return -1;
     }
+    /* The answer is the host's row, written before its ack (the service's release fence); this fence
+     * is the matching acquire, so the row word is not read stale. */
+    __threadfence_system();
     return ent->row;
+}
+
+/* Name the block a strict refusal stops on in the header's `refused` word (kKvBellRefusedOff): the
+ * engine reads it back through the tier (rad_kv_nvme_refused_block). A launch with no `fin` operand
+ * has no bell to name it in and keeps ctl[14]. */
+__device__ __forceinline__ void kv_bell_refuse(const uint8_t* fin, int blocks, int b, int32_t* ctl) {
+    if (fin) {
+        volatile uint8_t* const hdr = (volatile uint8_t*)(fin + (size_t)(((blocks + kKvBellAlign - 1) / kKvBellAlign) * kKvBellAlign));
+        *(volatile int32_t*)(hdr + kKvBellRefusedOff) = b;
+        __threadfence_system();
+        if (*(volatile uint32_t*)hdr == 0) *(volatile uint32_t*)hdr = 1u;   /* live even if no entry was claimed */
+    } else {
+        ctl[14] = b;
+    }
 }
 
 /* fn4 kvs_fix (Qwen loop round 54, QUEUE Q105, lever KVX; Fix = true): the passes a call with a miss makes over EVERY ring slot,
@@ -1305,8 +1331,8 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
      * KV tier's doorbell"): the service thread fetches the block's extent into a free row and the copy
      * reads it, so the row is a cache entry, not a requirement. A miss the service cannot answer -- no
      * extent, a refused payload, no free row, or no answer within its bound -- keeps the old refusal:
-     * the copy is skipped and ctl[13] latches (ctl[14] naming the block), so the engine fails the step
-     * by name instead of serving bytes the store does not hold.
+     * the copy is skipped and ctl[13] latches (the bell header's word 1 naming the block), so the
+     * engine fails the step by name instead of serving bytes the store does not hold.
      *
      * NOT FINAL (the optional `fin` map, u8 [blocks]): a ROW ALWAYS WINS -- a block the map names a
      * row for is copied from it exactly as today, final or not (the step's own partial tail block is
@@ -1344,7 +1370,7 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
                 if (kv_not_final(b)) continue;   /* NOT FINAL: the ring's bytes, no copy, no latch */
                 const int row = kv_bell_row(b);  /* S3: the service fetches the extent into a row */
                 if (row < 0) {                   /* no extent / refused / no room / no answer */
-                    if (lane == 0) { ctl[13] = 1; ctl[14] = b; }   /* FINAL: the strict refusal */
+                    if (lane == 0) { kv_bell_refuse(fin, blocks, b, ctl); ctl[13] = 1; }   /* FINAL: the strict refusal */
                     continue;
                 }
                 s8 = plane + (size_t)row * bbytes;
@@ -1370,7 +1396,7 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
                 if (kv_not_final(b)) continue;   /* NOT FINAL: the ring's bytes, no copy, no latch */
                 const int row = kv_bell_row(b);  /* S3: the service fetches the extent into a row */
                 if (row < 0) {                   /* no extent / refused / no room / no answer */
-                    if (lane == 0) { ctl[13] = 1; ctl[14] = b; }   /* FINAL: the strict refusal */
+                    if (lane == 0) { kv_bell_refuse(fin, blocks, b, ctl); ctl[13] = 1; }   /* FINAL: the strict refusal */
                     continue;
                 }
                 src = plane + (size_t)row * bbytes;

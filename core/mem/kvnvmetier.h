@@ -256,8 +256,10 @@ public:
      *
      * S3: the allocation continues past the map with the DOORBELL (bell_bytes(), "the doorbell"
      * below), at final_map() + align_up(blocks, 64) -- which is where the resolve kernel looks for it
-     * under STRICT. The operand's declared extent stays `blocks` bytes; the kernel only reads that
-     * extent's map. */
+     * under STRICT. The operand's declared extent stays `blocks` bytes: the kernel READS only that
+     * extent's map and WRITES the bell past it, into this same allocation -- deliberate, and the
+     * reason only this tier may issue the STRICT form (a host that passed a `blocks`-byte map of its
+     * own would be written past; an operand-extent checker would flag it). */
     const uint8_t* final_map() const { return final_; }
 
     /* Layer l's row plane: [rows][block_bytes]. Null when the plane is unbound. This is the pointer
@@ -516,23 +518,32 @@ public:
      * The layout, shared with libr4d's kv_resolve_kernel (r4d_kv_resolve.hip, "the doorbell"):
      *
      *   final_[blocks]                        the finality map (the resolve's `fin` operand)
-     *   align_up(blocks, 64)                  the header: u32 n = the entries this launch wrote
+     *   align_up(blocks, 64)                  the header: u32 n (nonzero once rung), i32 refused
+     *                                         (word 1: the block the last strict refusal named)
      *   +64                                   entries[k], 16 B: { i32 block; u32 req; u32 ack; i32 row }
      *
      * The kernel writes block, then req = ack + 1 (a release), then raises n; the service finds every
      * entry with req != ack, answers row (>= 0) or a negative refusal, then ack = req. Streams order
      * the launches, so one entry has one writer at a time; a stale entry has req == ack and is
-     * skipped, and the scan bound only ever grows (bell_scan_), so a launch that writes a smaller n
-     * after a larger one hurts nothing. */
+     * skipped. The kernel's raise of n is a lossy read-modify-write across warps, so this side scans
+     * up to the largest n seen AND sweeps the whole capacity every 16th pass: a lost raise delays an
+     * entry's service by a few ms, never loses it. */
     static constexpr int64_t kBellAlign  = 64;    /* the doorbell's offset alignment past the finality map */
-    static constexpr int64_t kBellHeader = 64;    /* u32 n (this launch's entry count), then spare */
+    static constexpr int64_t kBellHeader = 64;    /* u32 n, then i32 refused, then spare */
+    static constexpr int64_t kBellRefusedOff = 4; /* the header's word 1: the last refused block */
     static constexpr int64_t kBellCap    = 4096;  /* entries; a launch that needs more latches by name */
     static constexpr int64_t kBellEntry  = 16;
     /* The doorbell's bytes for an id space (`blocks`), as open() allocates them. 0 off. */
     static int64_t bell_bytes(int64_t blocks);
     /* Service every pending entry on the doorbell: read each block's extent into a FREE row, publish
-     * the row map, answer. Returns the entries served. Thread: the service thread; takes mu_. */
+     * the row map, answer. Returns the entries served. Thread: the service thread; takes mu_. An
+     * entry whose extent is claimed but whose completion has not been applied yet (a write still in
+     * flight) is left PENDING -- the next pass retries it -- so a just-completed block is never
+     * answered FAILED; the kernel's spin bounds the wait. */
     int64_t bell_service();
+    /* The block the last strict refusal named (the bell header's word 1), or -1. Read by the engine
+     * when ctl[13] latches; the name is NOT ctl[14] (kvs_flat's claim counter). */
+    int32_t last_refused_block() const;
     /* Whether this tier has a doorbell (NOMIRROR + the row cache). */
     bool bell_armed() const { return bell_n_ != nullptr; }
     /* The free rows the reserve must leave for the next step's build and misses (0 = the cache off). */
@@ -553,7 +564,9 @@ public:
     std::atomic<int64_t> bell_fetches{0};      /* blocks the doorbell fetched into rows */
     std::atomic<int64_t> bell_refused{0};      /* entries answered FAILED (no row: absent, bad, no room) */
     std::atomic<int64_t> bell_scans{0};        /* service passes that found a pending entry */
+    std::atomic<int64_t> bell_retries{0};      /* entries left pending (an extent still being written) */
     std::atomic<int64_t> cache_evictions{0};   /* rows maintain_reserve() lowered to keep the reserve */
+    std::atomic<int64_t> lower_kept{0};        /* lowerings refused: under NOMIRROR the store had no copy */
     std::atomic<int64_t> cache_hits{0};        /* ensure() hits on a row the cache kept */
 
     std::string report() const;
@@ -595,7 +608,11 @@ private:
     int32_t victim_row() const;
     /* Lower a row from the map (the reuse-delay half of THE GUARD): store the block, drop its
      * presence word, and park the row until the next complete_blocks/hot_step. Caller holds mu_. */
-    void    lower_row(int32_t row);
+    /* Lower a row: its block's bytes to the store (write-on-eviction), then the presence word, then
+     * the row is parked. False when the row was KEPT: under NOMIRROR the store refused the write, so
+     * the row is the block's only copy and freeing it would lose the block (the mirror's mode keeps
+     * today's behavior -- the mirror still holds the bytes). */
+    bool    lower_row(int32_t row);
     /* Drop a row from the map WITHOUT writing its block anywhere: the bytes are not the block's
      * (another incarnation's or not final), so write-on-eviction would publish the wrong payload.
      * Publishes the lowered presence word and parks the row like lower_row. Caller holds mu_. */
@@ -605,13 +622,15 @@ private:
     /* S3's row cache: lower unpinned rows until `row_reserve_` rows are free or parked. Caller holds mu_. */
     int64_t maintain_reserve_locked();
     /* One doorbell entry's fetch: the block's extent into a FREE row (never a victim: a launch in
-     * flight may name one). RAD_OK with the row published; RAD_E_* otherwise, no row made. Caller
-     * holds mu_. */
-    int     bell_fetch(int32_t block, int32_t* row);
+     * flight may name one). RAD_OK with the row published; RAD_E_* otherwise, no row made. `*retry`
+     * is set when the block's extent is still being written: the entry must stay PENDING (the next
+     * pass retries), not be answered FAILED. Caller holds mu_. */
+    int     bell_fetch(int32_t block, int32_t* row, bool* retry);
     /* The doorbell's state, null unless NOMIRROR + the row cache. */
     uint8_t*  bell_hdr_ = nullptr;    /* align_up(blocks, 64) past final_ */
     uint32_t* bell_n_ = nullptr;      /* the header's word 0 */
-    int64_t   bell_scan_ = 0;         /* the largest entry count this side has scanned (monotone) */
+    int64_t   bell_scan_ = 0;         /* the largest entry count a launch has published (monotone) */
+    int       bell_pass_ = 0;         /* passes since the last whole-capacity sweep (every 16th) */
     bool      row_cache_ = false;     /* Cfg::row_cache under NOMIRROR */
     int64_t   row_reserve_ = 0;       /* Cfg::row_reserve (or the default) when the cache is armed */
     /* maintain_reserve()'s scratch: (stamp, row), reused so a commit does not allocate. */

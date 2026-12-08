@@ -1689,7 +1689,12 @@ static const RadOperandSpec oKvResolve[] = {
  * placement, the same maps and counters. `final` (optional, u8 [blocks]) is the tier's finality map:
  * 1 = the block's bytes are final. Under STRICT a placed block with no row is refused only when it is
  * FINAL; a block that is not final is a cache event (its bytes belong to the ring), so the copy is
- * skipped and nothing latches. Absent: today's launch, byte for byte. */
+ * skipped and nothing latches. A FINAL block with no row RINGS the tier's doorbell, which lives past
+ * the map in the SAME pinned allocation, at fin + align_up(blocks, 64) (core/mem/kvnvmetier.h, "the
+ * doorbell"): the operand's declared extent stays `blocks` bytes, and only this op's host (the tier)
+ * allocates the bell past it -- an operand-extent checker on another host would see the kernel's bell
+ * writes as out of bounds, which is why the tier is the only issuer of the STRICT form. Absent:
+ * today's launch, byte for byte. */
 static const RadOperandSpec oKvResolveRows[] = {
     { "sel",        RAD_OPD_INOUT, 0 },
     { "nsel",       RAD_OPD_IN,    0 },

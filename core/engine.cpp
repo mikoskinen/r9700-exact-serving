@@ -2440,7 +2440,9 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
             }
         }
     }
-    if (stream_tier_fetched_ > 0 && (request_end || prefill_done)) {
+    /* NOMIRROR prints even when this step's driver fetched nothing: the doorbell's own counters (fetched
+     * / refused / retried) are the S3 line's evidence and they move independently of the driver. */
+    if ((stream_tier_fetched_ > 0 || nvmetier_nomirror()) && (request_end || prefill_done)) {
         /* A REPORT, not a step log: at a served rate this fired twice a request and drowned the
          * engine log (the 07.12 AgentX: ~2 lines a request). Once a minute, or every request under
          * RADIANCE_KV_NVME_VERBOSE=1; the counters are cumulative, so a quiet run still reports
@@ -2475,13 +2477,21 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
         const int32_t* c = stream_ctl_p_ + i * 16;
         if (c[13] != 0) {
             const KVGroupPlan* gp = ranks_[0]->kv.plan((int32_t)b->kv[i].group);
+            /* The block the kernel named: the doorbell's header under NOMIRROR (the kernel writes it
+             * there, not into ctl[14] -- that word is kvs_flat's claim counter), the ctl word for a
+             * launch with no bell. */
+            int32_t refused = c[14];
+            if (rad_kv_nvme_refused_block) {
+                const int32_t b2 = rad_kv_nvme_refused_block((const void*)sv);
+                if (b2 >= 0) refused = b2;
+            }
             /* BLKDBG: the refused block's history with the actor of every transition. */
-            if (rad_kv_nvme_dump_block) rad_kv_nvme_dump_block((const void*)sv, (long long)c[14]);
+            if (rad_kv_nvme_dump_block) rad_kv_nvme_dump_block((const void*)sv, (long long)refused);
             RAD_ERR("nvme kv tier: the strict resolve refused block %d with no row (group '%s', step "
                     "%d): the selection names a block the tier can hold neither in a row nor from the "
                     "store, so the step is served from neither. Check RADIANCE_KV_NVME_ROWS >= the "
                     "ring's slots + --max-num-seqs, and that the prefix cache's adoption is off (an "
-                    "adopted block has no row)", c[14], gp ? gp->name.c_str() : "?", b->step);
+                    "adopted block has no row)", refused, gp ? gp->name.c_str() : "?", b->step);
             return RAD_E_STATE;
         }
     }

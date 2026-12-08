@@ -209,11 +209,14 @@ int KVNvmeTier::open(const Cfg& c) {
         bell_hdr_ = nullptr;
         bell_n_   = nullptr;
         bell_scan_ = 0;
+        bell_pass_ = 0;
         if (row_cache_) {
             /* The doorbell's header, at the map's aligned end; the entries follow it and are zeroed
              * with the rest (req == ack == 0 there is "nothing pending"). */
             bell_hdr_ = final_ + (c.blocks + kBellAlign - 1) / kBellAlign * kBellAlign;
             bell_n_   = (uint32_t*)bell_hdr_;
+            /* No refusal named yet: -1 (0 is a block id). The kernel writes the block it refused. */
+            *(int32_t*)(bell_hdr_ + kBellRefusedOff) = -1;
         }
     }
     ext_inc_.assign((size_t)c.blocks, 0);
@@ -324,6 +327,7 @@ void KVNvmeTier::close() {
         bell_hdr_ = nullptr;
         bell_n_ = nullptr;
         bell_scan_ = 0;
+        bell_pass_ = 0;
         row_cache_ = false;
         row_reserve_ = 0;
         reserve_cand_.clear();
@@ -1453,16 +1457,22 @@ int32_t KVNvmeTier::victim_row() const {
     return best;
 }
 
-void KVNvmeTier::lower_row(int32_t row) {
+bool KVNvmeTier::lower_row(int32_t row) {
     note_ev("lower_row(hot LRU)", row_[(size_t)row].block, row, 0, 0);
     KVNvmeRow& r = row_[(size_t)row];
     const int32_t b = r.block;
     if (b >= 0) {
         /* The bytes are not lost by the reuse: several layers of the block are gathered into the
-         * store first (write-on-eviction). If the store cannot take them -- every extent still
-         * writing -- the block's bytes are still in the host mirror, which is S2's/S3's authority;
-         * the next fill reads them from there. */
-        (void)store_block(b);
+         * store first (write-on-eviction). With the mirror a refused write is harmless (the mirror
+         * still holds the bytes, S2's authority, and the next fill reads them from there); with
+         * NOMIRROR the row IS the copy, so a refused write keeps the row instead of losing the
+         * block. (A completion writes its block's extent -- WRITE_AT_COMPLETION -- so the served
+         * shape's lowerings find the extent resident and this never fires there.) */
+        const int wrc = store_block(b);
+        if (wrc != RAD_OK && nomirror_) {
+            ++lower_kept;
+            return false;
+        }
         /* Lower the presence word AFTER the bytes are safe, with the same release order S2 publishes
          * them in. The row itself is re-handed no earlier than hot_step(e + 1): THE GUARD, header. */
         std::atomic_thread_fence(std::memory_order_release);
@@ -1474,6 +1484,7 @@ void KVNvmeTier::lower_row(int32_t row) {
     r.lru    = 0;
     r.kind   = (uint8_t)KVRowKind::Free;
     retiring_.push_back(row);   /* free at the next per-commit call (hot_step / complete_blocks), never in this one */
+    return true;
 }
 
 /* ============================================================ S3: the row cache (design §4 S3) */
@@ -1508,13 +1519,16 @@ int64_t KVNvmeTier::maintain_reserve_locked() {
     const int64_t n = std::min<int64_t>(need, (int64_t)reserve_cand_.size());
     if (n < (int64_t)reserve_cand_.size())
         std::nth_element(reserve_cand_.begin(), reserve_cand_.begin() + (size_t)n, reserve_cand_.end());
-    for (int64_t i = 0; i < n; ++i) lower_row(reserve_cand_[(size_t)i].second);
-    cache_evictions.fetch_add(n);
-    return n;
+    int64_t done = 0;
+    for (int64_t i = 0; i < n; ++i)
+        if (lower_row(reserve_cand_[(size_t)i].second)) ++done;
+    cache_evictions.fetch_add(done);
+    return done;
 }
 
-int KVNvmeTier::bell_fetch(int32_t block, int32_t* row) {
+int KVNvmeTier::bell_fetch(int32_t block, int32_t* row, bool* retry) {
     if (row) *row = -1;
+    if (retry) *retry = false;
     if (block < 0 || (int64_t)block >= blocks_) return RAD_E_INVAL;
     if (bad_[(size_t)block]) return RAD_E_STATE;
     const int32_t have = row_map_[(size_t)block];
@@ -1524,6 +1538,17 @@ int KVNvmeTier::bell_fetch(int32_t block, int32_t* row) {
         return RAD_OK;
     }
     if (!is_final(block)) return RAD_E_STATE;   /* the kernel never rings one: never a snapshot */
+    /* THE IN-FLIGHT WRITE: a completion claims the block's extent before its write lands, and the
+     * incarnation this side validates against (ext_inc_) is published by drain() when the write
+     * completes. A claimed extent with no published incarnation is therefore a write still in
+     * flight -- answer nothing yet and let the next pass retry. (A failed or stale write is
+     * published by the drain too: its extent is dropped or re-owned, so extent_of goes -1 or the
+     * incarnation turns nonzero and the fill below reaches its own verdict.) Without this the
+     * service answered FAILED for a block the store was about to hold and the kernel latched. */
+    if (ext_inc_[(size_t)block] == 0 && store_.extent_of((uint64_t)block) >= 0) {
+        if (retry) *retry = true;
+        return RAD_E_STATE;
+    }
     /* A FREE row, never a victim: the service runs while the step's launches are in flight, and a
      * row it took back could still be named by one of them (THE GUARD's hazard). The reserve
      * maintain_reserve() keeps is what makes this find a row; a miss without one is answered FAILED
@@ -1544,29 +1569,58 @@ int KVNvmeTier::bell_fetch(int32_t block, int32_t* row) {
 
 int64_t KVNvmeTier::bell_service() {
     if (!open_ || !bell_n_) return 0;
-    std::lock_guard<std::mutex> lk(mu_);
-    /* The kernel's request count (a plain store after a system fence; see the header's layout).
-     * The scan bound only grows: a stale entry has req == ack and is skipped, so scanning past the
-     * current launch's count costs a few reads and serves nothing. */
+    /* A lock- and store-free peek first. n is the largest count a launch has published (the kernel's
+     * raise is a racy read-modify-write, so a smaller value can be written last): scan up to the
+     * largest n seen, and sweep the WHOLE capacity every 16th pass -- a lost raise then costs that
+     * entry a few ms of service delay, never a lost entry. A tier that never rang returns here. */
     const uint32_t n = *(volatile uint32_t*)bell_n_;
     if ((int64_t)n > bell_scan_) bell_scan_ = (int64_t)n;
-    int64_t served = 0;
+    if (bell_scan_ == 0) return 0;
+    int64_t lim = bell_scan_;
+    if (++bell_pass_ >= 16) { bell_pass_ = 0; lim = kBellCap; }
+    if (lim > kBellCap) lim = kBellCap;
     volatile uint32_t* const ent = (volatile uint32_t*)(bell_hdr_ + kBellHeader);
-    for (int64_t k = 0; k < bell_scan_ && k < kBellCap; ++k) {
+    bool pending = false;
+    for (int64_t k = 0; k < lim && !pending; ++k)
+        pending = ent[4 * k + 1] != ent[4 * k + 2];   /* req != ack: an unanswered entry */
+    if (!pending) return 0;
+    /* The store's completions are applied before a fill validates an extent (ext_inc_); drain()
+     * takes mu_ itself, so it runs before the lock. fill_row's scratch (stage_) is under mu_. */
+    (void)drain();
+    std::lock_guard<std::mutex> lk(mu_);
+    int64_t served = 0;
+    for (int64_t k = 0; k < lim; ++k) {
         volatile uint32_t* const e = ent + (size_t)(4 * k);
         const uint32_t req = e[1];
         if (req == e[2]) continue;                 /* answered, or never written */
+        std::atomic_thread_fence(std::memory_order_acquire);   /* the block, before the req naming it */
         const int32_t block = (int32_t)e[0];
         int32_t row = -1;
-        const int rc = bell_fetch(block, &row);
+        bool retry = false;
+        const int rc = bell_fetch(block, &row, &retry);
+        if (retry) {
+            /* The extent is still being written: leave the entry pending but keep working through
+             * the rest of the bell (the kernel polls every entry; a stalled one does not gate the
+             * others). It is retried on the next pass. */
+            ++bell_retries;
+            continue;
+        }
         if (rc != RAD_OK) ++bell_refused;
         e[3] = (uint32_t)(rc == RAD_OK ? row : -1);   /* the answer... */
         std::atomic_thread_fence(std::memory_order_release);
         e[2] = req;                                    /* ...then the echo the kernel polls */
         ++served;
+        /* One pass's hold on mu_ is bounded: the step thread's commit takes it too. */
+        if (served >= 16) break;
     }
     if (served) ++bell_scans;
     return served;
+}
+
+int32_t KVNvmeTier::last_refused_block() const {
+    if (!bell_hdr_) return -1;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return *(volatile int32_t*)(bell_hdr_ + kBellRefusedOff);
 }
 
 int KVNvmeTier::hot_step(const HotSet& s, int64_t* fetched, int64_t* missing) {
@@ -1732,7 +1786,8 @@ std::string KVNvmeTier::report() const {
     if (row_cache_) {
         std::snprintf(b, sizeof(b),
                       "\nnvme kv tier cache: reserve %lld rows (%lld free), lowered %lld, hits %lld, "
-                      "doorbell %lld fetched (%lld refused, %lld scans)",
+                      "doorbell %lld fetched (%lld refused, %lld retried, %lld scans), "
+                      "%lld lowering(s) kept (no store copy)",
                       (long long)row_reserve_,
                       (long long)([this] {
                           std::lock_guard<std::mutex> lk(mu_);
@@ -1740,7 +1795,8 @@ std::string KVNvmeTier::report() const {
                       }()),
                       (long long)cache_evictions.load(), (long long)cache_hits.load(),
                       (long long)bell_fetches.load(),
-                      (long long)bell_refused.load(), (long long)bell_scans.load());
+                      (long long)bell_refused.load(), (long long)bell_retries.load(),
+                      (long long)bell_scans.load(), (long long)lower_kept.load());
         out += b;
     }
     if (hot_on_) {

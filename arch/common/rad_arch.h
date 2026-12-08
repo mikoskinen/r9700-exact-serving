@@ -1263,6 +1263,10 @@ extern "C" const int32_t* rad_kv_nvme_rows(const void* st, long long layer, long
  * a core without the tier answers null and the launch is today's. */
 extern "C" const uint8_t* rad_kv_nvme_final_map(const void* st, long long* blocks)
     __attribute__((weak));
+/* The block the tier's strict resolve last refused (the doorbell header's word 1; the kernel does not
+ * write it into ctl[14], which is kvs_flat's claim counter). -1 when the tier has no doorbell. Weak,
+ * like the rest: a core without the tier answers nothing and the engine keeps its ctl word. */
+extern "C" int32_t        rad_kv_nvme_refused_block(const void* st) __attribute__((weak));
 /* Read once: the resolve's form is fixed at declare, so it must not change under a live program. */
 inline bool kv_resolve_rows_on() {
     static const bool on = rad_kv_nvme_on != nullptr && rad_kv_nvme_on() == 1;

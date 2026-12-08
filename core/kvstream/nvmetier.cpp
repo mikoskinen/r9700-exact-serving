@@ -75,15 +75,15 @@ struct BellRegistry {
     std::thread              th;
     std::atomic<bool>        stop{false};
     bool                     started = false;
-    ~BellRegistry() {
-        stop.store(true, std::memory_order_relaxed);
-        if (th.joinable()) th.join();
-    }
 };
 
 BellRegistry& bell_registry() {
-    static BellRegistry r;
-    return r;
+    /* LEAKED on purpose: the tiers live in another static map (g_e) whose destructors run at process
+     * exit and call close() -- which calls the detach hook. A registry that died first would be used
+     * after its destruction; one that outlives the process is never used again (the thread is killed
+     * with the process, and the tiers are detached as they close). */
+    static BellRegistry* const r = new BellRegistry;
+    return *r;
 }
 
 void bell_loop() {
@@ -588,7 +588,10 @@ std::string nvmetier_fit_report(const KVManager& kv) {
         const KVTierFitOut f = kv_tier_fit(in);
         out += fmt("nvme kv tier fit: group '%s', mirror %s; block %lld tokens, pitch %lld B "
                    "(a row %lld B); TIER_CACHE_GiB %.3f (rows %lld x %lld B + index %lld B x %lld ids), "
-                   "store %lld GiB -> %lld blocks = %lld tokens (%.2f x 1M; %.3f GiB a 1M)%s\n",
+                   "store %lld GiB -> %lld blocks = %lld tokens (%.2f x 1M; %.3f GiB a 1M); the plan's "
+                   "%lld block(s) are the old rule's rows (admitted tokens / %lld) -- with the row cache "
+                   "the requirement is the ring's %lld block(s) + one row a sequence + "
+                   "RADIANCE_KV_NVME_RESERVE, the rest lives in the store%s\n",
                    p.name.c_str(),
                    in.mirror ? "on -- the tier is a cache; the kit keeps its mirror term"
                              : "off -- the host term loses the mirror and gains TIER_CACHE",
@@ -599,6 +602,8 @@ std::string nvmetier_fit_report(const KVManager& kv) {
                    (long long)(store_bytes >> 30), (long long)f.blocks, (long long)f.tokens_store,
                    (double)f.tokens_store / (double)unit,
                    (double)f.store_bytes_per_1m / (double)((int64_t)1 << 30),
+                   (long long)p.n_blocks, (long long)(p.block_size > 0 ? p.block_size : 1),
+                   (long long)p.n_slots,
                    in.mirror ? " (the store bound is informational until NOMIRROR; the kit still subtracts "
                                "TIER_CACHE_GiB, the row cache exists with the mirror on)"
                              : "; the kit: KVS_CTX <= the store's tokens, host term fixed at TIER_CACHE");
@@ -657,4 +662,17 @@ extern "C" void rad_kv_nvme_dump_block(const void* st, long long block) {
 
 extern "C" int rad_kv_nvme_fetch(const void* st, const int32_t* ids, long long n) {
     return rad::nvmetier_fetch((const RadKVStream*)st, ids, (int64_t)n);
+}
+
+/* The block a strict refusal named. The kernel writes it into the doorbell's header (word 1), NOT
+ * into ctl[14] -- that word is kvs_flat 2/3's claim counter, read and zeroed by the resolve's own
+ * step 1, so a block id there corrupted the next launch's claim count. -1 when the tier has no bell
+ * (the engine then keeps the ctl word it read). */
+extern "C" int32_t rad_kv_nvme_refused_block(const void* st) {
+    if (!rad::nvmetier_on()) return -1;
+    const rad::Geom g = rad::geom_of((const RadKVStream*)st);
+    if (g.blocks <= 0) return -1;
+    std::lock_guard<std::mutex> lk(rad::g_mu);
+    rad::Entry* e = rad::entry_locked((const RadKVStream*)st, g);
+    return e ? e->tier.last_refused_block() : -1;
 }

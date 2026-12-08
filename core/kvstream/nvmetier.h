@@ -243,3 +243,6 @@ extern "C" int         rad_kv_nvme_fetch(const void* st, const int32_t* ids, lon
 extern "C" int         rad_kv_nvme_is_final(const void* st, long long block);
 /* BLKDBG: dump one block's row-map history (the strict refusal calls it; weak in the engine). */
 extern "C" void        rad_kv_nvme_dump_block(const void* st, long long block);
+/* The block the tier's strict resolve last refused (the doorbell header's word 1; the kernel does not
+ * write it into ctl[14], which is kvs_flat's claim counter). -1 when the tier has no doorbell. */
+extern "C" int32_t     rad_kv_nvme_refused_block(const void* st);
