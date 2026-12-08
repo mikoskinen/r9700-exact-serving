@@ -139,7 +139,7 @@ copy); with WRITE_AT_COMPLETION (the kit's form) the extent is resident and that
 | kvx_pieces_test | PASS | 14,005 checks / 2,000 cases, 0 FAIL |
 | ref_test | 330 cases ok, 8 KNOWN drift failures | kv_resolve_rows cases both ok; the 8 are the tree's unchanged op_vocabulary (274 vs 282), rope_rows and 6 sweep-geometry |
 
-### The gate (NOT run here: gpu01 has another owner)
+### The gate (RUN 08.12. on gpu01: both cells stop in the 1M cold, by name -- see the run below)
 
 Install the binaries (new names; the kit's pins and MD5SUMS untouched), then run `gatec-s3.sh` with
 the F script's override hooks:
@@ -178,13 +178,45 @@ capped at rows/2), priced as rows x 22528 B a rank. The F script has no `KVNVME_
 yet: add `[ -n "${KVNVME_RESERVE:-}" ] && LEVENV="$LEVENV RADIANCE_KV_NVME_RESERVE=$KVNVME_RESERVE"`
 beside its `KVNVME_ROWS` line (a one-line kit edit).
 
+### The run (08.12. 10:34-11:02 EET, `gatec-s3d.sh` -- `gatec-s3.sh`'s copy with cell 2 at **40 GiB**
+(4 x 40 GiB = 172 GB fits gpu01 /data's 219 GB free; the 4 x 64 GiB cell needs 256 GiB) and the
+per-rank store file removed before each cell)
+
+Both cells pass every pre-measurement gate, then stop in the 1M cold by name:
+
+* **cell 1 `s3-nm32ax`** (NOMIRROR 32 GiB, rows 270,336, KVS_CTX 5,592,404 / BKS 4,543,828): SMOKE rc 0,
+  7/7 phases; identity id-a1, id-c8, long-a1, long-c8 IDENTICAL and rule B (a1 vs c8) identical;
+  loadid32 20/20 identical; then `THE 1M CELL ... COLDGATE FAILED ... rc 5` at **step 4146**:
+  `E kv streaming: a prefill stage block 15872 has no row in the NVMe tier (NOMIRROR): the stage
+  cannot be filled from the store, so the step fails by name` -> the CST stage refusal (`a translated
+  range of the pass lies outside the layer's mirror row or the stage`) -> engine exit 70; END CB rc 6.
+  mb, cold 16k / 64k and AgentX never ran (the runner stops the cell on the strict failure).
+* **cell 2 `s3-nm40ax`** (NOMIRROR 40 GiB, the 10 x 1M plan, KVS_CTX 6,990,504 / BKS 5,941,928): the
+  same -- SMOKE 7/7, identity + rule B identical, loadid32 20/20, the same named refusal at **step
+  4103**, END CB rc 6.
+* **The doorbell was never exercised**: every tick reads `doorbell 0 fetched (0 refused, 0 retried,
+  0 scans)`; 0 latched steps; `blocks this step writes have no row` 0, `strict resolve refused` 0,
+  `HISTORY block` 0. The wall is the **prefill stage fill** (lever CST / the KVS staging), a path that
+  reads the tier's rows directly and has no fetch fallback -- not the resolve's doorbell. The s5fin
+  baseline passes the same 1M cell on the same store size (COLDGATE 644.58 s, COLDSERVED 255.1 s), so
+  this is an S3-side (or S3 libr4d line) failure.
+* Binaries of the run: core radiance-fom (36fea011), libr4d-fom **073338e3** (built from qwen4-qnvme-l
+  at 17ad07ad in `bld-foml`), plugins / libref / libavx s5fin. An attribution probe confirmed the
+  pair: fom core + s5fin libr4d passes the smoke 7/7; fom core + the old qwen libr4d (ca5dae5a) is
+  refused at load (`kv_resolve_rows ... 10 operands vs 11`).
+
 ### Open items (after this resume)
 
-1. The qwen-port libr4d must carry the four kernel deltas (the header's refused word + kv_bell_refuse,
-   the acquire fence after the ack, the static_assert, and the comment) before the gate builds its
-   LIBF; the current dirty tree has the older hunk (writes ctl[14] -- the engine's fallback still
-   names the block, but the claim-counter landmine stays).
-2. The head-mate store dedup (design §2: a pair writes once) -- the doubling above.
-3. libref's bell model (item 7).
-4. M2 (latch + rollback) if the gate's latched count is not 0.
-5. The row sizing `R` computation (item 8).
+1. **DONE (08.12.)**: the four kernel deltas are committed on qwen4-qnvme-l (**17ad07ad**): the bell
+   header's refused word via `kv_bell_refuse` (never ctl[14]), the acquire fence after the ack, the
+   16-byte static_assert and the comment; the staged libr4d is **073338e3**. Build it in **bld-foml**
+   (a fresh configure): `bld-l-qnvme` is a MIXED build dir -- its objects came from more than one
+   source state (r4d_model_bf16.hip.o 500,528 B there vs 499,744 B in bld-foml, same source file), and
+   a build there links stale objects whose libr4d the engine then refuses at issue
+   (`kv_store_streamed_rows ... invalid argument`).
+2. **NEW**: the prefill stage fill (lever CST / the KVS staging) must fill a missing tier block from
+   the store as the doorbell does -- the 1M cold's named refusal above, both cells, block 15872.
+3. The head-mate store dedup (design §2: a pair writes once) -- the doubling above.
+4. libref's bell model (item 7).
+5. M2 (latch + rollback) if the gate's latched count is not 0.
+6. The row sizing `R` computation (item 8).
