@@ -218,6 +218,36 @@ not be repurposed (-2 corruption class). (b) a per-block finality word passed to
 session's remaining budget. CHOSEN: (b); NOT landed here -- the next session implements it with the
 c9-dbg cell as the gate (must pass, or fail naming a FINAL block only).
 
+## THE NOT-FINAL RESOLVE FIX LANDED (08.12., commit 56ee6742)
+Shape (b), exactly as specified: `kv_resolve_rows` takes the tier's per-block finality map as an
+OPTIONAL trailing operand (`final`, u8 [blocks], 1 = final; 11 operands, the 11th optional in libr4d
+AND libref -- the loader refuses a disagreement). Kernel (r4d_kv_resolve.hip): `final[b] == 0` ->
+the copy is skipped and nothing latches (the block is not final: its bytes belong to the ring and
+the pass's mask, the event the tier's ensure() counts as `not_final`); `final[b] == 1 && row < 0` ->
+the strict latch (ctl[13]) exactly as today. No operand -- an older host, or the mirror, whose issue
+never passes it -- is today's launch, byte for byte.
+Host: `KVNvmeTier::final_` is now PINNED host memory (the kernel reads it on the card; the row_map_
+rule, a pageable buffer faults the first launch), `final_map()` the accessor; the weak hook
+`rad_kv_nvme_final_map` (arch/common/rad_arch.h) feeds kv_resolve_issue under STRICT only. The only
+new cost is one extra view lookup per resolve issue (the row-map view's own lookup today).
+HOST SUITES ALL GREEN (bld-s5fix, 08.12. 03:5x): six tier (kvnvme, kvnvmetier, kvnvmes4, kvnvmes5,
+kvnvmehot, kvnvmpool) + kvcst + kvx_pieces + kvnvmegroup, 0 failures. ref_test: both kv_resolve_rows
+cases green (the new `kv_resolve_rows_skips_a_non_final_block_and_refuses_a_final_one`: final 0 +
+row -1 -> no latch, no copy; final 1 + row -1 -> the latch; no final -> today's latch; final 1 + a row
+-> the ROW's bytes), and the tree's known drift is unchanged (8 failures: op_vocabulary 274 vs 282,
+rope_rows, 6 sweep-geometry).
+BUILD (radiance-ds41-build:main-e736c019, full config): core **radiance-s5fin c0c4a991** (bld-s5fix,
+stripped), libref **23a398a8** (same build). The kit's plugins and libr4d are the qwen line's, so the
+same hunks were ported uncommitted to /home/mikoskinen/gpu/qwen-port/qwen4/src-l-qnvme
+(rad_arch.h + r4d_kv_resolve.hip + r4d_rows.cpp) and built there (bld-s5qfix): libr4d **25c25dd6**,
+qwen4exp_fp8 **d445052f**, qwen4exp_x3 **4a7fdd09**. Kit qwen-base-q4g1kvc3 got NEW file names
+(lib/*-s5fin*, never over its pins; MD5SUMS untouched), `run-base-q4g1kvc3aZ.sh` /
+`run-base-q4g1kvc3mirZ.sh` (the Y scripts + SOF/X3F/LIBREF override hooks, s5fin as the default) and
+`gatec-s5fin.sh` (the three cells; both Z scripts dry-run clean).
+GATE (gpu01): IN FLIGHT -- cell 1 g9-nm32ax (NOMIRROR 32 GiB + AgentX c32, KVNVME_BLKDBG=1)
+started 03:51; then cell 2 g9-pool8 (READ_POOL 8 smoke) and cell 3 g9-mir (mirror smoke, KVS_CTX
+5,592,404). Results in the table below when they end.
+
 ## ONE open item
 Fix e3601863's host-spin wait in `arm_and_submit` (mechanism above), rerun the mirror fast cell, the
 NOMIRROR d1 cell, then the gate C chain (cells i–vi); F1/F2/F3 only after.
