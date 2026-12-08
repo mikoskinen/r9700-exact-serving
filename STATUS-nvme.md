@@ -299,16 +299,23 @@ cases). Nine host suites green again; libref a939479e, libr4d (qwen port) c3ea83
 is unchanged (c0c4a991).
 ATTEMPT 2 (04:00): the same three cells, same binaries otherwise.
 
-## ONE open item
-Fix e3601863's host-spin wait in `arm_and_submit` (mechanism above), rerun the mirror fast cell, the
-NOMIRROR d1 cell, then the gate C chain (cells i–vi); F1/F2/F3 only after.
+## OPEN ITEMS (08.12.)
+1. **S3: evictable selected rows + fetch-on-miss.** The AgentX c32 cell's live set is bounded by the
+   plan (KVS_CTX 5.6M tokens = 1.4M blocks) and the row plane cannot carry it on gpu01 (786,432 rows
+   fills; the id-space cap 1,398,101 = 117 GiB does not start). Until S3 (or a hostfit that prices
+   rows = admitted tokens / 4 and shrinks the plan), the NOMIRROR AgentX c32 cell cannot complete --
+   the resolve itself is clean. The 64 GiB cell waits for the same work.
+2. The qwen line's port of this fix is UNCOMMITTED in `/home/mikoskinen/gpu/qwen-port/qwen4/src-l-qnvme`
+   (rad_arch.h, r4d_kv_resolve.hip, r4d_rows.cpp); the kit's s5fin binaries are its build. Decide
+   whether to commit it on `qwen4-qnvme-l`.
+3. e3601863's host-spin wait is DONE (the ride/word fixes above); the gate C chain's remaining cells
+   (the 1M / 64 GiB ones) are the S3 item's.
 
 ## Next command
 ```
 cd /home/mikoskinen/gpu/ds41/tp8/dev1130/next/qwen-base-q4g1kvc3
-cat logs/gatec-fixed.log            # the two arms' SMOKEONLY lines (health / first E / wedges)
-grep -E 'SMOKE rc|SMOKEONLY|VIRHE' runs/fx-mir.out runs/fx-nm32.out
-# if both green:
-bash gatec-chain3.sh                # the gate C chain, with COREF_OVR/COREMD5_OVR=053f5948 set in it
+cat logs/gatec-s5fin.log            # the three cells' result lines
+grep -E 'SMOKE rc|IDENTITY|loadid32|THE 1M CELL|mb:|cold |AgentX harness|END CB' runs/g9-nm32ax.out runs/g9-pool8.out runs/g9-mir.out
+# the sized-plane probes: runs/g9b-nm32ax.out (the wall at 786,432 rows), runs/g9c-nm32ax.out (the cap cannot start)
 ```
 gpu01 must stay container-free between runs; gpu02/gpu03 are production (never touch).
