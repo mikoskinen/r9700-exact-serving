@@ -203,6 +203,21 @@ cannot carry a 10x1M AgentX plan without the policy.
   The WAC named alarm did NOT fire in c8, so the extent exists; the fix is row lifetime, not the
   write. Implement only after the history names the actor.
 
+## c9-dbg's HISTORY AND THE RESOLVE FIX (08.12. 02:5x)
+`HISTORY block 14269: row -1 kind -1 pinned -1 final 0 bad 0 ext -1 evs 16167445341` with no events:
+the strict resolve named a NON-FINAL block -- one the step never wrote/reserved. Its bytes belong to
+the ring/mask, so the kernel's "any -1 row is fatal" latch is wrong for it; `ensure()` already
+treats it as a cache event.
+SHAPES: (a) host pre-check masks non-final ids out of the strict set -- NOT implementable host-side
+with the current ABI: the strict flag is a single per-launch `rows < 0` signal, the kernel sees no
+finality, and the only host-visible per-block word (host_row) is the TIER'S OWN row map, which must
+not be repurposed (-2 corruption class). (b) a per-block finality word passed to kv_resolve_rows
+(the tier's final_ array as an operand, `final[b] == 0` -> skip the copy, `final[b] == 1 && row < 0`
+-> latch) -- the correct shape; it touches core/arch/common/rad_arch.h, libr4d and libref/ref_attn
+(+ their test), a cross-layer change that could not be implemented and verified within this
+session's remaining budget. CHOSEN: (b); NOT landed here -- the next session implements it with the
+c9-dbg cell as the gate (must pass, or fail naming a FINAL block only).
+
 ## ONE open item
 Fix e3601863's host-spin wait in `arm_and_submit` (mechanism above), rerun the mirror fast cell, the
 NOMIRROR d1 cell, then the gate C chain (cells i–vi); F1/F2/F3 only after.
