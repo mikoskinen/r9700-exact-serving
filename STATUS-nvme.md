@@ -248,6 +248,22 @@ GATE (gpu01): IN FLIGHT -- cell 1 g9-nm32ax (NOMIRROR 32 GiB + AgentX c32, KVNVM
 started 03:51; then cell 2 g9-pool8 (READ_POOL 8 smoke) and cell 3 g9-mir (mirror smoke, KVS_CTX
 5,592,404). Results in the table below when they end.
 
+## GATE ATTEMPT 1 AND THE ROW-ORDER FIX (08.12. 03:5x, commit caf13d18)
+Attempt 1 (03:51) failed its FIRST strict cell: `VIRHE: IDENTITY rule A (single request, strict):
+long-a1 vs CMTPAX C: DIFFERENT: 1 2 3 4 5 6 7 8 9 (of 10 / 10)` (id-a1/c8 identical; the words
+differ subtly, content preserved). CAUSE, in my kernel/reference: the not-final skip was placed
+BEFORE the row lookup, so the step's own PARTIAL TAIL block -- NOT final (its commit has not run)
+but reserved and stored into its row every step -- lost its copy from the row; the ring's tail was
+stale and every long single-request text diverged (short prompts stay on the dense path below
+qsa_exact_to, no resolve, hence identical). The brief's "final[b] == 0 -> skip the copy" can only
+mean the NO-ROW case: A ROW ALWAYS WINS. Corrected rule (kernel + libref): the source is the row
+when the map names one (today's copy, final or not); finality is read ONLY under STRICT with no
+row: NOT FINAL -> skip (ring's bytes, a cache event), FINAL -> the latch. ref_test's new case E pins
+it (not final + a row -> the row's bytes copied, nothing latched; 76 checks over the two rows
+cases). Nine host suites green again; libref a939479e, libr4d (qwen port) c3ea838e; the core binary
+is unchanged (c0c4a991).
+ATTEMPT 2 (04:00): the same three cells, same binaries otherwise.
+
 ## ONE open item
 Fix e3601863's host-spin wait in `arm_and_submit` (mechanism above), rerun the mirror fast cell, the
 NOMIRROR d1 cell, then the gate C chain (cells i–vi); F1/F2/F3 only after.
