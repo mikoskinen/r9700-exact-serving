@@ -502,3 +502,44 @@ commit **bb464dbd**), `scratch/fom-ax-run.sh` runs the AX-only cell (rows 540,67
 floor 8,192) and clears its own harness dir; gpu01 was not started by this lane again after the last
 stop. The 1M/cold/identity cells are the tail-write core's evidence (bc0c4534); the AX cell is the
 fill floor's.
+
+## 13.12. the identity isolation: the fill floor is not exact -- reverted (the exact S3 core is e39d3ea1)
+
+The 13.12. S3e gate on gpu01 (282,624 rows) stopped at IDENTITY rule A with the installed fill-floor
+core 575321bf: s3e-nm32ax 08:32 (long-a1, one answer: index 4), s3e-nm40ax 08:33 (long-a1 index 2)
+and s3e-on270 08:49 (id-a1 index 19). A verdict line `DIFFERENT: i (of M / M)` names the DIFFERING
+ANSWER INDEX(ES), not a count: every stop was ONE answer of the M. The 13.12. "S3 OFF" run
+(s3e-off32) is not a control -- its FORM.used, env-all.txt and docker-run are byte-identical to
+s3e-nm32ax (the tier ON, the same 5.59M-token plan); it passed on the same build's run-to-run
+variance.
+
+### Isolation (gpu01 TP4, /data 162 GB free, libr4d-fom 073338e3 in every run, KV_S3=1 NOMIRROR)
+
+Identity-only runs: `run-base-q4g1kvc3aH.sh` = `run-base-q4g1kvc3aG.sh` + `IDONLY=1` (stop after the
+identity verdict: smoke + the four texts + rule B, ~2 min). Rule A strict = id-a1 / long-a1 (single
+request); id-c8 / long-c8 / rule B are information (TESTING.md 05.12.).
+
+| core md5 | source | rows | rule A (strict) |
+|---|---|---|---|
+| 36fea011 | 8a947a52 (`bld-fom`) | 270,336 | IDENTICAL -- s3-nm32ax, s3-nm40ax (08.12.) |
+| 0c974e2e | 39a3f59e (`bld-fomr`) | 270,336 | IDENTICAL -- s3p-nm32ax (08.12.) |
+| bc0c4534 | 9cb36322 (`bld-fomw`) | 270,336 | IDENTICAL + loadid32 -- s3pw-nm32ax (08.12.) |
+| 575321bf | bb464dbd (`bld-fomw`) | 282,624 | DIFFERENT long-a1 #4 / #2 -- s3e-nm32ax / s3e-nm40ax |
+| 575321bf | bb464dbd | 282,624 | IDENTICAL -- s3e-off32 (the same ON config; a lucky pass) |
+| 575321bf | bb464dbd | 270,336 | DIFFERENT id-a1 #19 -- s3e-on270 |
+| e39d3ea1 | 9cb36322, fresh build 13.12. | 282,624 | IDENTICAL (all four texts + rule B) -- s3bg-282 |
+| e39d3ea1 | 9cb36322, fresh build | 270,336 | IDENTICAL rule A; rule B information long-c8 #7 -- s3bg-270 |
+| 6166e496 | bb464dbd, fresh build 13.12. | 282,624 | DIFFERENT long-a1 #7 -- s3bf-282a |
+| 6166e496 | bb464dbd, fresh build | 282,624 | IDENTICAL -- s3bf-282b |
+| 6166e496 | bb464dbd, fresh build | 270,336 | DIFFERENT id-a1 #11 -- s3bf-270 |
+
+The fresh builds separate code from artifact: the fill-floor CODE fails rule A (2 of 3 fresh runs;
+5 of 7 runs including 575321bf), the tail-write code passes it (6 of 6 runs). The fill floor is
+REVERTED (the commit below; its code restores 9cb36322 byte for byte, and a build of the reverted
+tree is byte-identical to e39d3ea1). The exact S3 core is **e39d3ea1** -- a fresh build of commit
+9cb36322 with the fom recipe: image `radiance-ds41-build:main-e736c019`; `cmake -S /src -B /build -G
+Ninja -DRAD_GPU_TARGETS=gfx1201 -DRAD_VERBS_INCLUDE_DIR=/w/build/pp/rdma/usr/include
+-DRAD_WITH_FFMPEG=ON -DRAD_DEFAULT_HOME=/opt/radiance/share/radiance
+-DRAD_HIP_VOPD_REPEATABLE=ON`; `ninja -j 12 radiance`; `strip --strip-all` (16,177,872 B). The fill
+floor's AX purpose (the AgentX c32 build-row wall) stays OPEN: any re-attempt must prove rule A at
+identity over several runs before an AX cell.

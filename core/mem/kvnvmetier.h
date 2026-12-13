@@ -181,10 +181,6 @@ public:
          * gets S4's plane of requirements, byte for byte. */
         bool    row_cache = false;
         int64_t row_reserve = 0;
-        /* The free rows every CACHE FILL must leave (kFillFloor on a served plane, 0 = derive from
-         * the plane: a host fixture's plane keeps the old exact fills). The build's reservation and
-         * the doorbell are exempt: the floor is exactly theirs. */
-        int64_t fill_floor = 0;
     };
 
     KVNvmeTier() = default;
@@ -559,16 +555,6 @@ public:
     bool bell_armed() const { return bell_n_ != nullptr; }
     /* The free rows the reserve must leave for the next step's build and misses (0 = the cache off). */
     int64_t row_reserve() const { return row_reserve_; }
-    /* The rows a CACHE FILL must leave free: the next build's write rows plus the doorbell's margin.
-     * 8,192 is the slack the 1M cold has by construction (262,144 staged blocks + 8,192 = 270,336
-     * rows), and every write set the engine has measured is <= 2,048 (a 8,192-token chunk). A fill
-     * stops at this line and the piece/commit machinery hands its rows back, so the build always
-     * finds its rows. */
-    static constexpr int64_t kFillFloor = 8192;
-    int64_t free_above_floor() const {   /* rows a cache fill may still take (0 = none) */
-        std::lock_guard<std::mutex> lk(mu_);
-        return (int64_t)free_rows_.size() - row_fill_floor_;
-    }
     /* Lower the least recently used unpinned rows (never the caller's pins) one step ahead -- THE
      * GUARD's delay -- so `row_reserve` rows are free for the next build and the doorbell. Called by
      * the per-commit seams (complete_blocks, and the end of the fetch driver under NOMIRROR). */
@@ -640,14 +626,7 @@ private:
         std::unique_ptr<uint8_t[]> buf;
         int32_t block = -1;
     };
-    /* THE FILL FLOOR (08.12., the AgentX c32 stop). A free row, or -1: this file never reuses one.
-     * `above_floor` is for a CACHE FILL (the fetch driver, the policy's prefetch/hot set, the staged
-     * pass's fetch): it refuses when only the floor's rows are left. A fill that ate the floor left
-     * the NEXT build's write rows (S6: every block a step's tokens land in needs a row before the
-     * step is released) none -- and the build runs before the next commit can release a parked row
-     * (THE GUARD), so the pool must never be drained to zero. The reserves' own consumers (the
-     * build's reservation, the resolve's doorbell) pass false: the floor is exactly theirs. */
-    int32_t choose_row(int32_t block, bool above_floor = false);
+    int32_t choose_row(int32_t block);        /* a FREE row, or -1: this file never reuses one */
     void    scatter_row(int32_t row, const uint8_t* payload);   /* one extent -> the row's layers */
     /* The block's layers -> one extent: from the ROW when the tier holds one (the device wrote it,
      * S6), else from the host mirror. False when neither exists. Caller holds mu_ (or the tier is
@@ -703,9 +682,6 @@ private:
     int       bell_pass_ = 0;         /* passes since the last whole-capacity sweep (every 16th) */
     bool      row_cache_ = false;     /* Cfg::row_cache under NOMIRROR */
     int64_t   row_reserve_ = 0;       /* Cfg::row_reserve (or the default) when the cache is armed */
-    /* kFillFloor on a served plane; 0 on a plane smaller than four floors (a host fixture's, whose
-     * exact fills the S3 tests pin -- the floor is a cache policy, not a data-path rule). */
-    int64_t   row_fill_floor_ = 0;
     /* maintain_reserve()'s scratch: (stamp, row), reused so a commit does not allocate. */
     std::vector<std::pair<uint64_t, int32_t>> reserve_cand_;
     /* ensure_ids() on the read pool: reserve the batch's rows in id order, read every extent on the

@@ -477,15 +477,6 @@ int64_t nvmetier_stage_return(const RadKVStream* st, const int32_t* blocks, int6
     return e ? e->tier.stage_return(blocks, n) : 0;
 }
 
-int64_t nvmetier_free_above_floor(const RadKVStream* st) {
-    if (!nvmetier_on() || !st) return INT64_MAX;   /* no tier: nothing to leave */
-    const Geom g = geom_of(st);
-    if (g.blocks <= 0) return INT64_MAX;
-    std::lock_guard<std::mutex> lk(g_mu);
-    Entry* e = entry_locked(st, g);
-    return e ? e->tier.free_above_floor() : INT64_MAX;
-}
-
 int64_t nvmetier_stage_return_any(const RadKVStream* st, int64_t n) {
     if (!nvmetier_stage_return_on() || !st || n <= 0) return 0;
     const Geom g = geom_of(st);

@@ -135,8 +135,7 @@ struct Fixture {
     FakeMirror mirror;
     std::string path;
 
-    int open(int64_t rows, bool nomirror, bool wac, bool row_cache, int64_t reserve,
-             const std::string& tag = "", int64_t floor = 0) {
+    int open(int64_t rows, bool nomirror, bool wac, bool row_cache, int64_t reserve, const std::string& tag = "") {
         path = radtest::tmp_path("kvnvmes3" + tag + ".ring");
         KVNvmeTier::Cfg c;
         c.path                = path;
@@ -151,7 +150,6 @@ struct Fixture {
         c.write_at_completion = wac;
         c.row_cache           = row_cache;
         c.row_reserve         = reserve;
-        c.fill_floor          = floor;
         const int rc = tier.open(c);
         if (rc != RAD_OK) return rc;
         tier.bind_mirror(mirror.bytes.data(), kLayerStride);
@@ -502,36 +500,6 @@ TEST(a_staged_fill_takes_back_the_rows_whose_copies_landed) {
     CHECK_EQ(g.tier.free_rows(), int64_t{0});          /* parked, not free (THE GUARD) */
     CHECK_EQ(g.tier.stage_returns.load(), int64_t{0});
     CHECK_EQ(g.tier.stage_readopts.load(), int64_t{0});
-}
-
-/* THE FILL FLOOR (08.12., the AgentX c32 stop): a CACHE fill must leave the tier's floor of free
- * rows -- the NEXT build's write rows (S6: every block a step's tokens land in needs a row before the
- * step is released), and the build runs before any parked row is released (THE GUARD). The stop's
- * table: reserve 16,384 / 65,536 / 131,072 / 200,000, the pass's carry reserve - 500 every time, and
- * the build left 208 / 656 / 208 / 560 free against a 1,024-row chunk. The floor's own consumers are
- * exempt: the build's reservation and the doorbell take the reserve's rows by design. */
-TEST(the_fill_leaves_the_next_builds_rows) {
-    Fixture f;
-    /* 8 rows, a floor of 3: the fetch driver's fills stop at 3 free; the build takes the rest. */
-    REQUIRE_EQ(f.open(/*rows=*/8, /*nomirror=*/true, /*wac=*/true, /*row_cache=*/true,
-                      /*reserve=*/2, "ff", /*floor=*/3), RAD_OK);
-    std::vector<int32_t> all;
-    for (int32_t b = 0; b < 6; ++b) all.push_back(b);
-    REQUIRE_EQ(f.complete(all), RAD_OK);                    /* final, and their bytes in the store */
-    for (int32_t b : {0, 1, 2, 3, 4})
-        REQUIRE_EQ(f.tier.ensure(b), RAD_OK);               /* a fill: 8 -> 7 -> ... -> 3 free */
-    CHECK_EQ(f.tier.free_rows(), int64_t{3});
-    CHECK_EQ(f.tier.ensure(5), RAD_E_NOMEM);                /* a fill may not take the floor */
-    CHECK_EQ(f.tier.free_rows(), int64_t{3});
-    CHECK_EQ(f.tier.ensure_ids(&all[5], 1), RAD_OK);        /* the driver DEFERS it, not a failure */
-    CHECK_EQ(f.tier.free_rows(), int64_t{3});
-    REQUIRE_EQ(f.tier.reserve_rows(&all[5], 1), RAD_OK);    /* the build's rows ARE the floor's */
-    CHECK_EQ(f.tier.row_of(5) >= 0, true);
-    CHECK_EQ(f.tier.free_rows(), int64_t{2});
-    /* The doorbell is the floor's other consumer: it takes the last rows a launch may need. */
-    REQUIRE_EQ(f.tier.reserve_rows(&all[5], 1), RAD_OK);    /* re-armed, still one row */
-    CHECK_EQ(f.tier.free_rows(), int64_t{2});
-    f.tier.close();
 }
 
 RAD_TEST_MAIN()
