@@ -543,3 +543,25 @@ Ninja -DRAD_GPU_TARGETS=gfx1201 -DRAD_VERBS_INCLUDE_DIR=/w/build/pp/rdma/usr/inc
 -DRAD_HIP_VOPD_REPEATABLE=ON`; `ninja -j 12 radiance`; `strip --strip-all` (16,177,872 B). The fill
 floor's AX purpose (the AgentX c32 build-row wall) stays OPEN: any re-attempt must prove rule A at
 identity over several runs before an AX cell.
+
+### The exact core's full s3e cell (cell 1, 282,624 rows, 13.12.)
+
+Run `s3e9-nm32ax` (13.12. 09:32-), core e39d3ea1 (9cb36322 + the fill-floor revert; byte-identical to
+the reverted tree's build), libr4d-fom 073338e3, NOMIRROR 32 GiB store, rows 282,624:
+
+| gate | result |
+|---|---|
+| SMOKE | rc 0, 7/7 phases |
+| identity (rule A strict) | IDENTICAL: id-a1 20 / long-a1 10; the batched id-c8 one answer (index 3) differs = information (QWEN4-RUNVAR-1205) |
+| loadid32 | IDENTICAL 20/20 |
+| 1M cell | COLDGATE ttft 601.902 s / COLDSERVED 249.699 s (decode 170.56 / 140.74 tok/s); gate text served (first differing char -1); C1 3.624 s with 1,038,336 cached; C4 True x4; 0 stage re-adopts / 0 in-pass returns |
+| QNP-shard audit | 17,713 launches, 9,069,056 rows compared, 0 rows differ on every rank |
+| mb | 4/4 phases: c1 58.7 / c8 342.4 / c16 501.9 / c32 717.6 tok/s, 0 errors |
+| colds | 16k 15,239.5 tok/s (1.043 s) / 64k 13,961.3 (4.532 s) / 1M 2,551.6 (396.03 s ttft) |
+| AgentX c32 | the known NVMe row wall (the fill floor's AX target, unfixed by the revert): engine `1024 block(s) this step writes have no row in the NVMe tier's plane (out of memory)` + `build_groups -> out of memory` (~82,400 lines in 8 min); the harness stuck at warm-up 21/66, 13 in flight, 0 errors; the kit's STOP file closed it after 8 min; 0 `refused op`; harness exit 9 (no summary) |
+| END CB | rc 6 (the 2 VIRHE lines are the AgentX wall only); the engine halted cleanly (`exit 0 oom false refused 0 stalls 0 stepfail 1`); the cell 45 min |
+
+The 08.12. s3pw band for reference: 1M 615.221 / 296.201 s; mb 53.1 / 324.9 / 493.8 / 758.1; colds 16k
+13,895.4 / 64k 11,942.1 / 1M 2,523 tok/s. At 282,624 rows the 1M cold's staged set fits the plane (no
+in-pass returns, 0 doorbell fetches), which is the row-count effect the 08.12. gate could not show at
+270,336.
