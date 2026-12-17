@@ -379,4 +379,58 @@ TEST(a_round_without_a_valid_shortlist_binds_uncoupled) {
                                     &n_malformed), RAD_E_STATE);
 }
 
+/* ================================================== lever SD: what draft_sample stages
+ *
+ * The switch's whole effect on the draws is one rule: below 1 every row goes greedy (mode 0), so
+ * the proposer keeps its own token and the sampler couples nothing; at 1 a sampling request's row
+ * keeps mode 1 and its draft is drawn from the proposer's law. A card staging loop cannot be driven
+ * without a card, so the rule is a function (mtp_couple_stage_modes) the engine calls after
+ * mtp_couple_plan_stage.
+ *
+ * Rule B's temperature-0 control is the second half of it: a greedy request's row is mode 0 at
+ * EVERY value, so draft_sample 1 stages for it exactly the draw draft_sample 0 would -- the same
+ * proposal, the same tokens, byte for byte. And the value's 2 .. 200 are not the mode (they scale
+ * Q's temperature where a drafter reads one), so they stage as 1 does. */
+TEST(draft_sample_below_one_stages_every_row_greedy_and_a_greedy_request_at_every_value) {
+    Request sampled_req, greedy_req;
+    StepPlan plan;
+    /* Card 2 samples (T = 1), card 5 is greedy (top_k 1), so the staging pass writes mode 1 and 0. */
+    plan.e.push_back(entry(&sampled_req, 11, 2, 7, false));
+    plan.e.push_back(entry(&greedy_req, 22, 5, 9, true));
+    const Scheduler::SerialRow rows[] = { row(11, 2), row(22, 5) };
+
+    for (int v : { 0, 1, 2, 200 }) {
+        std::vector<RadMtpCoupleDraw> by_card(8);
+        RadMtpCoupleDraw stage[2];
+        std::string why;
+        REQUIRE_EQ(mtp_couple_plan_stage(plan, 8, rows, 2, &by_card, stage, &why), RAD_OK);
+        REQUIRE_EQ(stage[0].mode, 1u);   /* the plan's own answer, before the switch */
+        REQUIRE_EQ(stage[1].mode, 0u);
+
+        const int n_samp = mtp_couple_stage_modes(stage, 2, v);
+        /* A sampling row drafts from its proposer's law exactly at 1 (and 2 .. 200, which scale the
+         * temperature elsewhere); below it, nothing is sampled. */
+        CHECK_EQ(stage[0].mode, v >= 1 ? 1u : 0u);
+        CHECK_EQ(n_samp, v >= 1 ? 1 : 0);
+        /* The greedy request's control: the same draw at every value, so its tokens cannot move. */
+        CHECK_EQ(stage[1].mode, 0u);
+        CHECK_EQ(stage[1].seq, (uint64_t)22);
+        CHECK_EQ(stage[1].card, 5);
+        /* And no other field of a row's draw is touched: the coordinate is the switch's only lever. */
+        CHECK_EQ(stage[0].seq, (uint64_t)11);
+        CHECK_EQ(stage[0].card, 2);
+        CHECK_EQ(stage[0].base, (uint64_t)7);
+        CHECK_EQ(stage[0].seed, sampled_req.sp.seed);
+    }
+
+    /* A row the plan itself staged greedy (a T = 0 request) is left alone at 1 too, so the two
+     * values draft and verify identically for it. */
+    RadMtpCoupleDraw one[1] = {};
+    one[0].seq = 22; one[0].card = 5; one[0].mode = 0;
+    CHECK_EQ(mtp_couple_stage_modes(one, 1, 1), 0);
+    CHECK_EQ(one[0].mode, 0u);
+    /* No rows is no work (a step that drafts nothing stages nothing). */
+    CHECK_EQ(mtp_couple_stage_modes(one, 0, 1), 0);
+}
+
 RAD_TEST_MAIN()

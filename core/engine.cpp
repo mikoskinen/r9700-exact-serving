@@ -17,6 +17,7 @@
 #include "format/radfile.h"
 #include "gen_config.h"
 #include "kvstream/cst.h"
+#include "kvstream/latch.h"
 #include "kvstream/nvmetier.h"
 #include "kvstream/plan.h"
 #include "kvstream/stage.h"
@@ -324,6 +325,8 @@ Engine::~Engine() {
      * kernel log's gfxhub page fault. */
     if (stream_ctl_p_) rad_dev_free(stream_ctl_p_, RAD_MEM_HOST_PINNED);
     stream_ctl_p_ = nullptr;
+    if (stream_ctlr_p_) rad_dev_free(stream_ctlr_p_, RAD_MEM_HOST_PINNED);
+    stream_ctlr_p_ = nullptr;
     for (float* p : kld_host_) if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
     kld_host_.clear();
     if (pooled_host_) rad_dev_free(pooled_host_, RAD_MEM_HOST_PINNED);
@@ -1182,11 +1185,20 @@ int Engine::kvstream_stage_fetch(Scheduler& q, const RadBatch* b) {
              * actor), then the group's failure by name. The same message every rank sees. */
             if (bad_rank >= 0 && (size_t)bad_rank < sv.size() && sv[(size_t)bad_rank] && bad_block >= 0)
                 rad_kv_nvme_dump_block((const void*)sv[(size_t)bad_rank], (long long)bad_block);
+            /* THE CAUSE, named: the block's store extent was refused by the checksum (a condemned
+             * block), belongs to an earlier incarnation of the id (a stale read), the driver refused
+             * the read of it, or nothing holds it at all. The phase label said none of them, and the
+             * old two-arm text named class 1 vs everything else, so classes 3 and 4 were printed as
+             * "no row and no extent" (core/kvstream/nvmetier.h, block_verdict_text). */
+            const int ver = (bad_rank >= 0 && (size_t)bad_rank < sv.size() && sv[(size_t)bad_rank] &&
+                             rad_kv_nvme_block_verdict)
+                                ? rad_kv_nvme_block_verdict((const void*)sv[(size_t)bad_rank], bad_block)
+                                : -1;
+            const char* why = kvstream::block_verdict_text(ver);
             RAD_ERR("kv streaming: the stage's runs name a block the NVMe store cannot serve (NOMIRROR): "
-                    "rank %d block %d has neither a resident row nor a store extent, so step %d fails "
-                    "by name on every rank before its pass is released (group %d: %lld block(s), %lld "
-                    "row(s) filled, %lld left with no row)",
-                    bad_rank, bad_block, b->step, i, (long long)ids.size(), (long long)f,
+                    "rank %d block %d: %s, so step %d fails by name on every rank before its pass is "
+                    "released (group %d: %lld block(s), %lld row(s) filled, %lld left with no row)",
+                    bad_rank, bad_block, why, b->step, i, (long long)ids.size(), (long long)f,
                     (long long)m);
             return rc;
         }
@@ -1493,13 +1505,14 @@ void Engine::step_host_line(const RadBatch* b) {
             if (h.ev_n[k] > 0)
                 ev += fmt(" %s %lld/%lld/%.2f", site[k], (long long)h.ev_n[k], (long long)h.ev_got[k], h.ev_ms[k]);
         RAD_INFO("step-host %d %s: %.2f ms = plan %.2f begin %.2f build %.2f pre %.2f ranks %.2f save %.2f collect %.2f "
-                 "commit %.2f draft+tail %.2f (tier %.2f ticks %.2f publish %.2f) | sched %.2f ms: lock %.2f walk %.2f asked %lld "
+                 "commit %.2f wac %.2f fetch %.2f draft+tail %.2f (tier %.2f ticks %.2f publish %.2f) | sched %.2f ms: lock %.2f walk %.2f asked %lld "
                  "restores %lld / %.2f ms; evict calls/entries/ms:%s | waiting %lld running %lld | agr refused %lld stops %lld "
                  "on %lld",
                  b ? b->step : -1, !b ? "-" : b->phase == RAD_PHASE_PREFILL ? "prefill" : b->phase == RAD_PHASE_DECODE ? "decode" : "MIXED",
                  tot / 1000.0, phase_step_us_[PH_PLAN] / 1000.0, phase_step_us_[PH_BEGIN] / 1000.0,
                  phase_step_us_[PH_BUILD] / 1000.0, phase_step_us_[PH_PRE] / 1000.0, phase_step_us_[PH_RANKS] / 1000.0,
                  phase_step_us_[PH_SAVE] / 1000.0, phase_step_us_[PH_COLLECT] / 1000.0, phase_step_us_[PH_COMMIT] / 1000.0,
+                 phase_step_us_[PH_WAC] / 1000.0, phase_step_us_[PH_FETCH] / 1000.0,
                  phase_step_us_[PH_DRAFT] / 1000.0, tail_ms_[0], tail_ms_[1], tail_ms_[2],
                  h.step_ms, h.lock_ms, h.walk_ms, (long long)h.asked, (long long)h.restores, h.restore_ms,
                  ev.empty() ? " none" : ev.c_str(), (long long)h.waiting, (long long)h.running,
@@ -1954,8 +1967,10 @@ int Engine::step_loop() {
                               : issue_serial_drafter(b->step, so);
         if (htl()) rad_dev_htl(RAD_HTL_ENG_DRAFT_E, 0, b->step, 0);
         if (st < 0) return fail_loop(st);
-        /* Behind the step's last resolve and before its end event, so collect_step's wait covers it. */
-        st = stream_probe_issue(b);
+        /* Behind the step's last resolve and before its end event, so collect_step's wait covers it.
+         * The gate is the take's own (finish_step's `so.n_rows > 0`): without a row this step has no
+         * take, so its ctl copies are cleared only by the step that finally reads them. */
+        st = stream_probe_issue(b, so.n_rows > 0);
         if (st < 0) return fail_loop(st);
         pf1_mark_c(b);   /* qfn-on-ds RADIANCE_PF_TIMELINE: the step's own sampler / snapshots / drafter passes end here */
         st = mark_step_end(b, so);
@@ -2001,6 +2016,18 @@ int Engine::step_loop() {
                      (long long)sched_.newcomer_ahead_count(5), (long long)sched_.newcomer_ahead_count(6),
                      (long long)sched_.newcomer_ahead_count(7), (long long)sched_.newcomer_ahead_count(8),
                      (long long)sched_.newcomer_ahead_count(9));
+    }
+    {   /* audit #9: the overflow latch's own counters, at the stop -- the first card run reads the
+         * follower fix from this line, without a debugger. A HOLD is a step whose take was skipped
+         * (a prefill chunk with no row): its ctl[3] stayed latched for the next step's take, so a
+         * non-zero count here with 0 clears on those steps is the intended path, not a leak. */
+        if (stream_overflow_rank_ > 0 || stream_overflow_sym_ > 0 || stream_ovf_clear_n_ > 0 ||
+            stream_ovf_hold_n_ > 0)
+            RAD_INFO("kv streaming: %lld follower overflow latch(es) failed a step; %lld step(s) had "
+                     "rank 0 and a follower latched together (recoverable path); %lld ctl[3] clear(s) "
+                     "enqueued, %lld held back for a take that has not read the latch yet",
+                     (long long)stream_overflow_rank_, (long long)stream_overflow_sym_,
+                     (long long)stream_ovf_clear_n_, (long long)stream_ovf_hold_n_);
     }
     if (bgl1m_) {   /* qfn-on-ds lever BGL: what the BG lane took (the test side reads this line at the stop) */
         const LaneSet::Counts c = lanes_.counts();
@@ -2114,9 +2141,19 @@ int Engine::finish_step(const RadBatch* b, StepOut& so, const StepPlan& plan, bo
         /* The step's completed blocks are marked final now (and, under WRITE_AT_COMPLETION, written
          * to the group's store and published before this returns). */
         if (tier_on) {
+            /* THE COMPLETION WRITE'S ORDER (14.12., the VERIFY audit's wrong write): the gather
+             * copies each block's bytes out of the host mirror, so the step that computed them must
+             * have COMPLETED -- all of it, on every rank -- before the first byte is copied. The
+             * wait is the step's own end event (engine.h, complete_order_wait); for a step with a
+             * logits row it is the wait the loop performs a few lines below, moved ahead. */
+            if (nvmetier_write_at_completion()) {
+                st = complete_order_wait();
+                if (st < 0) return st;
+            }
             st = stream_complete_blocks(b, plan);
             if (st < 0) return st;
         }
+        if (t_on) phase_mark(PH_WAC);   /* S4-TRACE: the completion's store writes, named */
         pf1_finish(b, pf1_f0, pf1_tok);   /* qfn-on-ds RADIANCE_PF_TIMELINE: a prompt's line at its first token */
         /* ds41-acc: the verifies against the confidence plane and the shadow tree's branches. */
         dconf_commit(plan, so, b->step);
@@ -2127,6 +2164,7 @@ int Engine::finish_step(const RadBatch* b, StepOut& so, const StepPlan& plan, bo
             st = stream_probe_take(b, res.n_prefill_done > 0, res.n_finished > 0);
             if (st < 0) return st;
         }
+        if (t_on) phase_mark(PH_FETCH);   /* S4-TRACE: the fetch driver's walk, named */
 
         /* With the ids read ahead of the drafter's passes, the commit streamed the tokens while
          * the card ran them. Wait for the passes now, before the slots below are read and before
@@ -2180,12 +2218,13 @@ int Engine::finish_step(const RadBatch* b, StepOut& so, const StepPlan& plan, bo
                 double tot = 0;
                 for (int i = 0; i < PH_N; ++i) tot += phase_us_[i];
                 RAD_DEBUG("step %s: %.2f ms = plan %.2f begin %.2f build %.2f pre %.2f "
-                          "ranks %.2f save %.2f collect %.2f commit %.2f draft %.2f (mean/128)",
+                          "ranks %.2f save %.2f collect %.2f commit %.2f wac %.2f fetch %.2f draft %.2f (mean/128)",
                           b->phase == RAD_PHASE_DECODE ? "decode" : "other", tot / 128000.0,
                           phase_us_[PH_PLAN] / 128000.0,  phase_us_[PH_BEGIN] / 128000.0,
                           phase_us_[PH_BUILD] / 128000.0, phase_us_[PH_PRE] / 128000.0,
                           phase_us_[PH_RANKS] / 128000.0, phase_us_[PH_SAVE] / 128000.0,
                           phase_us_[PH_COLLECT] / 128000.0, phase_us_[PH_COMMIT] / 128000.0,
+                          phase_us_[PH_WAC] / 128000.0, phase_us_[PH_FETCH] / 128000.0,
                           phase_us_[PH_DRAFT] / 128000.0);
                 for (int i = 0; i < PH_N; ++i) phase_us_[i] = 0;
                 phase_n_ = 0;
@@ -2250,14 +2289,26 @@ int Engine::collect_issue(StepOut& so, bool fence) {
  * control block"). They show at run time whether the ring's depth holds; a launch that overflowed
  * is failed, not served (docs/KV-STREAMING.md §3.4).
  *
- * The step path never waits on the card: the 64-byte copy per group is enqueued on rank 0's compute
- * stream behind the step's last resolve and before its end event, and the commit that already
- * waits for that event reads it. One rank's counters stand for all, since every rank resolves the
- * same block ids through identically built maps. The counters are cumulative, so the metrics are
- * charged the deltas. */
-int Engine::stream_probe_issue(const RadBatch* b) {
+ * The take waits in the READER: each group's 64-byte copy is enqueued on its rank's compute stream
+ * behind that rank's last resolve and before the step's end event, and stream_probe_take syncs that
+ * event before it reads a word (a free reorder on a step whose collect already waited it). Every
+ * rank's counters are read -- rank 0's off its own stream, each follower's off its own (the take's
+ * wac_end_[r] wait) -- because a latch on one rank does not show on another. The counters are
+ * cumulative, so the metrics are charged the deltas. */
+int Engine::stream_probe_issue(const RadBatch* b, bool take) {
     if (!b || b->n_kv_groups <= 0 || ranks_.empty()) return RAD_OK;
     const size_t n = (size_t)b->n_kv_groups;
+    /* THE SKIPPED-TAKE STEP (review fix 17.12.): the take runs only for a step that produced a row
+     * (finish_step's `so.n_rows > 0`), so a prefill chunk that finishes no prompt never reads the
+     * copies enqueued here. Clearing ctl[3] after such a step's copy would wipe its overflow latch
+     * unread -- the chunk served on slot-0-rewritten KV with no counter moving. So the clear is
+     * enqueued only when this step's own take will read the copy (latch_clear_after_copy); a step
+     * without one leaves the word latched ON THE CARD, and the next step's copy carries it forward
+     * to the first take that does run, which fails that step by name (rank 0's documented
+     * fail_prefilling, a follower's fatal check). `take` is `so.n_rows > 0`, the very gate the
+     * caller's finish_step takes the probe with, and `so.n_rows` is already set by the step's own
+     * staging when this runs. */
+    const bool clear = kvstream::latch_clear_after_copy(take);
     if (stream_ctl_n_ < n) {
         if (stream_ctl_p_) rad_dev_free(stream_ctl_p_, RAD_MEM_HOST_PINNED);
         stream_ctl_p_ = static_cast<int32_t*>(
@@ -2279,6 +2330,79 @@ int Engine::stream_probe_issue(const RadBatch* b) {
                     rad_dev_last_error());
             return RAD_E_STATE;
         }
+        /* audit #9: the resolve latches ctl[3] and nothing on the card clears it, so the host does --
+         * after THIS step's copy (which must see this step's latch) and before the next step's
+         * resolve, which issue_ahead or the loop-top release enqueue after this function returns, on
+         * this same stream. REVIEW FIX: only on a step whose own take will read the copy (`clear`);
+         * a skipped take leaves the word latched, the next copy carries it, and the first take that
+         * runs reports it -- so a word of 1 is either this step's latch or an earlier rowless
+         * step's still-unread one, and either way this step must fail by name (the take's arm). */
+        if (clear) {
+            if (rad_memset_async(sv->ctl + 3, 0, 4, st) < 0) {
+                RAD_ERR("kv streaming: the resolve's overflow latch could not be cleared: %s",
+                        rad_dev_last_error());
+                return RAD_E_STATE;
+            }
+            ++stream_ovf_clear_n_;
+        } else {
+            ++stream_ovf_hold_n_;
+        }
+    }
+    /* (a) The follower ranks' counters, copied on EACH RANK'S OWN STREAM behind its own resolve:
+     * rank 0's stream cannot order a follower's resolve (audit #9), and each rank's copy and ctl[3]
+     * clear are then FIFO with that rank's next resolve. Read in stream_probe_take after a wait on
+     * that rank's own end event (wac_end_[r], mark_step_end). */
+    const size_t nr_all = ranks_.size();
+    if (nr_all > 1) {
+        if (!stream_ctlr_p_ || stream_ctlr_n_ < n || stream_ctlr_r_ < nr_all) {
+            if (stream_ctlr_p_) rad_dev_free(stream_ctlr_p_, RAD_MEM_HOST_PINNED);
+            stream_ctlr_p_ = static_cast<int32_t*>(rad_dev_alloc(
+                (int64_t)nr_all * (int64_t)n * 16 * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED));
+            stream_ctlr_n_ = stream_ctlr_p_ ? n : 0;
+            stream_ctlr_r_ = stream_ctlr_p_ ? nr_all : 0;
+            if (!stream_ctlr_p_) {
+                RAD_ERR("kv streaming: no pinned host memory for the follower ranks' resolve counters");
+                return RAD_E_NOMEM;
+            }
+        }
+        /* No host memset here: with the ctl guard below and in the take, a word no copy wrote is
+         * never read, and a memset could race a follower copy left in flight by a step whose take
+         * was skipped (so.n_rows == 0). */
+        for (size_t r = 1; r < nr_all; ++r) {
+            const RadBatch* br = lsched().batch_for((int)r);
+            if (!br || br->n_kv_groups <= 0) continue;
+            if (rad_dev_set(ranks_[r]->device) < 0) {
+                (void)rad_dev_set(ranks_[0]->device);
+                RAD_ERR("kv streaming: rank %zu's device could not be bound for its resolve counters", r);
+                return RAD_E_DEVICE;
+            }
+            RadStream sr_st = ranks_[r]->cx().stream();
+            for (size_t i = 0; i < n && i < (size_t)br->n_kv_groups; ++i) {
+                const RadKVStream* sr = br->kv[i].stream;
+                if (!sr || !sr->ctl) continue;
+                if (rad_memcpy_async(stream_ctlr_p_ + (r * n + i) * 16, sr->ctl, 16 * 4, sr_st) < 0) {
+                    (void)rad_dev_set(ranks_[0]->device);
+                    RAD_ERR("kv streaming: a follower rank's resolve counters could not be copied to "
+                            "the host: %s", rad_dev_last_error());
+                    return RAD_E_STATE;
+                }
+                /* Audit #9: same clear as rank 0's, on this rank's own stream, for this rank's ctl --
+                 * and, as rank 0's, only when this step's take will read the copy (the follower's
+                 * latch is checked there too). */
+                if (clear) {
+                    if (rad_memset_async(sr->ctl + 3, 0, 4, sr_st) < 0) {
+                        (void)rad_dev_set(ranks_[0]->device);
+                        RAD_ERR("kv streaming: a follower rank's overflow latch could not be cleared: %s",
+                                rad_dev_last_error());
+                        return RAD_E_STATE;
+                    }
+                    ++stream_ovf_clear_n_;
+                } else {
+                    ++stream_ovf_hold_n_;
+                }
+            }
+        }
+        (void)rad_dev_set(ranks_[0]->device);   /* as complete_order_mark and lanes_init do */
     }
     /* The NVMe KV tier's fetch driver (RADIANCE_KV_NVME, core/kvstream/nvmetier.h): each streamed
      * group's ring contents (slot_block) land beside the counters, on the same stream, and the commit
@@ -2324,19 +2448,33 @@ int Engine::stream_probe_issue(const RadBatch* b) {
 }
 
 /* Read what stream_probe_issue() enqueued, charge the metrics and, at a prompt's or request's
- * end, log the group's line. A newly latched overflow fails every request prefilling in the step
- * just committed and clears the latch on the card, so the next request is measured on its own;
- * the map stays consistent, because the resolve reverts a claim it could not place. */
+ * end, log the group's line. A rank-0 overflow fails every request prefilling in the step just
+ * committed (the clear rides with the copies at issue -- and only on a step whose take reads them,
+ * so a rowless step's latch reaches this arm at the next step that does: a word carried from an
+ * earlier chunk is this take's to fail), a follower rank's overflow fails the step by name, and a
+ * follower's strict latch does too; the map stays consistent, because the resolve reverts a claim
+ * it could not place. */
 int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request_end) {
     if (!b || !stream_ctl_p_ || b->n_kv_groups <= 0) return RAD_OK;
+    /* Audit #4: every word read below was filled by copies stream_probe_issue enqueued on the step's
+     * own streams, and step_end_ is recorded on rank 0's stream behind them (mark_step_end). Wait
+     * HERE, in the reader, so no caller's order can bypass it: finish_step and lane_tail_finish. On
+     * the non-early path collect_step has already waited this very event, so this returns at once;
+     * on the early path it is the wait that used to run after the fetch driver had already read the
+     * buffers. */
+    RAD_TRY(rad_event_sync(step_end_));
+    /* Audit #9: each follower's ctl words were copied on its own stream, so its end event covers
+     * them (mark_step_end recorded it after the copies). */
+    for (size_t r = 1; r < ranks_.size(); ++r)
+        if (stream_probe_rank_has(lsched().batch_for((int)r)) && r < wac_end_.size() && wac_end_[r])
+            RAD_TRY(rad_event_sync(wac_end_[r]));
     const size_t n = (size_t)b->n_kv_groups;
     if (stream_prev_.size() < n) stream_prev_.assign(n, StreamRead{});
-    RadStream st = ranks_[0]->cx().stream();
     bool       overflowed = false;
     std::string overflow_why;
     for (size_t i = 0; i < n; ++i) {
         const RadKVStream* sv = b->kv[i].stream;
-        if (!sv) continue;
+        if (!sv || !sv->ctl) continue;   /* a group with a stream but no ctl was copied by nobody */
         const int32_t* c = stream_ctl_p_ + i * 16;
         /* The counters are three u64s from ctl[4], hence the 8-byte alignment. */
         const uint64_t* ctr = (const uint64_t*)(c + 4);
@@ -2345,8 +2483,8 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
         r.misses      = (int64_t)ctr[0];
         r.lookups     = (int64_t)ctr[1];
         r.resolves    = (int64_t)ctr[2];
-        r.overflow    = c[3] != 0;
-        r.row_miss    = c[13] != 0;   /* S6: the strict resolve refused a block with no row */
+        r.overflow    = kvstream::latch_overflow(c);
+        r.row_miss    = kvstream::latch_strict(c);   /* S6: the strict resolve refused a block with no row */
         r.max_union   = c[10];
         r.max_misses  = c[11];
         r.max_claims  = c[12];
@@ -2356,7 +2494,13 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
         const int64_t dm = r.misses - p.misses;
         ranks_[0]->kv.note_stream_traffic(dm, dm * r.block_bytes);
         if (request_end || prefill_done) stream_report(request_end ? "request end" : "prefill complete", r, p);
-        if (r.overflow && !p.overflow && !overflowed) {
+        if (r.overflow && !overflowed) {
+            /* The clear after each copy (stream_probe_issue) runs only on a step whose take reads
+             * it, so a word of 1 is either this step's latch or one an earlier rowless step left
+             * unread: either way this take is the first reader and the step fails here by name (rank
+             * 0's fail_prefilling below, a follower's fatal check above). No edge is detected: an
+             * edge (&& !p.overflow) would miss the carried word, and it read stream_prev_ after the
+             * copy had already been cleared for it. */
             overflowed = true;
             const KVGroupPlan* gp = ranks_[0]->kv.plan(r.group);
             const int64_t bs = gp && gp->block_size > 0 ? gp->block_size : 1;
@@ -2417,8 +2561,9 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
                  * one. With the mirror the kernel's own fallback still holds the same bytes, which
                  * is why S2/S3 continue; with NOMIRROR there is no fallback, so the step fails. */
                 std::vector<int32_t> filled;
-                const int frc = nvmetier_fetch(sv, stream_sel_p_ + i * stream_sel_stride_, w, &f, &miss,
-                                               hc.on ? &feed : nullptr, &filled);
+                /* S4-LRUO4: THE SELECTION TABLE'S CALL -- the tier's incremental table walk. */
+                const int frc = nvmetier_fetch_table(sv, stream_sel_p_ + i * stream_sel_stride_, w, &f, &miss,
+                                                     hc.on ? &feed : nullptr, &filled);
                 stream_tier_fetched_ += f;
                 stream_tier_missing_ += miss;
                 if (frc != RAD_OK && nvmetier_nomirror()) return frc;
@@ -2440,9 +2585,14 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
             }
         }
     }
-    /* NOMIRROR prints even when this step's driver fetched nothing: the doorbell's own counters (fetched
-     * / refused / retried) are the S3 line's evidence and they move independently of the driver. */
-    if ((stream_tier_fetched_ > 0 || nvmetier_nomirror()) && (request_end || prefill_done)) {
+    /* The tier's report prints whenever the tier is ON, whatever this step's driver fetched: with the
+     * mirror a step can fetch nothing and still need the line -- the store's own counters (`nvme kv
+     * tier store: N write(s), N read(s) absent, N CRC refused, ...`) are the READ PATH's evidence in
+     * that form, and a `from store 0` start is exactly the case they diagnose (14.12.: the mirror
+     * form's line was behind the row cache's and the cell could not tell absent from CRC refused).
+     * Under NOMIRROR the doorbell's counters (fetched / refused / retried) move independently of the
+     * driver for the same reason. A PRINT ONLY. */
+    if ((stream_tier_fetched_ > 0 || nvmetier_on()) && (request_end || prefill_done)) {
         /* A REPORT, not a step log: at a served rate this fired twice a request and drowned the
          * engine log (the 07.12 AgentX: ~2 lines a request). Once a minute, or every request under
          * RADIANCE_KV_NVME_VERBOSE=1; the counters are cumulative, so a quiet run still reports
@@ -2456,12 +2606,16 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
         const auto tier_now = std::chrono::steady_clock::now();
         if (tier_verbose || tier_now - tier_report_t >= std::chrono::seconds(60)) {
             tier_report_t = tier_now;
-            RAD_INFO("nvme kv tier: %lld block(s) fetched into host rows since the last report (%lld hot "
-                     "block(s) had no row); %s",
-                     (long long)stream_tier_fetched_, (long long)stream_tier_missing_,
-                     rad::nvmetier_report().c_str());
-            stream_tier_fetched_ = 0;
-            stream_tier_missing_ = 0;
+            const std::string rep = rad::nvmetier_report();
+            /* No group opened (the switch is on, nothing streams): nothing to report yet. */
+            if (stream_tier_fetched_ > 0 || !rep.empty()) {
+                RAD_INFO("nvme kv tier: %lld block(s) fetched into host rows since the last report (%lld hot "
+                         "block(s) had no row); %s",
+                         (long long)stream_tier_fetched_, (long long)stream_tier_missing_,
+                         rep.c_str());
+                stream_tier_fetched_ = 0;
+                stream_tier_missing_ = 0;
+            }
         }
     }
     /* S6 STRICT: a selected block the tier could hold neither in a row nor from the store. The
@@ -2475,7 +2629,7 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
         const RadKVStream* sv = b->kv[i].stream;
         if (!sv || !sv->ctl) continue;
         const int32_t* c = stream_ctl_p_ + i * 16;
-        if (c[13] != 0) {
+        if (kvstream::latch_strict(c)) {
             const KVGroupPlan* gp = ranks_[0]->kv.plan((int32_t)b->kv[i].group);
             /* The block the kernel named: the doorbell's header under NOMIRROR (the kernel writes it
              * there, not into ctl[14] -- that word is kvs_flat's claim counter), the ctl word for a
@@ -2487,20 +2641,94 @@ int Engine::stream_probe_take(const RadBatch* b, bool prefill_done, bool request
             }
             /* BLKDBG: the refused block's history with the actor of every transition. */
             if (rad_kv_nvme_dump_block) rad_kv_nvme_dump_block((const void*)sv, (long long)refused);
-            RAD_ERR("nvme kv tier: the strict resolve refused block %d with no row (group '%s', step "
-                    "%d): the selection names a block the tier can hold neither in a row nor from the "
-                    "store, so the step is served from neither. Check RADIANCE_KV_NVME_ROWS >= the "
-                    "ring's slots + --max-num-seqs, and that the prefix cache's adoption is off (an "
-                    "adopted block has no row)", refused, gp ? gp->name.c_str() : "?", b->step);
+            const int ver0 = rad_kv_nvme_block_verdict
+                                  ? rad_kv_nvme_block_verdict((const void*)sv, refused) : -1;
+            /* The tier's four classes, named (g5's hand-off, core/kvstream/nvmetier.h
+             * block_verdict_text): classes 0/1/2 keep this site's text -- class 2 carries the
+             * adoption note -- and a stale (3) or driver-refused (4) read names its own cause. */
+            const char* why0 = kvstream::block_verdict_text(ver0, /*adoption_hint=*/true);
+            RAD_ERR("nvme kv tier: rank 0's strict resolve refused block %d with no row (group '%s', step "
+                    "%d): %s, so the step is served from neither and fails by name. Check "
+                    "RADIANCE_KV_NVME_ROWS >= the ring's slots + --max-num-seqs, and that the prefix "
+                    "cache's adoption is off", refused, gp ? gp->name.c_str() : "?", b->step, why0);
             return RAD_E_STATE;
         }
     }
-    if (overflowed) {
-        (void)lsched().fail_prefilling(overflow_why.c_str());
-        for (size_t i = 0; i < n; ++i) {
-            const RadKVStream* sv = b->kv[i].stream;
-            if (sv && sv->ctl) (void)rad_memset_async(sv->ctl + 3, 0, 4, st);
+    /* (a) EVERY RANK'S LATCH FAILS THE STEP. The strict resolve runs on every rank with its own ctl;
+     * the check above sees rank 0's alone. A follower that refused a block served its rows on that
+     * rank from neither a row nor the store -- its tokens are wrong -- so the step must fail by name
+     * here, naming the rank and the block, before anything it computed is published. The latch stays
+     * set on the card, as rank 0's does, so a run that reaches this stops at the first occurrence. */
+    if (ranks_.size() > 1 && stream_ctlr_p_) {
+        const size_t nr = ranks_.size();
+        for (size_t r = 1; r < nr; ++r) {
+            const RadBatch* br = lsched().batch_for((int)r);
+            if (!br || br->n_kv_groups <= 0) continue;
+            for (size_t i = 0; i < n && i < (size_t)br->n_kv_groups; ++i) {
+                const RadKVStream* sr = br->kv[i].stream;
+                /* The same guard as the copy: a group this rank never copied kept last step's word. */
+                if (!sr || !sr->ctl) continue;
+                const int32_t* cx = stream_ctlr_p_ + (r * n + i) * 16;
+                if (!kvstream::latch_strict(cx)) continue;
+                const KVGroupPlan* gp = ranks_[0]->kv.plan((int32_t)br->kv[i].group);
+                int32_t refused = cx[14];
+                if (rad_kv_nvme_refused_block && sr) {
+                    const int32_t b2 = rad_kv_nvme_refused_block((const void*)sr);
+                    if (b2 >= 0) refused = b2;
+                }
+                if (rad_kv_nvme_bell_dump && sr) rad_kv_nvme_bell_dump((const void*)sr);
+                if (rad_kv_nvme_dump_block && sr)
+                    rad_kv_nvme_dump_block((const void*)sr, (long long)refused);
+                const int verf = (rad_kv_nvme_block_verdict && sr)
+                                     ? rad_kv_nvme_block_verdict((const void*)sr, refused) : -1;
+                /* The same four classes as rank 0's site (core/kvstream/nvmetier.h). */
+                const char* whyf = kvstream::block_verdict_text(verf);
+                RAD_ERR("nvme kv tier: rank %zu's strict resolve refused block %d with no row (group "
+                        "'%s', step %d): %s, so the step is served from neither on that rank and fails "
+                        "by name (every rank's ctl is checked at the step's end)",
+                        r, refused, gp ? gp->name.c_str() : "?", b->step, whyf);
+                return RAD_E_STATE;
+            }
         }
+    }
+    /* audit #9: the resolve's overflow latch on a follower rank. A rank that could not place a claim
+     * rewrote that entry as slot 0 (libr4d/r4d_kv_resolve.hip:1130/1239/1282), so every row that rank
+     * served for the group is another block's KV and its tokens are wrong. Rank 0's case keeps its
+     * documented recovery (fail_prefilling below); a follower's latch that rank 0 did not also hold
+     * had NO path at all before this check. Placed after both strict loops, so a follower holding
+     * both latches is failed by the stricter one. */
+    if (ranks_.size() > 1 && stream_ctlr_p_) {
+        bool sym = false;
+        for (size_t r = 1; r < ranks_.size(); ++r) {
+            const RadBatch* br = lsched().batch_for((int)r);
+            if (!stream_probe_rank_has(br)) continue;
+            for (size_t i = 0; i < n && i < (size_t)br->n_kv_groups; ++i) {
+                const RadKVStream* sr = br->kv[i].stream;
+                if (!sr || !sr->ctl) continue;
+                const int32_t* cx = stream_ctlr_p_ + (r * n + i) * 16;
+                if (!kvstream::latch_overflow(cx)) continue;
+                const bool r0 = b->kv[i].stream && b->kv[i].stream->ctl &&
+                                kvstream::latch_overflow(stream_ctl_p_ + i * 16);
+                if (!kvstream::follower_overflow_is_fatal(r0)) { sym = true; continue; }
+                ++stream_overflow_rank_;
+                const KVGroupPlan* gp = ranks_[0]->kv.plan((int32_t)br->kv[i].group);
+                RAD_ERR("nvme kv tier: rank %zu's resolve could not place a claim and latched its "
+                        "overflow word (ctl[3], group '%s', step %d): its entries for the unplaced "
+                        "blocks were rewritten as slot 0, so that rank's rows of this step are "
+                        "another block's KV. The commit has already published this step's tokens "
+                        "(the latch is read after it), so this STOPS THE RUN and the next step is "
+                        "not served; rank 0 did not latch, so no other path fails this step",
+                        r, gp ? gp->name.c_str() : "?", b->step);
+                return RAD_E_STATE;
+            }
+        }
+        if (sym) ++stream_overflow_sym_;
+    }
+    if (overflowed) {
+        /* No clear here any more: the clear rides with each step's copy at issue (audit #9), and one
+         * enqueued now (issue_ahead already enqueued the next step's resolve) would wipe the latch
+         * that step set rather than this one's. */
+        (void)lsched().fail_prefilling(overflow_why.c_str());
     }
     return RAD_OK;
 }
@@ -2563,11 +2791,14 @@ int Engine::stream_complete_blocks(const RadBatch* b, const StepPlan& plan) {
         int64_t queued = 0, failed = 0;
         int rc = nvmetier_complete(sv, ids.empty() ? nullptr : ids.data(),
                                    (int64_t)ids.size(), &queued, &failed);
-        /* S3: EVERY rank's tier writes its OWN extents, into its own store file. The resolve on a
-         * rank may find a FINAL block with no row -- the plane is a cache there too -- and the
-         * doorbell fetches it from that rank's own bytes (the rows the device wrote, which are this
-         * rank's KV shard, not rank 0's). The S6 form's note-only path for the other ranks is what
-         * the row cache replaces: a rank that owns no extent could never serve a miss. */
+        /* S3: under NOMIRROR EVERY rank's tier writes its OWN extents, into its own store file. The
+         * resolve on a rank may find a FINAL block with no row -- the plane is a cache there too --
+         * and the doorbell fetches it from that rank's own bytes (the rows the device wrote, which
+         * are this rank's KV shard, not rank 0's). The S6 form's note-only path for the other ranks
+         * is what the row cache replaces: a rank that owns no extent could never serve a miss. With
+         * the mirror the store is rank 0's one cache: the same call on a peer's tier is the
+         * note-only bookkeeping (nvmetier_complete decides by the rank the batch stated), so no
+         * peer ever writes an extent. */
         if (rc == RAD_OK && !ids.empty())
             for (size_t r = 1; r < ranks_.size(); ++r) {
                 const RadBatch* br = lsched().batch_for((int)r);
@@ -2578,6 +2809,7 @@ int Engine::stream_complete_blocks(const RadBatch* b, const StepPlan& plan) {
             }
         if (rc == RAD_OK && !tails.empty())
             rc = nvmetier_write_partials(sv, tails.data(), (int64_t)tails.size());
+        /* The peers' tails reach no store with the mirror (nvmetier_write_partials, owner rule). */
         for (size_t r = 1; rc == RAD_OK && !tails.empty() && r < ranks_.size(); ++r) {
             const RadBatch* br = lsched().batch_for((int)r);
             const RadKVStream* s_r = br && i < (size_t)br->n_kv_groups ? br->kv[i].stream : nullptr;
@@ -2608,10 +2840,67 @@ void Engine::stream_report(const char* when, const StreamRead& r, const StreamRe
              r.overflow ? "LATCHED" : "no");
 }
 
+/* Whether this rank's batch carries a resolve control block (a streamed group): only such a rank's
+ * ctl was copied, so only such a rank has an end event to wait on and a word to read. */
+bool Engine::stream_probe_rank_has(const RadBatch* br) const {
+    if (!br || br->n_kv_groups <= 0) return false;
+    for (size_t i = 0; i < (size_t)br->n_kv_groups; ++i)
+        if (br->kv[i].stream && br->kv[i].stream->ctl) return true;
+    return false;
+}
+
 int Engine::mark_step_end(const RadBatch* b, StepOut& so) {
     if (embedding_) RAD_TRY(collect_pooled_issue(b, so));
     else if (so.n_rows > 0 && !so.rb) RAD_TRY(collect_issue(so));
-    return rad_event_record(step_end_, ranks_[0]->cx().stream());
+    RAD_TRY(rad_event_record(step_end_, ranks_[0]->cx().stream()));
+    /* The completion write's order: the same point on every rank (see complete_order_wait).
+     * Audit #9: the follower ranks' ctl copies are enqueued on their OWN streams (stream_probe_issue),
+     * so the step's end must be recorded there too for the take to have something to wait on; a rank
+     * with no streamed group gets neither a record nor a sync. */
+    const bool wac = nvmetier_write_at_completion();
+    uint32_t rm = 0;
+    if (ranks_.size() > 1)
+        for (size_t r = 1; r < ranks_.size(); ++r)
+            if (stream_probe_rank_has(lsched().batch_for((int)r))) rm |= (1u << r);
+    if (wac || rm != 0) RAD_TRY(complete_order_mark(wac ? 0xFFFFFFFFu : rm));
+    return RAD_OK;
+}
+
+int Engine::complete_order_mark(uint32_t rank_mask) {
+    /* The per-rank events, made once (the bgl2b_setup pattern: an event belongs to the device it was
+     * created on, so each rank's is created with that rank selected). */
+    if (wac_end_.size() != ranks_.size()) {
+        for (RadEvent e : wac_end_) if (e) rad_event_destroy(e);
+        wac_end_.assign(ranks_.size(), nullptr);
+        int rc = RAD_OK;
+        for (size_t r = 0; r < ranks_.size() && rc == RAD_OK; ++r) {
+            if ((rc = rad_dev_set(ranks_[r]->device)) < 0) break;
+            rc = rad_event_create_as(&wac_end_[r], RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT);
+        }
+        if (!ranks_.empty() && rad_dev_set(ranks_[0]->device) < 0 && rc == RAD_OK) rc = RAD_E_DEVICE;
+        if (rc < 0) {
+            for (RadEvent& e : wac_end_) { if (e) rad_event_destroy(e); e = nullptr; }
+            wac_end_.clear();
+            return rc;
+        }
+    }
+    /* Only the masked ranks are recorded, on their own streams (the caller's mask: every rank under
+     * the completion write, the follower ranks that carry a streamed group otherwise). */
+    for (size_t r = 0; r < ranks_.size() && r < wac_end_.size(); ++r)
+        if (((rank_mask >> r) & 1u) && wac_end_[r])
+            RAD_TRY(rad_event_record(wac_end_[r], ranks_[r]->cx().stream()));
+    return RAD_OK;
+}
+
+int Engine::complete_order_wait() {
+    /* THE STEP'S OWN END, BEFORE ITS COMPLETED BLOCKS ARE GATHERED (see complete_order_wait in
+     * engine.h). A FREE reordering for a step that produces a row -- the step loop waits this very
+     * event one line later (finish_step, `if (so.early)`) -- and a real wait for a prefill chunk
+     * that produces none, which is exactly the step whose completion writes carry a whole chunk's
+     * blocks. Only under the write-at-completion switch (off by default). */
+    for (RadEvent e : wac_end_)
+        if (e) RAD_TRY(rad_event_sync(e));
+    return RAD_OK;
 }
 
 /* Issue the copy of an embedding step's pooled rows (the first n_seq) into pinned memory on rank

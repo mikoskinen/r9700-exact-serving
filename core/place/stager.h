@@ -209,6 +209,10 @@ public:
      * pass leaves it unchanged. */
     bool    staged() const { return staged_; }
     static constexpr int32_t lead() { return kLead; }
+    /* The places whose copies this stager has waited on (cumulative). A layer is entered at its
+     * first ISSUED op, not only at its declared first op (see before_op): a fused op that takes
+     * the declared one's place still waits for the layer's copies before it is issued. */
+    int64_t waits() const { return waits_; }
 
     bool begin_pass(const RadBatch* b) override;
     int  before_op(rad_op h, RadStream s, bool* resync) override;
@@ -264,6 +268,12 @@ private:
     RadEvent gate_[kGates] = {};
     int32_t  gate_li_[kGates] = {};    /* the layer each gate was recorded at this pass, or -1 */
     int32_t  first_li_ = -1;           /* the pass's first routed layer */
+    /* The first layer whose declared first op the pass has not reached yet. A layer is entered at
+     * the first op the pass ISSUES at or past that declared op, so a program whose declared first
+     * op is replaced (a fused op issued under another handle, an op the pass skips) still enters
+     * it before any op that reads its units. */
+    int32_t  live_ = 0;
+    int64_t  waits_ = 0;               /* places waited on, cumulative */
 
     bool     armed_ = false;
     /* armed_ as the last trunk pass's begin_pass set it; end_pass leaves it, since the engine

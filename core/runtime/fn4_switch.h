@@ -729,6 +729,10 @@
  *                   temperature 0 stays byte-identical. A prompt-lookup proposal never couples. Needs --draft-coupling
  *                   on and a drafter whose walk declares the coupling planes (refused otherwise); RADIANCE_DRAFT_SAMPLE
  *                   at start (unset: 0). The counters are GET's "sample" object.
+ *                   A serial MTP head declares the planes too: the Qwen line's head samples x ~ Q from its final
+ *                   reranked top eight a round (the propose op over the head's own shortlist), and that op's Q is at
+ *                   temperature 1 -- its declaration has no per-row q_temp column -- so on the Qwen line 2 .. 200
+ *                   change nothing and 0 / 1 are the values the comparison runs.
  *
  * "epoch_bump": 1 in a request starts a new epoch without changing a switch, so an A/A block pair re-records
  * exactly as an A/B pair does.

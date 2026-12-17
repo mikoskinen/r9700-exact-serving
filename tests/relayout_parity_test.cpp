@@ -15,12 +15,20 @@
  */
 #include "quant_fixture.h"
 #include "r4d_plugin.h"
+#include "r4d_iqr.h"
 #include "opshapes.h"
 
 #include <dlfcn.h>
 #include <unistd.h>
 
 using namespace qfix;
+
+/* r4d_iqr_layout.cpp carries the card's GPU relayout entry (r4d_iqr_relayout.hip) only as a
+ * declaration for its self-check; this host test links the CPU relayout alone. */
+extern "C" int r4d_iqr_relayout_gpu(const void*, void*, int64_t, int64_t, uint32_t, uint32_t,
+                                    uint32_t, const void*, const void*, int64_t, void*) {
+    return RAD_E_UNSUPPORTED;
+}
 
 namespace {
 
@@ -1001,6 +1009,182 @@ TEST(givens_dense_layout_is_the_stored_table) {
     const int sel2[2] = { rad_enc_find(&e, "t.pairs"), rad_enc_find(&e, "t.angle") };
     RadTensor two[2] = { t, t };
     CHECK(r4d_rad_layout_gdense(kp.data(), kp.n(), 1, &e, sel2, two, 2, &L) != RAD_OK);
+}
+
+/* ---- IQR experts' layout hook at the declared op dims (digest 17.12, item 5) -----------------
+ *
+ * The arch declares the fused gate_up, moe_gemm_iqr_gq, with N the weight table's rows (the gate
+ * and up halves; twice the gated width) -- the same N as the pair's moe_gemm_iqr, so the layout
+ * hook describes the one stored weight from either op's geometry. At those dims the hook must
+ * accept the plain code forms (table, grid, zero at a bf16 scale, /fwht128) and the stored lane
+ * form, name the IQR stored form the runtime compares against the claiming row's tag
+ * (Ctx::check_domain_layout), and at a bare gated width it must refuse: the 17.12 card run's
+ * defect 2 was 'layout at the arch op N (512, gated) on the 1024-row table: rc -1'. */
+namespace {
+
+struct IqrPlanes {
+    RadEncoding enc{};
+    std::vector<std::vector<uint8_t>> data;
+    std::vector<RadTensor> t;
+};
+
+/* The encoding's planes for an [R, C] weight with valid contents: random codes, table entries
+ * in -127..127, random scale bytes. */
+IqrPlanes iqr_planes(const RadEncoding& enc, int64_t R, int64_t C, uint64_t seed) {
+    IqrPlanes s;
+    s.enc = enc;
+    s.data.reserve((size_t)enc.n_planes);
+    s.t.reserve((size_t)enc.n_planes);
+    uint64_t z = seed;
+    auto rnd = [&]() {
+        z += 0x9E3779B97F4A7C15ull;
+        uint64_t x = z;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+        return x ^ (x >> 31);
+    };
+    for (int i = 0; i < enc.n_planes; ++i) {
+        const RadEncPlane& p = enc.plane[i];
+        std::vector<uint8_t> v((size_t)rad_enc_plane_bytes(&p, R, C));
+        const bool tbl = std::strstr(p.role, "table") != nullptr || std::strstr(p.role, "grid") != nullptr;
+        for (auto& x : v) x = tbl ? (uint8_t)(int8_t)((int)(rnd() % 255) - 127) : (uint8_t)rnd();
+        s.data.push_back(std::move(v));
+        int64_t pr = 0, pc = 0;
+        rad_enc_plane_dims(&p, R, C, &pr, &pc);
+        RadTensor t{};
+        t.data = s.data.back().data();
+        t.dtype = p.dtype;
+        t.rank = 2;
+        t.shape[0] = pr;
+        t.shape[1] = pc;
+        t.stride[0] = pc;
+        t.stride[1] = 1;
+        s.t.push_back(t);
+    }
+    return s;
+}
+
+/* One call of the IQR hook (or its relayout / unrelayout) as the loader makes it: the op's
+ * geometry (N, K, group 128, dtype i8a8h) and the selected planes. */
+int iqr_call(const IqrPlanes& s, int64_t N, int64_t K, int operand, int which,
+             std::initializer_list<const char*> roles, RadLayout* L, void* dst = nullptr,
+             int64_t dst_bytes = 0) {
+    int sel[RAD_ENC_MAX_PLANES];
+    RadTensor pt[RAD_ENC_MAX_PLANES];
+    int n = 0;
+    for (const char* role : roles) {
+        const int i = rad_enc_find(&s.enc, role);
+        if (i < 0) return RAD_E_SHAPE;
+        sel[n] = i;
+        pt[n] = s.t[(size_t)i];
+        ++n;
+    }
+    RadParam p[4] = {};
+    p[0].key = "N";     p[0].kind = RAD_P_INT; p[0].ival = N;
+    p[1].key = "K";     p[1].kind = RAD_P_INT; p[1].ival = K;
+    p[2].key = "group"; p[2].kind = RAD_P_INT; p[2].ival = 128;
+    p[3].key = "dtype"; p[3].kind = RAD_P_STR; p[3].sval = "i8a8h";
+    if (which == 0) return r4d_rad_layout_iqr(p, 4, operand, &s.enc, sel, pt, n, L);
+    if (which == 1) return r4d_rad_relayout_iqr(p, 4, operand, &s.enc, sel, pt, n, dst, dst_bytes);
+    return r4d_rad_unrelayout_iqr(p, 4, operand, &s.enc, sel, (const void*)dst, dst_bytes, pt, n);
+}
+
+}  /* namespace */
+
+TEST(iqr_expert_layout_declares_at_the_op_table_dims) {
+    const int64_t G = 512, N = 2 * G, K = 2048, nkb = K / 128;
+    /* The plain code forms (R4D_IQR_PLAIN_FORMS) as a gate_up table [N, K]: table u4, grid u8 V=4,
+     * zero u6, all at a bf16 scale a (row, 128), /fwht128. */
+    for (int kind : { 3, 4, 2 }) {
+        static const uint32_t kU[] = { 0, RAD_U1, RAD_U2, RAD_U3, RAD_U4, RAD_U5, RAD_U6, RAD_U7, RAD_U8 };
+        const int B = kind == 3 ? 4 : kind == 4 ? 8 : 6, V = kind == 4 ? 4 : 0;
+        const char* const aux = kind == 3 ? "table" : kind == 4 ? "grid" : "zero";
+        RadEncoding enc = rad_enc_affine(kU[B], RAD_BF16, 1, 128);
+        if (kind == 4) {
+            enc.plane[0].block[1] = V;
+            rad_enc_add_table(&enc, "grid", RAD_I8, (int64_t)1 << B, V);
+        } else if (kind == 3) {
+            rad_enc_add_table(&enc, "table", RAD_I8, 1, (int64_t)1 << B);
+        } else {
+            rad_enc_add_plane(&enc, "zero", kU[B], 1, 128);
+        }
+        rad_enc_copy_str(enc.transform, "fwht128");
+        REQUIRE(rad_enc_valid(&enc));
+        const IqrPlanes s = iqr_planes(enc, N, K, 0x1000ull + (uint64_t)kind * 31ull);
+        const uint32_t word = (uint32_t)(kind == 3 ? 3 : kind == 4 ? 4 : 2) | ((uint32_t)B << 4) |
+                              ((uint32_t)(kind == 4 ? 2 : 0) << 9);
+        /* The arch declares the fused op at N, the table's rows: the hook takes the codes view. */
+        RadLayout L{};
+        REQUIRE_EQ(iqr_call(s, N, K, 2, 0, { "codes", aux }, &L), RAD_OK);
+        CHECK_EQ(std::string(L.tag ? L.tag : ""), std::string("r4d.iqr.w"));
+        CHECK_EQ(L.dtype, (uint32_t)(r4d_iqr::R4D_DT_IQR_W | word));
+        CHECK_EQ(L.rank, 2u);
+        CHECK_EQ(L.shape[0], N);
+        CHECK_EQ(L.shape[1], K);
+        std::vector<uint8_t> dst((size_t)L.bytes);
+        REQUIRE_EQ(iqr_call(s, N, K, 2, 1, { "codes", aux }, &L, dst.data(), L.bytes), RAD_OK);
+        /* ... and the inverse restores the planes it came from. */
+        IqrPlanes back = iqr_planes(enc, N, K, 0);
+        for (auto& v : back.data) std::fill(v.begin(), v.end(), (uint8_t)0xA5);
+        for (size_t i = 0; i < back.t.size(); ++i) back.t[i].data = back.data[i].data();
+        RadLayout Lb{};
+        REQUIRE_EQ(iqr_call(back, N, K, 2, 2, { "codes", aux }, &Lb, dst.data(), (int64_t)dst.size()),
+                   RAD_OK);
+        CHECK(back.data[(size_t)rad_enc_find(&enc, "codes")] ==
+              s.data[(size_t)rad_enc_find(&enc, "codes")]);
+        CHECK(back.data[(size_t)rad_enc_find(&enc, aux)] ==
+              s.data[(size_t)rad_enc_find(&enc, aux)]);
+        /* The scale view: the one bf16 plane, at its own [N, K/128]. */
+        RadLayout Ls{};
+        REQUIRE_EQ(iqr_call(s, N, K, 3, 0, { "scale" }, &Ls), RAD_OK);
+        CHECK_EQ(std::string(Ls.tag ? Ls.tag : ""), std::string("r4d.iqr.s"));
+        CHECK_EQ(Ls.dtype, (uint32_t)(r4d_iqr::R4D_DT_IQR_S | word));
+        CHECK_EQ(Ls.shape[0], N);
+        CHECK_EQ(Ls.shape[1], nkb);
+        std::vector<uint8_t> sd((size_t)Ls.bytes);
+        REQUIRE_EQ(iqr_call(s, N, K, 3, 1, { "scale" }, &Ls, sd.data(), Ls.bytes), RAD_OK);
+        /* The bare gated width is not the table's geometry: the hook refuses it (defect 2). */
+        RadLayout Lx{}, Lsx{};
+        CHECK_EQ(iqr_call(s, G, K, 2, 0, { "codes", aux }, &Lx), RAD_E_SHAPE);
+        CHECK_EQ(iqr_call(s, G, K, 3, 0, { "scale" }, &Lsx), RAD_E_SHAPE);
+    }
+    /* The stored lane form (iqr-permute): plain table u4 and computed trellis-mad u4 L16. Both
+     * are described at the table's rows only; the form word is what tells them apart. */
+    const uint32_t w_plain = r4d_iqr::word(r4d_iqr::Form{ r4d_iqr::kTable, 4, 0, 0, 0,
+                                                          r4d_iqr::kBf16, 0, 0 });
+    const uint32_t w_trel  = r4d_iqr::word(r4d_iqr::Form{ r4d_iqr::kTrellisMad, 4, 0, 16, 5,
+                                                          r4d_iqr::kE4m3Tensor, 8, 0 });
+    for (uint32_t word : { w_plain, w_trel }) {
+        const r4d_iqr::Form f = r4d_iqr::form(word);
+        RadEncoding enc{};
+        rad_enc_clear(&enc);
+        rad_enc_copy_str(enc.scheme, "stored");
+        rad_enc_copy_str(enc.transform, "fwht128");
+        rad_enc_add_plane(&enc, "codes", RAD_U8, 1, K);
+        rad_enc_add_table(&enc, "lane", RAD_U8, 1, r4d_iqr::weight_bytes(f, N, K));
+        rad_enc_add_table(&enc, "scale", RAD_U8, 1, r4d_iqr::scale_bytes(f, N, K));
+        const int fi = rad_enc_add_table(&enc, "form", RAD_U32, 1, 1);
+        enc.plane[fi].block[0] = word;
+        REQUIRE(rad_enc_valid(&enc));
+        const IqrPlanes s = iqr_planes(enc, N, K, 0x2000ull + word);
+        RadLayout L{};
+        REQUIRE_EQ(iqr_call(s, N, K, 2, 0, { "lane", "codes" }, &L), RAD_OK);
+        CHECK_EQ(std::string(L.tag ? L.tag : ""), std::string("r4d.iqr.w"));
+        CHECK_EQ(L.dtype, (uint32_t)(r4d_iqr::R4D_DT_IQR_W | word));
+        CHECK_EQ(L.bytes, r4d_iqr::weight_bytes(f, N, K));
+        CHECK_EQ(L.shape[0], N);
+        CHECK_EQ(L.shape[1], K);
+        std::vector<uint8_t> dst((size_t)L.bytes);
+        REQUIRE_EQ(iqr_call(s, N, K, 2, 1, { "lane", "codes" }, &L, dst.data(), L.bytes), RAD_OK);
+        CHECK_EQ(std::memcmp(dst.data(), s.t[(size_t)rad_enc_find(&enc, "lane")].data, (size_t)L.bytes), 0);
+        RadLayout Ls{};
+        REQUIRE_EQ(iqr_call(s, N, K, 3, 0, { "scale", "codes" }, &Ls), RAD_OK);
+        CHECK_EQ(std::string(Ls.tag ? Ls.tag : ""), std::string("r4d.iqr.s"));
+        CHECK_EQ(Ls.bytes, r4d_iqr::scale_bytes(f, N, K));
+        RadLayout Lx{}, Lsx{};
+        CHECK_EQ(iqr_call(s, G, K, 2, 0, { "lane", "codes" }, &Lx), RAD_E_SHAPE);
+        CHECK_EQ(iqr_call(s, G, K, 3, 0, { "scale", "codes" }, &Lsx), RAD_E_SHAPE);
+    }
 }
 
 RAD_TEST_MAIN()

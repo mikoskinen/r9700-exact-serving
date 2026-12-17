@@ -183,13 +183,36 @@ int kvstream_configure(const Config& cfg, int64_t ctx, const std::vector<KVGroup
                     "least %lld", (long long)rows, (long long)ring.ring_blocks, (long long)cfg.max_seqs, (long long)want);
             return RAD_E_INVAL;
         }
-        if (cfg.prefix_cache)
-            RAD_WARN("RADIANCE_KV_NVME_NOMIRROR with the prefix cache on: a block ADOPTED from the cache has no row in the "
-                     "tier, so a selection that copies it is refused by the strict resolve (the step fails by name). The "
-                     "store-backed prefix tier is not built yet; run the NOMIRROR cells without adoption");
+        if (cfg.prefix_cache) {
+            const char* pt = std::getenv("RADIANCE_KV_NVME_PREFIX_TIER");
+            if (pt && *pt && std::atoi(pt) == 0)
+                RAD_WARN("RADIANCE_KV_NVME_PREFIX_TIER=0: NOMIRROR refuses every prefix hit (PREFIX-NM); a hit "
+                         "re-prefills the same tokens (rule A: the same bytes). hit_cut_nomirror names every refusal");
+            else
+                RAD_INFO("kv streaming: NOMIRROR prefix tier (S4-PFX): a prefix hit is taken up to the last block the "
+                         "store backs (final + the id's extent resident, every rank), and the rest of its tokens is "
+                         "recomputed -- the store is the adopted block's only host copy, so the hit can go no deeper "
+                         "than it. hit_cut_tier and the hit-cut report name every cut");
+        }
         RAD_INFO("kv streaming: NVMe tier NOMIRROR: the device store writes the rows (%lld rows, %lld ring blocks + %lld "
                  "sequences), the strict resolve refuses a block with no row, and the host mirror is not carved -- only a "
                  "placeholder keeps its geometry", (long long)rows, (long long)ring.ring_blocks, (long long)cfg.max_seqs);
+        /* S3's build spare (13.12.): every block a step's tokens land in needs a row BEFORE the step is
+         * released (S6), and a commit keeps free + parked rows at the reserve -- so a served plane needs
+         * the reserve >= one step's write set: a chunk's whole blocks + a tail a sequence. State the
+         * arithmetic the "N block(s) this step writes have no row" alarm is decided by. */
+        {
+            const char* rv = std::getenv("RADIANCE_KV_NVME_RESERVE");
+            int64_t reserve = rv && *rv ? std::atoll(rv) : 16384;   /* kvnvmetier.cpp's default */
+            if (reserve <= 0) reserve = 16384;
+            if (reserve > rows / 2) reserve = rows / 2;            /* open()'s cap */
+            const int64_t write_max = bs > 0 ? (cfg.max_tok + bs - 1) / bs + (cfg.max_seqs > 0 ? cfg.max_seqs : 1) : 0;
+            RAD_INFO("kv streaming: NVMe tier build spare: the reserve %lld row(s) vs one step's write set <= %lld "
+                     "(a %lld-token chunk's whole blocks + a tail a sequence); %s",
+                     (long long)reserve, (long long)write_max, (long long)cfg.max_tok,
+                     reserve >= write_max ? "the build's rows are covered by construction (free + parked at every commit)"
+                                          : "SHORT: raise RADIANCE_KV_NVME_RESERVE or lower the chunk");
+        }
     }
     /* Prefill takes the stage and never resolves: above `qsa_exact_to` a launch selects a chunk's
      * union, which no ring could hold. The stage is the group's context one layer deep, addressed

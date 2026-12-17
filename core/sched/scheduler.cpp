@@ -2,6 +2,7 @@
  */
 #include "scheduler.h"
 #include "lanes.h"
+#include "kvstream/nvmetier.h"   /* PREFIX-NM: the NOMIRROR adoption guard */
 #include "mm/processor.h"
 
 #include "server/sink.h"
@@ -51,6 +52,26 @@ static bool df2_word() {
 static int64_t df2_give_back(int64_t window, int64_t max_tok) {
     const char* e = std::getenv("RADIANCE_FN4_DF2");   /* read where called (init, an admission's lookup): a test sets it per case */
     return e && *e && *e != '0' ? 2 * window + std::max<int64_t>(0, max_tok) : 2 * window;
+}
+
+/* lever DDC: exactly `n` whole numbers separated by commas, spaces tolerated (the flags' own
+ * parser allows them, so this must read the same text the same way). */
+static bool parse_int_list_text(const std::string& s, int n, int* out) {
+    const char* p = s.c_str();
+    for (int k = 0; k < n; ++k) {
+        char* e = nullptr;
+        const long v = std::strtol(p, &e, 10);
+        if (e == p) return false;
+        out[k] = (int)v;
+        p = e;
+        while (*p == ' ') ++p;
+        if (k + 1 < n) {
+            if (*p != ',') return false;
+            ++p;
+            while (*p == ' ') ++p;
+        }
+    }
+    return true;
 }
 
 static constexpr int kEvictRounds = 256;
@@ -580,6 +601,24 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
 
     DraftController::Params dp;
     dp.max_depth = cfg.n_spec;
+    /* lever DDC (digest 17.12. item 8): the depth's context buckets, as --draft-ctx-borders /
+     * --draft-ctx-depths gave them (both parsed and validated in config). The borders are tokens;
+     * the depths are the fixed window's calibrated held depth per bucket (0 = the row rule). */
+    if (!cfg.draft_ctx_borders.empty()) {
+        int b[2] = {};
+        if (parse_int_list_text(cfg.draft_ctx_borders, 2, b)) {
+            dp.ctx_b1 = b[0];
+            dp.ctx_b2 = b[1];
+        }
+    }
+    if (!cfg.draft_ctx_depths.empty()) {
+        int d[3] = {};
+        if (parse_int_list_text(cfg.draft_ctx_depths, 3, d)) {
+            dp.ctx_depth[0] = d[0];
+            dp.ctx_depth[1] = d[1];
+            dp.ctx_depth[2] = d[2];
+        }
+    }
     /* fn4: a serial or block head can run the adaptive window, asked for at start or not (the
      * runtime switch, Scheduler::set_draft_adaptive). */
     dp.adapt_capable = cfg.n_spec > 0 && (prog.drafter.kind == RAD_DRAFT_SERIAL ||
@@ -3632,6 +3671,67 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve, int64_t w
             m_.draft_refill_tokens += h.given_back;
             ++m_.draft_refills;
         }
+        /* S4-PFX (14.12.2026): THE STORE-BACKED PREFIX TIER. Under NOMIRROR an adopted block is
+         * readable only while the store holds its extent for the id's current incarnation (the
+         * tier's prefix_backed_run: every rank's own store). PREFIX-NM refused every hit here --
+         * the 14.12. cell's cache read 0 %, its 1M re-prefills and 28 requests. Now the hit is taken
+         * up to the first block the store does not back and the rest of its tokens are recomputed:
+         * the same bytes rule A demands (a cut recompute is the cold prefill's own chunk path), the
+         * same blocks the resolve would have read (the store's, CRC- and incarnation-checked), and
+         * never a block the strict resolve would have to refuse. The cut is made by the lookup
+         * itself under a token cap (lever DF2S's pattern), so the checkpoint / recurrent-state
+         * alignment a resume needs is the cache's answer, not a hand-cut position. RADIANCE_KV_NVME_
+         * PREFIX_TIER=0 restores PREFIX-NM byte for byte. */
+        if (h.n_attn_tokens > 0 && nvmetier_nomirror()) {
+            if (!nvmetier_prefix_tier()) {
+                ++m_.hit_cut_nomirror;
+                static bool nm_named = false;
+                if (!nm_named) {
+                    nm_named = true;
+                    RAD_INFO("prefix cache: PREFIX-NM -- NOMIRROR refuses adoption under this start; every prefix "
+                             "hit re-prefills (RADIANCE_KV_NVME_PREFIX_TIER=0). First refusal: request %llu, %lld "
+                             "hit tokens", (unsigned long long)r.id, (long long)h.n_attn_tokens);
+                }
+                h.n_attn_tokens = 0;
+                h.n_linear_tokens = 0;
+                h.checkpoint_slot = -1;
+            } else {
+                const std::vector<int32_t>& cg = pc_->cached_groups();
+                int64_t cut = h.n_attn_tokens;
+                for (size_t i = 0; i < cg.size() && i < hit_blocks_.size(); ++i) {
+                    const int64_t bs = kvgeom_.g[(size_t)cg[i]].block_size;
+                    if (bs <= 0) continue;
+                    const int64_t nb = h.n_attn_tokens / bs;
+                    if (nb <= 0) continue;
+                    const int64_t want = std::min<int64_t>(nb, (int64_t)hit_blocks_[i].size());
+                    const int64_t ok = nvmetier_prefix_unbacked(hit_blocks_[i].data(), want);
+                    if (ok < nb) cut = std::min<int64_t>(cut, ok * bs);
+                }
+                if (cut < h.n_attn_tokens) {
+                    /* A whole-entry multiple at or below the first unbacked block; the lookup puts it
+                     * on the checkpoint it can resume at (the same answer the first lookup gave, one
+                     * shorter prefix). */
+                    const int64_t was = h.n_attn_tokens;
+                    HitCap c3 = cap;
+                    if (c3.tokens <= 0 || c3.tokens > cut) c3.tokens = cut;
+                    /* The cap must not be talked out of by the give-back rule: the lookup keeps the
+                     * WHOLE hit when the checkpoint at the cap would give back more than
+                     * max_give_back (prefix.cpp's rule), and here every token above the backed
+                     * prefix is one the tier cannot serve -- so the give-back is acceptable up to
+                     * `cut` itself (a shorter resume is still the same cold prefill's chunks). */
+                    if (c3.max_give_back < cut) c3.max_give_back = cut;
+                    h = pc_->lookup(r, &hit_blocks_, &c3);
+                    s.hit_cut = SchedReq::HitCut::Tier;
+                    static bool tier_named = false;
+                    if (!tier_named) {
+                        tier_named = true;
+                        RAD_INFO("prefix cache: S4-PFX -- request %llu's hit of %lld tokens is taken only up to the "
+                                 "last block the store backs (%lld tokens); the rest is recomputed (the store-backed "
+                                 "prefix tier)", (unsigned long long)r.id, (long long)was, (long long)h.n_attn_tokens);
+                    }
+                }
+            }
+        }
         int32_t reuse = h.n_attn_tokens;
         if (geo_.checkpoints() && h.n_linear_tokens < reuse) {
             /* A hit between checkpoints reuses the attention blocks but must replay the linear
@@ -3734,6 +3834,11 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve, int64_t w
                 else { cr_at = cr.at; cr_from = cr.from; }
             }
         }
+
+        /* PREFIX-NM is replaced by S4-PFX above (the hit is cut to the store-backed prefix, before
+         * `reuse` / `cr_at` are derived, so nothing adopted here can be a block the tier cannot
+         * serve). With RADIANCE_KV_NVME_PREFIX_TIER=0 the same place zeroes the hit; the old
+         * late guard would be a second refusal of an already-zeroed hit, so it is gone. */
 
         /* Claim the cached blocks; otherwise the sequence would skip those tokens and attend to
          * blocks it does not own. adopt() takes a whole block multiple, which `reuse` is: a whole
@@ -4014,6 +4119,8 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve, int64_t w
                                 : s.hit_cut == SchedReq::HitCut::ResumedBelow ? "resumed_below"
                                 : s.hit_cut == SchedReq::HitCut::Window       ? "window"
                                 : s.hit_cut == SchedReq::HitCut::Adopt        ? "adopt"
+                                : s.hit_cut == SchedReq::HitCut::Nomirror     ? "nomirror"
+                                : s.hit_cut == SchedReq::HitCut::Tier         ? "prefix_tier"
                                                                               : "tail";
                 RAD_INFO("hit cut: req %llu prompt %lld hit %lld resumed %lld cut %lld (%s) | resume %% interval %lld = %lld, "
                          "hit %% interval = %lld, tail grid %lld, hit %% grid = %lld, restore_cut %d",
@@ -4028,6 +4135,8 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve, int64_t w
                 case SchedReq::HitCut::Window:     ++m_.hit_cut_window;      break;
                 case SchedReq::HitCut::Adopt:      ++m_.hit_cut_adopt;       break;
                 case SchedReq::HitCut::ResumedBelow: ++m_.hit_cut_resumed_below; break;
+                case SchedReq::HitCut::Nomirror:   ++m_.hit_cut_nomirror;    break;
+                case SchedReq::HitCut::Tier:       ++m_.hit_cut_tier;        break;
                 case SchedReq::HitCut::None:       break;
             }
             /* lever PSK design 2: a planned request's hit that resumed below its attention match (at the deepest
@@ -5994,6 +6103,22 @@ void Scheduler::take_encodes(std::vector<std::shared_ptr<mm::Item>>* out) {
 }
 
 /* ------------------------------------------------------------------ the step's head depth */
+int64_t Scheduler::step_ctx_tokens() {
+    /* Lever DDC (draft.h's context buckets): the deepest context of the step, over the same rows
+     * draft_cycle counts (a sequence past its prompt, ready to decode). 0 with the buckets off. */
+    if (!draft_.ctx_on()) return 0;
+    int64_t top = 0;
+    for (int32_t slot : running_) {
+        SchedReq& s = *reqs_[(size_t)slot];
+        if (!s.req || !s.running) continue;
+        const Request& r = *s.req;
+        if (r.n_computed < (int64_t)r.prompt.size() || r.n_computed + 1 < s.seq_len()) continue;
+        const int64_t len = s.seq_len();
+        if (len > top) top = len;
+    }
+    return top;
+}
+
 void Scheduler::draft_cycle() {
     if (!draft_.adaptive()) {
         /* QFN-TP4 DLH (draft.h fixed_cycle): the held cap under the fixed window, by the opening step's decode rows
@@ -6009,7 +6134,7 @@ void Scheduler::draft_cycle() {
             }
         /* lever DLM: the mask of counts when set (0: DLH's threshold); lever DLT (Qwen loop round 74): a third depth from more rows */
         const int64_t d2_before = draft_.dcap2_cycles();
-        draft_.fixed_cycle(n_rows, fn4::draft_dmask(), fn4::draft_dcap2());
+        draft_.fixed_cycle(n_rows, fn4::draft_dmask(), fn4::draft_dcap2(), step_ctx_tokens());
         if (draft_.dcap2_cycles() > d2_before && (draft_.dcap2_cycles() == 1 || draft_.dcap2_cycles() % 4096 == 0))
             RAD_INFO("fn4 draft_dcap2 %d (lever DLT): %lld cycles drafted depth %d from %d decode rows (this one: %d rows; DLH's hold "
                      "depth %d from %d rows below it)", fn4::draft_dcap2(), (long long)draft_.dcap2_cycles(),
@@ -6030,7 +6155,7 @@ void Scheduler::draft_cycle() {
         ++n_rows;
         if (r.may_speculate) draft_est_.push_back(&s.adapt);
     }
-    (void)draft_.plan_step(draft_est_.data(), (int)draft_est_.size(), n_rows);
+    (void)draft_.plan_step(draft_est_.data(), (int)draft_est_.size(), n_rows, step_ctx_tokens());
     /* Lever DL: the lend's state this cycle opens under (the movers last moved it in the previous
      * step's balance), for step_finished's sample. */
     if (lend_view_) {

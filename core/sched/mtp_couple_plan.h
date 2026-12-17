@@ -51,4 +51,26 @@ inline int mtp_couple_plan_stage(const StepPlan& plan, int n_card, const Row* ro
     return RAD_OK;
 }
 
+/* Lever SD's staging rule (fn4 draft_sample), after mtp_couple_plan_stage has written each row's
+ * draw: which rows the proposer samples a token for.
+ *
+ * `draft_sample < 1`: every row's draw goes to mode 0, so the proposer keeps its greedy token with
+ * status 0 and the sampler couples nothing -- today's rule, and the rule a greedy (temperature 0 /
+ * top_k 1) request's row already carries at every value (mtp_couple_plan_stage writes mode 0).
+ * `>= 1`: a sampling request's row keeps mode 1 and x ~ Q replaces its proposal (the pair's
+ * maximal coupling at the verify). So at temperature 0 the two values stage the same draws, and a
+ * greedy request is byte-identical whichever is set.
+ *
+ * Returns the number of rows left sampled; the other n - that are greedy. The value's 2 .. 200 do
+ * not enter here: they scale Q's temperature where the drafter reads one (deepseek41's `mtp_couple_qtemp`
+ * column), never the mode. */
+inline int mtp_couple_stage_modes(RadMtpCoupleDraw* stage, int n, int draft_sample) {
+    int sampled = 0;
+    for (int i = 0; i < n; ++i) {
+        if (draft_sample < 1) stage[i].mode = 0;
+        sampled += stage[i].mode == 1;
+    }
+    return sampled;
+}
+
 }  // namespace rad

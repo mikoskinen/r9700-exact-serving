@@ -102,9 +102,19 @@ set(RAD_TEST_SHARDS_gbnf_test 4)
 # RAD_TEST_CPU_BUDGET: a unit binary that spends more CPU seconds than this fails (rad_test.h), so
 # a slow case or a spinning thread pool is caught when it lands. Sanitised and Debug builds run
 # several times slower and have no budget.
+#
+# RAD_TEST_CPU_BUDGET_SCALE (a cache entry, empty by default): a factor on every unit binary's
+# budget, for a build tree on a host slower per thread than the one the budgets were measured on
+# (rad_test.h reads the same variable from the environment, and the image's TEST_CPU_BUDGET_SCALE
+# build arg is the same knob). Set it in the build tree -- -DRAD_TEST_CPU_BUDGET_SCALE=2.5 -- and
+# the budgets stay the reference host's: raising one entry instead would loosen the tripwire on
+# every host, including the one the numbers came from. An entry in the list below is still the
+# right fix for a binary whose own workload is heavy.
 set(RAD_TEST_OMP_THREADS 4)
 set(RAD_TEST_TIMEOUT 120)
 set(RAD_TEST_CPU_BUDGET 10)
+set(RAD_TEST_CPU_BUDGET_SCALE "" CACHE STRING
+    "Factor on every unit test's CPU budget, for a host slower per thread than the reference one")
 set(RAD_TEST_SAN_ENV "")
 if(RAD_ASAN)
   list(APPEND RAD_TEST_SAN_ENV "ASAN_OPTIONS=detect_leaks=1" "UBSAN_OPTIONS=print_stacktrace=1")
@@ -123,6 +133,12 @@ set(RAD_TEST_CARD_ENV "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home" ${RAD_TE
                       "RAD_TEST_STRICT=1" "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp"
                       ${RAD_TEST_SAN_ENV})
 set(RAD_TEST_ENV ${RAD_TEST_CARD_ENV} "ROCR_VISIBLE_DEVICES=99")
+# A build tree may carry, under hostlibs/, the runtime libraries the build was linked against
+# (the image's full libav* and libopenh264, an OpenBLAS whose soname this host has): every unit
+# test then searches it first. Absent on an ordinary tree, where nothing changes.
+if(IS_DIRECTORY ${CMAKE_BINARY_DIR}/hostlibs)
+  list(APPEND RAD_TEST_ENV "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/hostlibs")
+endif()
 
 # Binaries that need more CPU than the default budget, and what costs it. Lower an entry when its
 # cost comes down, so the tripwire stays tight.
@@ -130,6 +146,9 @@ set(RAD_TEST_CPU_BUDGET_quant_ggml_test 25)  # llama.cpp's iq1_s and iq2_* grid 
 set(RAD_TEST_CPU_BUDGET_tokenizer_test 20)  # the reference encoder over every corpus: ~3 s built by GCC 16, ~10.5 s by GCC 14 (the image's Ubuntu)
 set(RAD_TEST_CPU_BUDGET_arch_test 15)  # every plugin's graph declared; ~10.8 s with the batched-tower case
 set(RAD_TEST_CPU_BUDGET_glm5next_test 20)  # GLM-5.3-Flash's graphs and op schemas: ~4.8 s built by GCC 16, ~10.1 s by GCC 14 (the image's Ubuntu)
+set(RAD_TEST_CPU_BUDGET_kvbksh_test 18)  # BKSH's 256 copy builds and 7 mutations over W=2/4: ~14.1 s by GCC 14
+set(RAD_TEST_CPU_BUDGET_kvhshare_test 50)  # HSHARE's four-rank interleaved byte model: 6 seeds x 900 steps, plus mutations: ~40 s
+set(RAD_TEST_CPU_BUDGET_kvidcap_test 22)  # IDCAP's byte model at 8.39M tokens and above: ~16.8 s
 
 # Binaries whose OpenMP team is busy for most of their run, so a parallel ctest counts them as a
 # team's worth of slots rather than one.
@@ -142,13 +161,19 @@ function(rad_unit_test name bin)
   if(budget AND DEFINED RAD_TEST_CPU_BUDGET_${bin})
     set(budget ${RAD_TEST_CPU_BUDGET_${bin}})
   endif()
+  # A build tree that declared its host slower multiplies every budget; without it the entry is
+  # absent, so a scale the caller put in ctest's own environment (the image's test stage) stands.
+  set(env "${RAD_TEST_ENV};RAD_TEST_CPU_BUDGET=${budget}")
+  if(RAD_TEST_CPU_BUDGET_SCALE)
+    list(APPEND env "RAD_TEST_CPU_BUDGET_SCALE=${RAD_TEST_CPU_BUDGET_SCALE}")
+  endif()
   add_test(NAME ${name} COMMAND ${bin} -perf_ ${ARGN})
   # 77 is the harness's "nothing was checked" (rad_test.h).
   set_tests_properties(${name} PROPERTIES
     LABELS unit
     SKIP_RETURN_CODE 77
     TIMEOUT ${RAD_TEST_TIMEOUT}
-    ENVIRONMENT "${RAD_TEST_ENV};RAD_TEST_CPU_BUDGET=${budget}")
+    ENVIRONMENT "${env}")
   if(bin IN_LIST RAD_TESTS_THREADED)
     set_tests_properties(${name} PROPERTIES PROCESSORS ${RAD_TEST_OMP_THREADS})
   endif()
@@ -230,7 +255,8 @@ foreach(t ${RAD_TESTS})
     # relayout_parity_test also holds tools/opshapes.cpp's fallback table to these hooks' byte
     # totals, so it needs the table's source too.
     if(n STREQUAL relayout_parity_test)
-      target_sources(${n} PRIVATE ${CMAKE_SOURCE_DIR}/tools/opshapes.cpp)
+      target_sources(${n} PRIVATE ${CMAKE_SOURCE_DIR}/tools/opshapes.cpp
+                                  ${CMAKE_SOURCE_DIR}/libr4d/r4d_iqr_layout.cpp)
       target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/tools)
     endif()
   elseif(n IN_LIST RAD_TESTS_WITH_PACK)

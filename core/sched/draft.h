@@ -87,6 +87,17 @@ struct DraftAdapt {
 
 class DraftController {
 public:
+    /* Context classes (lever DDC, digest 17.12. item 8: the depth's price by context length). A step
+     * carries one more key, the bucket of its deepest context -- the most tokens among the rows it
+     * decodes. The draft depth's cost is not flat in context: the same window pays less as the
+     * attention and the KV reads grow, and the drafter's acceptance falls (a 1M-session run at 64k
+     * accepts fewer drafts than at 2k), so a price measured at 2k can mislead the choice at 64k. The
+     * borders are in tokens and are our own curve's (Params::ctx_b1 / ctx_b2), not another engine's;
+     * with both 0 the controller has ONE class and behaves exactly as before this lever. The plain
+     * step's key separates too (the depth-0 decision weighs a long-context plain step against the
+     * window). The lend's ratio and the drafting steps' own yield stay per row class: they price a
+     * fraction, not the depth's window. */
+    static constexpr int kCtxClasses = 3;
     struct Params {
         int  max_depth = 0;       /* the deployment's window; 0 disables speculation entirely */
         /* The adaptive policy: `--draft-window adaptive` with a serial drafter, decided by
@@ -114,6 +125,18 @@ public:
         int  lend = 0;
         /* The lent ratio borrowed by a class with none of its own (kBorrowMin, kBorrowDamp). */
         bool borrow = false;
+        /* Context classes (kCtxClasses; lever DDC): the borders of the three buckets of the step's
+         * deepest context, in tokens. 0 / 0 (the default) = off: one bucket, today's controller.
+         * Both set: a step whose deepest context is under ctx_b1 is bucket 0, under ctx_b2 bucket 1,
+         * else bucket 2. */
+        int  ctx_b1 = 0, ctx_b2 = 0;
+        /* The fixed window's held depth per bucket (0 = the configured depth, as before). A bucket
+         * with D > 0 drafts D wherever the fixed window would draft the configured depth (no row
+         * hold applies that cycle): the calibrated selector replaces the configured depth per
+         * bucket, set from the measured depth-vs-context curve, and DLH's row rule still rules at
+         * high load. Ignored by the adaptive window, which chooses from its measured prices (now
+         * keyed by bucket). Needs ctx_b1 / ctx_b2. */
+        int  ctx_depth[kCtxClasses] = { 0, 0, 0 };
     };
 
     /* ---------------------------------------------------------- the policy's constants
@@ -236,7 +259,13 @@ public:
     /* Qwen loop round 74 lever DLT (fn4 draft_dcap2 = D2 x 100 + N2, 0 off): under the hold, a cycle of at least N2 decode rows
      * drafts D2 where D2 is under the depth the hold (or the mask) gives it -- a third depth by load, one depth a step as DLH;
      * D2 1 .. 9 and N2 1 .. 64 (another value: off, as fn4 refuses it). */
-    void fixed_cycle(int n_rows, int mask = 0, int dcap2 = 0) {
+    /* lever DDC (digest 17.12. item 8; draft_ctx_borders / draft_ctx_depths): `ctx_tokens` is the step's deepest context
+     * (the most tokens among the decode rows). With the context classes on, a cycle that applies no row hold (the
+     * configured depth would draft) takes its bucket's calibrated depth (Params::ctx_depth) where that is set -- the
+     * configured depth per bucket, and DLH's row rule still rules where it holds. One depth a step, counted in
+     * n_ctx_cycles_. Exact: it moves only which depth a step verifies. */
+    void fixed_cycle(int n_rows, int mask = 0, int dcap2 = 0, int64_t ctx_tokens = 0) {
+        step_ctx_ = ctx_class_of(ctx_tokens);
         const bool deep = mask ? (n_rows < 1 || (n_rows <= 30 && ((mask >> (n_rows - 1)) & 1)))
                                : n_rows < dcap_n_;
         fix_d_ = fixed_hold_wanted() && !deep ? dcap_d_ : 0;
@@ -246,9 +275,31 @@ public:
             fix_d_ = d2;
             ++n_dhold2_;
         }
+        /* The calibrated selector is the fixed window's, and only where no row hold applies: the
+         * adaptive window prices per bucket, and DLH's row rule still rules over the calibration. */
+        if (!adapt_ && ctx_on() && fix_d_ == 0) {
+            const int cd = p_.ctx_depth[step_ctx_];
+            if (cd > 0) {
+                fix_d_ = cd > p_.max_depth ? p_.max_depth : cd;
+                ++n_ctx_cycles_;
+            }
+        }
         if (fix_d_ > 0) ++n_dhold_;
     }
     int64_t dcap2_cycles() const { return n_dhold2_; }   /* DLT: cycles its third depth set */
+
+    /* ---------------------------------------------------------- context classes (lever DDC) */
+    bool ctx_on() const { return p_.ctx_b1 > 0; }
+    /* The bucket of a step whose deepest context is `tokens`: 0 / 1 / 2 (kCtxClasses). 0 with the
+     * classes off, so every key of the pre-lever controller is the same key. */
+    int  ctx_class_of(int64_t tokens) const {
+        if (p_.ctx_b1 <= 0) return 0;
+        if (p_.ctx_b2 > p_.ctx_b1 && tokens >= (int64_t)p_.ctx_b2) return kCtxClasses - 1;
+        return tokens >= (int64_t)p_.ctx_b1 ? 1 : 0;
+    }
+    /* The bucket of the step being planned (the one step_time and step_cost default to). */
+    int  step_ctx() const { return step_ctx_; }
+    int64_t ctx_cycles() const { return n_ctx_cycles_; }   /* DDC: cycles the calibrated depth set */
 
     /* ---------------------------------------------------------- the adaptive policy */
     bool adaptive() const { return adapt_; }
@@ -322,8 +373,9 @@ public:
     int64_t lent_samples(int n_rows) const { return n_rows >= 1 ? lent_n_[cost_class(n_rows)] : 0; }
     /* The plain step's expected ms for `n_rows` under the lend where measured (else the unlent one);
      * under the borrow, a class with no lent ratio of its own takes a neighbour's (kBorrowMin).
-     * `borrowed`, if set, says whether it did. */
-    double plain_ms(int n_rows, bool* borrowed = nullptr) const;
+     * `borrowed`, if set, says whether it did. `ctx` is the step's context bucket (-1 = the step
+     * being planned). */
+    double plain_ms(int n_rows, bool* borrowed = nullptr, int ctx = -1) const;
     /* The borrow (fn4 draft_lend_borrow): on or off between steps. */
     bool borrow() const { return borrow_; }
     void set_borrow(bool on) { borrow_ = on; }
@@ -390,8 +442,8 @@ public:
      * only which depth a step verifies. */
     int  cost_age() const { return cost_age_; }
     void set_cost_age(int a) { cost_age_ = a <= 0 ? 0 : a < 16 ? 16 : a > 65536 ? 65536 : a; }
-    bool cost_stale(int depth, int c) const {
-        return cost_age_ > 0 && depth > 0 && steps_seen_ - cost_at_[depth][c] > (int64_t)cost_age_;
+    bool cost_stale(int depth, int c, int x) const {
+        return cost_age_ > 0 && depth > 0 && steps_seen_ - cost_at_[depth][c][x] > (int64_t)cost_age_;
     }
     /* Cycles whose choice the cap bounded (the deepest stop above D), and moves down it forced. For tests and the report. */
     int64_t dcap_cycles() const { return n_dcap_; }
@@ -440,8 +492,10 @@ public:
 
     /* D for the step being opened. `seq` holds the estimates of the `n_seq` drafting sequences
      * (started here if needed), `n_rows` all decode rows (the rest emit one token and draft
-     * nothing). Moves D past the hold and hysteresis; with nothing to draft, D stays. Returns D. */
-    int  plan_step(DraftAdapt* const* seq, int n_seq, int n_rows);
+     * nothing). `ctx_tokens` is the step's deepest context (lever DDC; 0 with the classes off, the
+     * bucket of everything). Moves D past the hold and hysteresis; with nothing to draft, D stays.
+     * Returns D. */
+    int  plan_step(DraftAdapt* const* seq, int n_seq, int n_rows, int64_t ctx_tokens = 0);
     /* The step depth in force: 0 before the first step chose one, and while depth 0 holds D at 0
      * (head_runs() tells the two apart). */
     int  step_depth() const {
@@ -458,14 +512,17 @@ public:
 
     /* T(depth, n): a decode step with deepest window `depth` and `n_rows` decode rows took `ms`
      * since the end of the previous step. Fed by Scheduler::step_finished; adaptive policy only.
-     * Depth 0, a plain step at D = 0, only under depth 0. */
-    void step_time(int depth, int n_rows, double ms, double tokens = -1.0, int lend = kLendResident);
+     * Depth 0, a plain step at D = 0, only under depth 0. `ctx` is the step's context bucket
+     * (lever DDC; -1 = the bucket of the step being planned). */
+    void step_time(int depth, int n_rows, double ms, double tokens = -1.0, int lend = kLendResident,
+                   int ctx = -1);
     /* Expected cost of a step at `depth` with `n_rows` rows: the key's mean (ms) if it has
      * samples; else the nearest measured key scaled by the prior's ratio (1 + 0.06 d); else the
-     * unitless prior itself. */
-    double step_cost(int depth, int n_rows) const;
+     * unitless prior itself. The nearest key is in the step's own context bucket first, another
+     * bucket's only when the step's own is empty (lever DDC; -1 = the step's bucket). */
+    double step_cost(int depth, int n_rows, int ctx = -1) const;
     /* Samples behind a key: for tests and logs. */
-    int64_t cost_samples(int depth, int n_rows) const;
+    int64_t cost_samples(int depth, int n_rows, int ctx = -1) const;
 
     /* E(d) for `s`'s current estimate: expected tokens emitted by a verify of d drafts, the
      * verified token included. For tests and logs. */
@@ -573,7 +630,10 @@ private:
     /* DCA (cost_age()): the switch, the decode steps step_time has seen, each key's step at its last sample. */
     int32_t cost_age_ = 0;
     int64_t steps_seen_ = 0;
-    int64_t cost_at_[RAD_SCHED_MAX_SPEC + 1][kCostClasses] = {};
+    int64_t cost_at_[RAD_SCHED_MAX_SPEC + 1][kCostClasses][kCtxClasses] = {};
+    /* DDC (ctx_class_of): the bucket of the step being planned (one step a time, as step_d_). */
+    int32_t step_ctx_ = 0;
+    int64_t n_ctx_cycles_ = 0;
     /* The ratio class `c` borrows (kBorrowMin, kBorrowDamp), or 0 when no neighbour has one. */
     double  borrowed_ratio(int c) const;
     bool    zero_now() const {
@@ -582,9 +642,10 @@ private:
     /* The prior from finished sequences (adapt_retire), and how many are behind it. */
     float   prior_[RAD_SCHED_MAX_SPEC] = {};
     int64_t prior_n_ = 0;
-    /* T(d, class): the mean step time of each key, and the steps behind it. */
-    double  cost_ms_[RAD_SCHED_MAX_SPEC + 1][kCostClasses] = {};
-    int64_t cost_n_ [RAD_SCHED_MAX_SPEC + 1][kCostClasses] = {};
+    /* T(d, class): the mean step time of each key, and the steps behind it (lever DDC: each key in
+     * each of the context buckets). */
+    double  cost_ms_[RAD_SCHED_MAX_SPEC + 1][kCostClasses][kCtxClasses] = {};
+    int64_t cost_n_ [RAD_SCHED_MAX_SPEC + 1][kCostClasses][kCtxClasses] = {};
 
     /* Depth 0's half of plan_step: tok[d] the expected tokens at each depth, `plain` the rows
      * that draft nothing. */

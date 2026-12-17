@@ -387,9 +387,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             L.op_k_norm = rmsnorm(g.max_tok * g.n_head_kv, g.head_dim, L.w_k_norm, m.b_k, m.b_k,
                                  "rmsnorm_rows");
             L.op_rope_q = rw(b, decl_rope(b, g, g.max_tok, g.head_dim, g.n_head, 0, g.head_dim,
-                                          "neox", "rope_rows"), {m.b_q}, {m.b_q});
+                                          "neox", "rope_row"), {m.b_q}, {m.b_q});
             L.op_rope_k = rw(b, decl_rope(b, g, g.max_tok, g.head_dim, g.n_head_kv, 0, g.head_dim,
-                                          "neox", "rope_rows"), {m.b_k}, {m.b_k});
+                                          "neox", "rope_row"), {m.b_k}, {m.b_k});
             /* attn_paged before kv_store: the cache's block size is read from the resolved
              * attention kernel. */
             L.op_attn = rw(b, RAD_OP(b, "attn_paged",

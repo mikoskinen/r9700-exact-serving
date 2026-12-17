@@ -39,6 +39,10 @@ struct Entry {
     int64_t    plane_bytes = 0;
     bool       plane_dev = false;   /* the plane came from the device allocator (else rad_malloc's) */
     bool       failed = false;      /* the open was refused: every call answers empty */
+    /* This tier's bytes are the group's store, and no other rank's: under NOMIRROR every rank's
+     * tier owns its own file; with the mirror only rank 0's does (entry_locked). A tier that does
+     * not own the store never writes or reads an extent. */
+    bool       store_owner = true;
     std::string why;
     ~Entry() {
         if (plane) {
@@ -139,6 +143,25 @@ void freed_cb(void* /*self*/, int32_t block) {
         if (!kv.second->failed) (void)kv.second->tier.forget_block(block);
 }
 
+/* S4-PFX (14.12.2026): the prefix hit's store-backing verdict for the run `blocks[0..n)`, as the
+ * LEADING count every open NOMIRROR tier backs (the tier's own rule: prefix_backed_run). Every rank
+ * reads its own bytes, so the answer is the minimum over the ranks -- a hit is admissible only where
+ * every rank can serve it. One streamed group an id space in this line: an id named by another
+ * group's tier can only shorten the run (a cut, never a wrong byte). No tier open yet answers n
+ * (nothing has been written, and nothing is cached to adopt either). */
+int64_t prefix_unbacked_cb(const int32_t* blocks, int64_t n) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    int64_t lim = n;
+    for (auto& kv : g_e) {
+        Entry* e = kv.second.get();
+        if (!e || e->failed || !e->tier.on() || !e->tier.nomirror()) continue;
+        const int64_t k = e->tier.prefix_backed_run(blocks, lim);
+        if (k < lim) lim = k;
+        if (lim == 0) break;
+    }
+    return lim;
+}
+
 int64_t envi(const char* k, int64_t d) {
     const char* e = std::getenv(k);
     if (!e || !*e) return d;
@@ -187,15 +210,24 @@ Entry* entry_locked(const RadKVStream* st, const Geom& g) {
     if (it != g_e.end()) return it->second->failed ? nullptr : it->second.get();
     std::unique_ptr<Entry> e(new Entry);
     KVNvmeTier::Cfg c;
-    /* Under NOMIRROR each rank's tier has its own store file and writes its own extents (the engine's
-     * completion calls every rank's tier); the rank is the one the engine stated with the view. With
-     * the mirror the store is one cache beside rank 0 (its old role) and the path is the base one. */
+    /* THE STORE'S FILE IS THE RANK'S OWN, IN BOTH FORMS. The rank is the one the engine stated with
+     * the view (nvmetier_view_rank), and this tier opens `tier_path_rank(rank)`: rank 0 keeps the
+     * base path, every other rank `<path>.r<rank>`. It must never be the base path for a peer -- the
+     * 04:35 MIRROR-form defect was exactly that: four ranks opened one file (each O_TRUNC'ing the
+     * one before it) and claimed the same extent numbers, so every rank's writes landed on another
+     * rank's bytes and EVERY store read CRCs wrong (fill_row marks the block bad; the row miss then
+     * had no fall-through). The store is also ONE WRITER: under NOMIRROR each rank's block bytes are
+     * its own and every rank's completion writes and reads its own extents (the engine's completion
+     * calls every rank's tier); with the mirror it is one cache beside rank 0 (its old role), only
+     * rank 0's tier writes and reads it (`store_owner`), and a peer's tier keeps the per-commit
+     * bookkeeping alone (nvmetier_complete / nvmetier_write_partials). */
     const bool nm = KVNvmeTier::nomirror_on();
     int rank = 0;
-    if (nm) {
+    {
         auto rit = g_rank.find(key);
         if (rit != g_rank.end()) rank = rit->second;
     }
+    e->store_owner = nm || rank == 0;
     c.path       = tier_path_rank(rank);
     c.cap_bytes  = envi("RADIANCE_KV_NVME_GIB", 8) << 30;
     c.blocks     = g.blocks;
@@ -266,6 +298,21 @@ bool nvmetier_on() { return KVNvmeTier::switch_on(); }
 
 bool nvmetier_nomirror() { return KVNvmeTier::switch_on() && KVNvmeTier::nomirror_on(); }
 
+bool nvmetier_prefix_tier() {
+    /* The switch is one word, read at every admission: RADIANCE_KV_NVME_PREFIX_TIER=0 restores
+     * PREFIX-NM's refusal of every hit under NOMIRROR (the 14.12. port's behaviour, byte for byte);
+     * unset or 1 takes a hit up to the first block the store does not back. Only meaningful with
+     * NOMIRROR: with the mirror the store's back is not needed and nothing is cut. */
+    if (!nvmetier_nomirror()) return true;
+    const char* e = std::getenv("RADIANCE_KV_NVME_PREFIX_TIER");
+    return !e || !*e || std::atoi(e) != 0;
+}
+
+int64_t nvmetier_prefix_unbacked(const int32_t* blocks, int64_t n) {
+    if (!nvmetier_nomirror() || n <= 0 || !blocks) return n;
+    return prefix_unbacked_cb(blocks, n);
+}
+
 bool nvmetier_write_at_completion() {
     return KVNvmeTier::switch_on() && KVNvmeTier::write_at_completion_on();
 }
@@ -326,8 +373,9 @@ static int32_t first_unserved(const Entry* e, const int32_t* ids, int64_t n) {
     return any;
 }
 
-int nvmetier_fetch(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t* fetched,
-                   int64_t* missing, const NVMeTierFeed* feed, std::vector<int32_t>* filled) {
+static int nvmetier_fetch_impl(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t* fetched,
+                               int64_t* missing, const NVMeTierFeed* feed, std::vector<int32_t>* filled,
+                               bool table_walk) {
     if (fetched) *fetched = 0;
     if (missing) *missing = 0;
     if (!nvmetier_on()) return RAD_OK;
@@ -336,15 +384,31 @@ int nvmetier_fetch(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t
     std::lock_guard<std::mutex> lk(g_mu);
     Entry* e = entry_locked(st, g);
     if (!e) return RAD_E_STATE;
+    /* S4-FETCH (15.12.): one walk a distinct block. The selection is the ring's slot->block map for
+     * every layer, layer by layer, and each layer names the same blocks at its OWN slots, so the
+     * list holds each block about `layers` times (the 15.12. trace cell: 1.65 M ids walked in 83 ms
+     * a decode step, ~89 % of it). The tier's rows are per block and a repeat is a hit that assigns
+     * no row, so the deduped list leaves every row, its order (choose_row's first-occurrence order)
+     * and every served byte the same. The walk is the tier's bit set over the id space; a caller's
+     * small list (a batch, a peer's filled ids) pays one memset of 175 KiB and nothing else. */
+    static thread_local std::vector<int32_t> dedup;
+    const int32_t* use_ids = ids;
+    int64_t        use_n   = n;
     int64_t f = 0;
     int rc;
     if (e->tier.hot_on()) {
+        /* The policy's step walks the selection itself: dedupe it first (S4-FETCH). */
+        if (n > 1) {
+            e->tier.fetch_raw_ids.fetch_add(n, std::memory_order_relaxed);
+            const int64_t d = e->tier.distinct_ids(ids, n, &dedup);
+            if (d > 0 && d < n) { use_ids = dedup.data(); use_n = d; }
+        }
         /* S3: the ring's ids are the step's selection and its prediction. S4 adds the caller's feed
          * -- each sequence's sink and last complete blocks from the scheduler's block tables -- which
          * the tier pins with the selection. */
         KVNvmeTier::HotSet s;
-        s.sel  = ids; s.n_sel  = n;
-        s.next = ids; s.n_next = n;
+        s.sel  = use_ids; s.n_sel  = use_n;
+        s.next = use_ids; s.n_next = use_n;
         if (feed) {
             s.sink  = feed->sink.empty()  ? nullptr : feed->sink.data();
             s.n_sink = (int64_t)feed->sink.size();
@@ -354,9 +418,22 @@ int nvmetier_fetch(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t
             s.local_per_seq = true;   /* ...and the last cfg.local complete blocks of every sequence */
         }
         rc = e->tier.hot_step(s, &f, missing);
-    } else {
+    } else if (table_walk) {
         int64_t m = 0;
-        rc = e->tier.ensure_ids(ids, n, &f, &m, filled);
+        /* S4-LRUO4: the selection TABLE's walk (stream_probe_take only): diff against the previous
+         * call, walk only the changed ids, keep the table's blocks in the held LRU list. */
+        rc = e->tier.ensure_ids_table(ids, n, &f, &m, filled);
+        if (missing) *missing = m;
+    } else {
+        /* Every other non-hot caller (the stage-run lists of nvmetier_fetch_group, a batch's list):
+         * the plain dedupe (S4-FETCH) + ensure_ids -- it never touches the table's diff state. */
+        if (n > 1) {
+            e->tier.fetch_raw_ids.fetch_add(n, std::memory_order_relaxed);
+            const int64_t d = e->tier.distinct_ids(ids, n, &dedup);
+            if (d > 0 && d < n) { use_ids = dedup.data(); use_n = d; }
+        }
+        int64_t m = 0;
+        rc = e->tier.ensure_ids(use_ids, use_n, &f, &m, filled);
         if (missing) *missing = m;
     }
     /* S3: the fetch just took rows from the plane's reserve; lower the least recently used ones back
@@ -377,15 +454,36 @@ int nvmetier_fetch(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t
         const auto now = std::chrono::steady_clock::now();
         if (verbose || now - last >= std::chrono::seconds(60)) {
             last = now;
-            RAD_ERR("nvme kv tier: a block could not be served (%s): rows %lld from store %lld, "
-                    "from mirror %lld, bad %lld, absent %lld, io_fail %lld -- the step must not run on it",
-                    rad_strerror(rc), (long long)e->tier.row_hits.load(),
+            /* THE CAUSE, not the phase label: RAD_E_STATE's generic text ("called in the wrong phase")
+             * named where the refusal happened, never why. Under NOMIRROR no row holds the block and
+             * the store cannot supply it: its extent is absent, its bytes were refused by the checksum,
+             * or its extent belongs to an earlier incarnation of the id (the third cause was missing
+             * here, and both of the old two were false for a stale refusal). The counters beside it,
+             * stale extent / io_fail included, then say which of the three the run has seen. */
+            const char* why = rc == RAD_E_STATE
+                ? "no row holds the block and the store could not supply it (the extent is absent, its "
+                  "bytes were refused by the checksum, or its extent belongs to an earlier incarnation of the id)"
+                : rad_strerror(rc);
+            RAD_ERR("nvme kv tier: a block could not be served: %s: rows %lld from store %lld, "
+                    "from mirror %lld, bad %lld, absent %lld, stale extent %lld, io_fail %lld -- the step must not run on it",
+                    why, (long long)e->tier.row_hits.load(),
                     (long long)e->tier.from_store.load(), (long long)e->tier.from_mirror.load(),
                     (long long)e->tier.bad_blocks.load(), (long long)e->tier.absent.load(),
+                    (long long)e->tier.stale_extent.load(),
                     (long long)e->tier.io_fail.load());
         }
     }
     return rc;
+}
+
+int nvmetier_fetch(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t* fetched,
+                   int64_t* missing, const NVMeTierFeed* feed, std::vector<int32_t>* filled) {
+    return nvmetier_fetch_impl(st, ids, n, fetched, missing, feed, filled, /*table_walk=*/false);
+}
+
+int nvmetier_fetch_table(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t* fetched,
+                         int64_t* missing, const NVMeTierFeed* feed, std::vector<int32_t>* filled) {
+    return nvmetier_fetch_impl(st, ids, n, fetched, missing, feed, filled, /*table_walk=*/true);
 }
 
 int nvmetier_fetch_ids(const RadKVStream* st, const int32_t* ids, int64_t n) {
@@ -450,22 +548,42 @@ bool nvmetier_stage_return_on() {
     return on && nvmetier_rows_mode();
 }
 
-void nvmetier_stage_pass(const RadKVStream* st, int on) {
+void nvmetier_stage_pass(const RadKVStream* st, int mode) {
     if (!nvmetier_stage_return_on() || !st) return;
     const Geom g = geom_of(st);
     if (g.blocks <= 0) return;
     std::lock_guard<std::mutex> lk(g_mu);
     Entry* e = entry_locked(st, g);
     if (!e) return;
-    if (on) {
+    if (mode == 1) {
         const int64_t n = e->tier.stage_open();
         if (n > 0)
             RAD_INFO("nvme kv tier S3-P: a staged pass's fill begins: %lld row(s) the policy had parked "
                      "are re-adopted (their bytes unmoved); the reserve waits for the commit",
                      (long long)n);
+    } else if (mode == 2) {
+        /* A STAGED RIDING pass (lever RIDE): its prefill ranges stage, its decode rows resolve on the
+         * ring, so its window stays shut and its fill is served from the parked reserve's share
+         * (core/mem/kvnvmetier.h, "THE RIDING FILL'S SHARE"). */
+        (void)e->tier.stage_ride_open();
     } else {
         e->tier.stage_close();
+        e->tier.stage_ride_close();
     }
+}
+
+void nvmetier_stage_settle(const RadKVStream* st) {
+    if (!nvmetier_stage_return_on() || !st) return;
+    const Geom g = geom_of(st);
+    if (g.blocks <= 0) return;
+    std::lock_guard<std::mutex> lk(g_mu);
+    Entry* e = entry_locked(st, g);
+    if (!e) return;
+    const int64_t n = e->tier.stage_settle();
+    if (n > 0)
+        RAD_INFO("nvme kv tier S3-P: the previous pass ended without its commit -- the reserve is "
+                 "restored now: %lld row(s) parked (one failed fill does not cascade)",
+                 (long long)n);
 }
 
 int64_t nvmetier_stage_return(const RadKVStream* st, const int32_t* blocks, int64_t n) {
@@ -496,6 +614,11 @@ int nvmetier_complete(const RadKVStream* st, const int32_t* blocks, int64_t n, i
     std::lock_guard<std::mutex> lk(g_mu);
     Entry* e = entry_locked(st, g);
     if (!e) return RAD_E_STATE;
+    /* Only the group's store owner writes an extent (entry_locked). With the mirror that is rank 0,
+     * whose bytes are the only ones any tier reads; a peer's completion is its own bookkeeping --
+     * the blocks final and their rows unpinned -- exactly what note_complete is (S6's path for a
+     * rank that does not own the store). Under NOMIRROR every rank owns its own file. */
+    if (!e->store_owner) return e->tier.note_complete(blocks, n);
     /* Every mode: mark the step's completed blocks final (a row may hold them) and re-hand the rows
      * parked since the previous call. The store write is the tier's own switch. */
     const int rc = e->tier.complete_blocks(blocks, n, queued, failed);
@@ -563,6 +686,8 @@ int nvmetier_write_partials(const RadKVStream* st, const int32_t* blocks, int64_
     std::lock_guard<std::mutex> lk(g_mu);
     Entry* e = entry_locked(st, g);
     if (!e) return RAD_E_STATE;
+    /* A peer has no store copy of its tail: only the store owner writes extents (entry_locked). */
+    if (!e->store_owner) return RAD_OK;
     return e->tier.write_partials(blocks, n, written);
 }
 
@@ -704,6 +829,61 @@ extern "C" void rad_kv_nvme_dump_block(const void* st, long long block) {
     std::lock_guard<std::mutex> lk(rad::g_mu);
     rad::Entry* e = rad::entry_locked((const RadKVStream*)st, g);
     if (e) e->tier.dump_block((int32_t)block);
+}
+
+extern "C" void rad_kv_nvme_stage_hold(const void* st, int on) {
+    if (!rad::nvmetier_on()) return;
+    const rad::Geom g = rad::geom_of((const RadKVStream*)st);
+    if (g.blocks <= 0) return;
+    std::lock_guard<std::mutex> lk(rad::g_mu);
+    rad::Entry* e = rad::entry_locked((const RadKVStream*)st, g);
+    if (e) e->tier.stage_hold(on);
+}
+
+/* The piece's descriptor (AUDIT #1 as an exclusion list, 17.12.): the rows [first_row, first_row +
+ * n_rows) are read by a built-but-uncopied piece's DMA list, so no path may lower or re-scatter one of
+ * them until the release; every other row stays available. BY BLOCK, NOT BY ROW INDEX (the review's
+ * finding 2): the fill's rowmap read and this call are not one critical section, so the tier verifies
+ * each row is still its block's before naming it; a re-scattered row answers -1 and the fill fails by
+ * name instead of copying another block's bytes. Same g_mu -> the tier's own mu_ order as the setter. */
+extern "C" long long rad_kv_nvme_stage_protect_run(const void* st, int32_t first_block, int32_t first_row,
+                                                   long long n_rows) {
+    if (!rad::nvmetier_on()) return 0;
+    const rad::Geom g = rad::geom_of((const RadKVStream*)st);
+    if (g.blocks <= 0 || n_rows <= 0) return 0;
+    std::lock_guard<std::mutex> lk(rad::g_mu);
+    rad::Entry* e = rad::entry_locked((const RadKVStream*)st, g);
+    return e ? e->tier.stage_protect_run(first_block, first_row, (int64_t)n_rows) : 0;
+}
+
+/* The stage's step-boundary proof asks whether it has anything to release, so the decision is the
+ * tier's own state and not a copy of it in the stage (no per-thread mirror to desynchronise). Same
+ * g_mu -> the tier's own mu_ order as the setter: no lock-order inversion with it. */
+extern "C" int rad_kv_nvme_stage_hold_live(const void* st) {
+    if (!rad::nvmetier_on()) return 0;
+    const rad::Geom g = rad::geom_of((const RadKVStream*)st);
+    if (g.blocks <= 0) return 0;
+    std::lock_guard<std::mutex> lk(rad::g_mu);
+    rad::Entry* e = rad::entry_locked((const RadKVStream*)st, g);
+    return (e && e->tier.stage_hold_live()) ? 1 : 0;
+}
+
+extern "C" int rad_kv_nvme_block_verdict(const void* st, int32_t block) {
+    if (!rad::nvmetier_on()) return -1;
+    const rad::Geom g = rad::geom_of((const RadKVStream*)st);
+    if (g.blocks <= 0) return -1;
+    std::lock_guard<std::mutex> lk(rad::g_mu);
+    rad::Entry* e = rad::entry_locked((const RadKVStream*)st, g);
+    return e ? e->tier.block_verdict(block) : -1;
+}
+
+extern "C" void rad_kv_nvme_bell_dump(const void* st) {
+    if (!rad::nvmetier_on()) return;
+    const rad::Geom g = rad::geom_of((const RadKVStream*)st);
+    if (g.blocks <= 0) return;
+    std::lock_guard<std::mutex> lk(rad::g_mu);
+    rad::Entry* e = rad::entry_locked((const RadKVStream*)st, g);
+    if (e) e->tier.bell_dump();
 }
 
 extern "C" int rad_kv_nvme_fetch(const void* st, const int32_t* ids, long long n) {

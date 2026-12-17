@@ -5601,7 +5601,11 @@ TEST(the_drafters_lend_and_probe_back_off_switches_are_checked_and_reported) {
     CHECK_EQ((int)fn4::kDraftDcapN + 1, (int)fn4::kExl3Dng);
     CHECK_EQ((int)fn4::kExl3Dng + 1, (int)fn4::kDs41F32Dec);   /* ds41-etp-spd: lever SPD-F, libr4d's (ds41-nst2: after the night stack) */
     CHECK_EQ((int)fn4::kDs41F32Dec + 1, (int)fn4::kExl3Xr);   /* ds41-etp-xr: lever XR / SPC order 3, exl3r4d's (ds41-nst3: after night stack 2) */
-    CHECK_EQ((int)fn4::kExl3Xr + 1, (int)fn4::kSwitches);
+    /* The DeepSeek line's block ends at kExl3Xr; the Qwen line's follows it from kQwenFirst
+     * (the merged table's order), and kSwitches is the whole table's end (182). */
+    CHECK_EQ((int)fn4::kExl3Xr + 1, (int)fn4::kSchedTailInner);
+    CHECK_EQ((int)fn4::kQwenFirst, (int)fn4::kNoRoute);
+    CHECK_EQ((int)fn4::kPcKeep + 1, (int)fn4::kSwitches);
     CHECK_EQ(fn4::switch_index("ds41_f32dec"), (int)fn4::kDs41F32Dec);
     CHECK(!fn4::sched_switch(fn4::kDs41F32Dec));
     CHECK_EQ(fn4::switch_index("exl3_xr"), (int)fn4::kExl3Xr);
@@ -5638,7 +5642,8 @@ TEST(the_drafters_lend_and_probe_back_off_switches_are_checked_and_reported) {
     CHECK_EQ((int)fn4::kExl3Dng, 76);
     CHECK_EQ((int)fn4::kDs41F32Dec, 77);   /* ds41-nst2: SPD-F after the night stack */
     CHECK_EQ((int)fn4::kExl3Xr, 78);   /* ds41-nst3: XR / SPC after night stack 2 */
-    CHECK_EQ((int)fn4::kSwitches, 79);
+    CHECK_EQ((int)fn4::kSwitches, 182);
+    CHECK_EQ((int)fn4::kPcKeep, 181);   /* the last switch: the Qwen line's PCK */
     CHECK_EQ(fn4::switch_index("sched_tail_grid"), (int)fn4::kSchedTailGrid);
     CHECK_EQ(fn4::switch_index("ds41_wmk"), (int)fn4::kDs41Wmk);
     CHECK(!fn4::sched_switch(fn4::kDs41Wmk));

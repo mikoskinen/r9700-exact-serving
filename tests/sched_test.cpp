@@ -7782,6 +7782,189 @@ TEST(the_adaptive_window_prices_a_step_from_measured_step_times) {
     CHECK_EQ(m2.plan_step(mu2, 1, 1), 3);
 }
 
+/* ------------------------------------------------------------------ the context buckets (lever DDC)
+ * Digest 17.12. item 8: a draft depth's price is not flat in context -- on the R9700 depth 4 beat 3
+ * by 9.7 % at the start of a session and by 0.7 % at 16k -- and the controller kept its measured
+ * step times by the row class alone. These cases keep the price per step context; the borders are
+ * our own curve's (--draft-ctx-borders). With both borders 0 the controller is the one before the
+ * lever, which every case above already reads. */
+TEST(ddc_the_step_cost_is_kept_per_context_bucket) {
+    DraftController c;
+    DraftController::Params p;
+    p.max_depth = 4;
+    p.adapt = true;
+    p.ctx_b1 = 8192;
+    p.ctx_b2 = 32768;
+    CHECK_OK(c.configure(p));
+    CHECK(c.ctx_on());
+    /* The buckets: under 8,192 tokens, 8,192 .. 32,767, 32,768 and up. */
+    CHECK_EQ(c.ctx_class_of(0), 0);
+    CHECK_EQ(c.ctx_class_of(2048), 0);
+    CHECK_EQ(c.ctx_class_of(8191), 0);
+    CHECK_EQ(c.ctx_class_of(8192), 1);
+    CHECK_EQ(c.ctx_class_of(16384), 1);
+    CHECK_EQ(c.ctx_class_of(32767), 1);
+    CHECK_EQ(c.ctx_class_of(32768), 2);
+    CHECK_EQ(c.ctx_class_of(65536), 2);
+
+    /* One step a bucket: the same samples in bucket 0 (depth 4 at 12 ms, 3 at 13) and bucket 2
+     * (3 at 12 ms, 4 at 16) do not mix. Resident samples, no token count: timing only. */
+    for (int i = 0; i < 10; ++i) {
+        c.step_time(4, 1, 12.0, -1.0, DraftController::kLendResident, 0);
+        c.step_time(3, 1, 13.0, -1.0, DraftController::kLendResident, 0);
+        c.step_time(3, 1, 12.0, -1.0, DraftController::kLendResident, 2);
+        c.step_time(4, 1, 16.0, -1.0, DraftController::kLendResident, 2);
+    }
+    CHECK_EQ(c.cost_samples(4, 1, 0), (int64_t)10);
+    CHECK_EQ(c.cost_samples(4, 1, 2), (int64_t)10);
+    CHECK_EQ(c.cost_samples(4, 1, 1), (int64_t)0);
+    CHECK_NEAR(c.step_cost(4, 1, 0), 12.0, 1e-9);
+    CHECK_NEAR(c.step_cost(3, 1, 0), 13.0, 1e-9);
+    CHECK_NEAR(c.step_cost(3, 1, 2), 12.0, 1e-9);
+    CHECK_NEAR(c.step_cost(4, 1, 2), 16.0, 1e-9);
+    /* A bucket with nothing measured borrows the nearest bucket's key (its depth at the prior's
+     * ratio); a measured one never borrows another bucket's. */
+    CHECK_NEAR(c.step_cost(3, 1, 1), 13.0, 1e-9);    /* bucket 0's depth 3, one bucket under */
+    CHECK_NEAR(c.step_cost(4, 1, 1), 12.0, 1e-9);
+
+    /* The bucket of the step (the last plan_step) is the default key for step_time / step_cost. */
+    DraftAdapt s = estimate(c, 0.9, 0.9);
+    DraftAdapt* one[1] = { &s };
+    (void)c.plan_step(one, 1, 1, 65536);
+    CHECK_EQ(c.step_ctx(), 2);
+    c.step_time(2, 1, 7.0);
+    CHECK_EQ(c.cost_samples(2, 1, 2), (int64_t)1);
+    CHECK_EQ(c.cost_samples(2, 1, 0), (int64_t)0);
+}
+
+/* The choice follows the bucket's own prices: the same accepting text takes depth 4 where steps
+ * past three were measured dear at 2k, and depth 3 where depth 4 was measured dear at 64k. */
+TEST(ddc_the_adaptive_choice_follows_the_context_buckets_prices) {
+    auto arm = [](int64_t tokens) {
+        DraftController c;
+        DraftController::Params p;
+        p.max_depth = 4;
+        p.adapt = true;
+        p.ctx_b1 = 8192;
+        p.ctx_b2 = 32768;
+        CHECK_OK(c.configure(p));
+        for (int d = 1; d <= 4; ++d) {
+            const double ms = tokens < 8192 ? (d <= 3 ? 13.0 : 12.0) : (d <= 3 ? 12.0 : 16.0);
+            for (int i = 0; i < 10; ++i)
+                c.step_time(d, 1, ms, -1.0, DraftController::kLendResident, c.ctx_class_of(tokens));
+        }
+        DraftAdapt s = estimate(c, 0.9, 0.9);
+        DraftAdapt* one[1] = { &s };
+        return c.plan_step(one, 1, 1, tokens);
+    };
+    CHECK_EQ(arm(2048), 4);
+    CHECK_EQ(arm(65536), 3);
+
+    /* Off, every sample lands in the one key, whatever bucket it names: the lever moves no number
+     * when its borders are 0. */
+    DraftController off;
+    DraftController::Params q;
+    q.max_depth = 4;
+    q.adapt = true;
+    CHECK_OK(off.configure(q));
+    CHECK(!off.ctx_on());
+    CHECK_EQ(off.ctx_class_of(65536), 0);
+    for (int i = 0; i < 10; ++i) off.step_time(4, 1, 12.0, -1.0, DraftController::kLendResident, 2);
+    CHECK_EQ(off.cost_samples(4, 1), (int64_t)10);
+}
+
+/* The fixed window's calibrated selector (--draft-ctx-depths): a bucket's depth holds from one
+ * row, whatever the decode rows; a bucket's 0 leaves DLH's row rule; the calibration needs the
+ * borders and stays inside the window. */
+TEST(ddc_the_fixed_window_holds_the_calibrated_depth_per_bucket) {
+    DraftController c;
+    DraftController::Params p;
+    p.max_depth = 4;
+    p.adapt_capable = true;
+    p.ctx_b1 = 8192;
+    p.ctx_b2 = 32768;
+    p.ctx_depth[0] = 4;
+    p.ctx_depth[1] = 4;
+    p.ctx_depth[2] = 3;
+    CHECK_OK(c.configure(p));
+    CHECK(!c.adaptive());
+    c.fixed_cycle(1, 0, 0, 2048);
+    CHECK_EQ(c.next_depth(), 4);
+    c.fixed_cycle(1, 0, 0, 65536);
+    CHECK_EQ(c.next_depth(), 3);
+    c.fixed_cycle(8, 0, 0, 16384);
+    CHECK_EQ(c.next_depth(), 4);
+    c.fixed_cycle(32, 0, 0, 40000);
+    CHECK_EQ(c.next_depth(), 3);       /* 32 rows move nothing: the calibrated depth is fixed */
+    CHECK_EQ(c.ctx_cycles(), (int64_t)4);
+
+    /* Buckets 0 and 1 uncalibrated leave DLH's rule; bucket 2's calibrated depth overrides it. */
+    DraftController d;
+    DraftController::Params q;
+    q.max_depth = 4;
+    q.adapt_capable = true;
+    q.ctx_b1 = 8192;
+    q.ctx_b2 = 32768;
+    q.ctx_depth[2] = 3;
+    CHECK_OK(d.configure(q));
+    d.set_dcap(3);
+    d.set_dcap_n(106);                 /* DLH: 3 from 6 rows, the configured 4 under them */
+    d.fixed_cycle(8, 0, 0, 2048);
+    CHECK_EQ(d.next_depth(), 3);
+    d.fixed_cycle(2, 0, 0, 2048);
+    CHECK_EQ(d.next_depth(), 4);
+    d.fixed_cycle(2, 0, 0, 65536);
+    CHECK_EQ(d.next_depth(), 3);
+    CHECK_EQ(d.ctx_cycles(), (int64_t)1);   /* only the calibrated bucket's cycles */
+    /* DLH's row rule still rules over the calibration: 8 rows hold 2 in the calibrated bucket too. */
+    d.set_dcap(2);
+    d.set_dcap_n(106);
+    d.fixed_cycle(8, 0, 0, 65536);
+    CHECK_EQ(d.next_depth(), 2);
+    CHECK_EQ(d.ctx_cycles(), (int64_t)1);
+
+    /* Refused without the borders, outside the window, or with borders that do not increase. */
+    DraftController e;
+    DraftController::Params r;
+    r.max_depth = 4;
+    r.adapt_capable = true;
+    r.ctx_depth[2] = 3;
+    CHECK(e.configure(r) != RAD_OK);
+    DraftController f;
+    DraftController::Params u;
+    u.max_depth = 4;
+    u.ctx_b1 = 8192;
+    u.ctx_b2 = 32768;
+    u.ctx_depth[2] = 5;
+    CHECK(f.configure(u) != RAD_OK);
+    DraftController g;
+    DraftController::Params w;
+    w.max_depth = 4;
+    w.ctx_b1 = 32768;
+    w.ctx_b2 = 8192;
+    CHECK(g.configure(w) != RAD_OK);
+
+    /* The adaptive window ignores the fixed calibration: its depth is the window its own prices
+     * choose (the prior here prices every depth alike, so the deepest). */
+    DraftController h;
+    DraftController::Params v;
+    v.max_depth = 4;
+    v.adapt = true;
+    v.ctx_b1 = 8192;
+    v.ctx_b2 = 32768;
+    v.ctx_depth[0] = 4;
+    v.ctx_depth[1] = 4;
+    v.ctx_depth[2] = 3;
+    CHECK_OK(h.configure(v));
+    CHECK(h.adaptive());
+    h.fixed_cycle(0);
+    CHECK_EQ(h.next_depth(), 4);                   /* the ceiling, not the calibration */
+    DraftAdapt s = estimate(h, 0.9, 0.9);
+    DraftAdapt* one[1] = { &s };
+    CHECK_EQ(h.plan_step(one, 1, 1, 65536), 4);
+    CHECK_EQ(h.ctx_cycles(), (int64_t)0);
+}
+
 /* The head depth is the step's. A serial head runs as many rounds as the step's deepest window,
  * so a sequence that accepts deep is worth deep rounds only while its neighbours' loss to them
  * (every round is a pass over every drafting row) does not outweigh it. */
@@ -15792,6 +15975,39 @@ TEST(dlh_the_fixed_window_drafts_the_held_cap_from_its_decode_rows) {
         }
     }
     CHECK(DstSwitches::set("draft_dmask", 0));
+}
+
+/* Lever DDC (digest 17.12. item 8; --draft-ctx-borders / --draft-ctx-depths): the fixed window's
+ * calibrated depth per context bucket reaches the step. Borders 4,096 / 8,192 tokens and depths
+ * 0,3,0: a 5,000-token session (bucket 1) verifies 3 drafts a sequence, a 2,000-token one (bucket
+ * 0, uncalibrated) the configured 4; depths 0,0,0 leave the configured 4 everywhere (a control). */
+TEST(ddc_the_scheduler_drafts_the_context_buckets_calibrated_depth) {
+    struct Arm { int prompt; const char* depths; int want; };
+    for (const Arm a : { Arm{ 5000, "0,3,0", 3 }, Arm{ 2000, "0,3,0", 4 }, Arm{ 5000, "0,0,0", 4 } }) {
+        Fixture f;
+        f.build(/*blocks=*/8192, /*states=*/96, /*max_tok=*/8192, /*max_ctx=*/60000);
+        f.cfg.n_spec = 4;
+        f.cfg.draft_ctx_borders = "4096, 8192";   /* spaces tolerated, as the flag parser allows them */
+        f.cfg.draft_ctx_depths = a.depths;
+        CHECK_OK(f.start());
+        const uint64_t id = f.submit(a.prompt, 4000);
+        int32_t draft[4] = { 21, 22, 23, 24 };
+        bool saw_decode = false;
+        for (int k = 0; k < 128; ++k) {
+            CHECK_OK(f.sch.set_draft(id, draft, 4));     /* the window's proposal for this step */
+            REQUIRE(f.sch.step() != nullptr);
+            const StepPlan& p = f.sch.plan();
+            REQUIRE(!p.e.empty());
+            if (p.e[0].is_prefill) {                     /* the prompt's intervals */
+                f.commit_plain(11);
+                continue;
+            }
+            for (const StepEntry& e : p.e) CHECK_EQ(e.n_spec, a.want);
+            saw_decode = true;
+            break;
+        }
+        CHECK(saw_decode);
+    }
 }
 
 /* Qwen loop round 74 lever DLT (fn4 draft_dcap2 = D2 x 100 + N2; QUEUE Q157 after Q155's arms, FINDINGS DEV ASK 05:19): DLH's hold

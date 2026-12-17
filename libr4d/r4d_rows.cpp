@@ -1246,6 +1246,23 @@ static const RadOperandSpec oMoeGemmIqr[] = {
     { "expert_offset", RAD_OPD_IN,   0 },
     { "y",             RAD_OPD_OUT,  0 },
 };
+/* The fused gate_up + gated quantiser (digest 17.12. items 5 + 7): the plain op's first six
+ * operands, then the int8 codes of the gated width and their scale a (row, 128) in place of the
+ * bf16 gate_up plane. `N` is the weight table's rows (twice the gated width). */
+static const RadParamSpec pMoeGemmIqrGq[] = {
+    P_INT("M"), P_INT("N"), P_INT("K"), P_INT("n_expert"), P_INT("top_k"), P_INT("group"),
+    P_STR("a_order"), P_STR("dtype"),
+};
+static const RadOperandSpec oMoeGemmIqrGq[] = {
+    { "a",             RAD_OPD_IN,   0 },
+    { "a_scale",       RAD_OPD_IN,   1 },
+    { "w",             RAD_OPD_WTAB, 0 },
+    { "w_scale",       RAD_OPD_WTAB, 0 },
+    { "sorted_tok",    RAD_OPD_IN,   0 },
+    { "expert_offset", RAD_OPD_IN,   0 },
+    { "q",             RAD_OPD_OUT,  0 },
+    { "scale",         RAD_OPD_OUT,  0 },
+};
 /* The experts are two tables by parity: `w`/`w_scale` hold the even experts, `w_odd`/`w_odd_scale`
  * the odd ones, expert e at entry e / 2 of its class. A table's entries share one geometry, and a
  * rank holding an uneven slice of every expert's width (a five-block expert split across two ranks
@@ -3641,7 +3658,7 @@ static const RadOpSchema kSchemas[] = {
            "that follow are untouched. The multi-component modes (`mrope`, `imrope`, `axial`) "
            "take [C, M] component-major positions and `sections`; with [M] positions every "
            "component is that one, so mrope and imrope over a text batch are neox exactly."),
-    SCHEMA("rope_rows", pRope, oRope,
+    SCHEMA("rope_row", pRope, oRope,
            "the same rotation, and its launch is the same except with 64 or more rows and 4 or "
            "more heads, where a thread owns one (token, pair) angle and turns that pair in every "
            "head (byte-identical). An op name of its own so a caller that has not asked for it "
@@ -4111,6 +4128,14 @@ static const RadOpSchema kSchemas[] = {
            "and sorted reads i. `w`/`w_scale` are WEIGHT TABLES (RAD_OPD_WTAB) in expert order, "
            "each entry one expert's arranged IQR planes; the dtype words carry the codes, table, "
            "mad and scale form. `parts` is 1 in phase 1."),
+    SCHEMA("moe_gemm_iqr_gq", pMoeGemmIqrGq, oMoeGemmIqrGq,
+           "moe_gemm_iqr's gate_up over the plain IQR code forms with gated_had_quant_i8g's pass "
+           "in its epilogue, one launch: a block owns one 128-column group of the gated width (the "
+           "gate rows' eight 16-row tiles and the up rows' eight), stashes the gate half's bf16 "
+           "values in LDS, forms silu(gate) * up over them, and quantises the group a sorted row a "
+           "wave -- the pair's bytes, with no bf16 gate_up plane. `N` is the weight table's rows, "
+           "the gate and up halves (twice the gated width N/2; a multiple of 256); `q` is "
+           "[M top_k, N/2] int8 in sorted order and `scale` its f32 a (row, 128)."),
     SCHEMA("moe_gemm_q_mod4", pMoeGemmQMod4, oMoeGemmQMod4,
            "moe_gemm_q over FOUR weight-table classes by the expert's number mod 4: `w`/`w_scale` "
            "hold class 0 at [N, K] and `w_q`/`w_q_scale` class q at [N_q, K_q], expert e at entry "
@@ -5829,6 +5854,21 @@ static const RadConstraint cMoeGemmIqr[] = {
     C_LE("n_expert", 65536), C_GE("top_k", 1), C_EQ("group", 128),
     C_IN("dtype", "i8a8 i8a8h"),
 };
+/* The fused gate_up + gated quantiser (digest 17.12. items 5 + 7): a whole 128-column group a
+ * block (the Hadamard's width), the table's two halves (N a multiple of 256) and the tile form's
+ * 256-wide K tiles. A computed trellis keeps the pair; the launch refuses it too, so the arch's
+ * condition is belt and braces.
+ *
+ * The tile form's floor is on the sorted rows, T = M * top_k (q's rows), which a constraint
+ * cannot express. Putting it on M (M >= 64) left the band below 64 with no kernel, and
+ * rad_decl_op resolves an op only when every band has one: the fused op came back
+ * RAD_NULL_HANDLE and the arch kept the pair. The entry point checks T >= 64 itself and the arch
+ * issues this op only when rows * top_k >= 64. */
+static const RadConstraint cMoeGemmIqrGq[] = {
+    C_GE("M", 1), C_DIV("N", 256), C_DIV("K", 256), C_GE("n_expert", 1),
+    C_LE("n_expert", 65536), C_GE("top_k", 1), C_EQ("group", 128),
+    C_IN("dtype", "i8a8h"),
+};
 /* libr4d's `K DIV 4`, renamed to docs/OPS.md's `n` as in every quantiser row here. */
 static const RadConstraint cQuantActFp8[] = {
     C_DIV("n", 4), C_EQ("group", R4D_FP8_BLOCK), C_IN("dtype", "bf16"),
@@ -7354,7 +7394,7 @@ static const RadKernelInfo kKernels[] = {
 
 /* The same rotation with one angle a (token, pair) and every head turned with it, at prefill row
  * counts: the angle does not depend on the head, so a thread owns one pair of one token. */
-{ "rope_rows_bf16", "rope_rows", "attn",
+{ "rope_row_bf16", "rope_row", "attn",
   "rotary embedding in place, one thread a (token, pair) angle, every head turned with it",
   "the rope row's geometry; the per-angle form needs 64 or more rows and 4 or more heads",
   "bf16 qkv, i32 positions, fp32 angles through the accurate sincosf; byte-identical to rope",
@@ -9611,6 +9651,21 @@ R4D_WIN_TREE_PAIR(512, 4) R4D_WIN_TREE_PAIR(512, 8)
   ROW(cMoeGemmIqr), NOTUNE,
   nullptr, nullptr, r4d_rad_moe_gemm_iqr, r4d_rad_moe_gemm_iqr_scratch,
   r4d_rad_layout_iqr, r4d_rad_relayout_iqr, nullptr, r4d_rad_unrelayout_iqr },
+
+{ "moe_gemm_iqr_gq", "moe_gemm_iqr", "moe",
+  "moe_gemm_iqr's gate_up with the gated quantiser's pass in its epilogue, one launch (digest "
+  "17.12. items 5 + 7): a block a 128-column group of the gated width, both parts' 16-row tiles "
+  "decoded as the plain kernel decodes them, the gate stashed in LDS as bf16, silu(gate) * up "
+  "over it and the width-128 rotation and int8 codes a sorted row a wave -- the pair's bytes",
+  "M * top_k sorted rows from 64 up, one table of N weight rows (N twice the gated width, a "
+  "multiple of 256); K of 256; the prefill tile form only, the plain code forms only (a computed "
+  "trellis keeps moe_gemm_iqr + gated_had_quant_i8g)",
+  "int8 A with an f32 scale per (row, 128 K), W an IQR form's codes (dtype R4D_DT_IQR_W | word) "
+  "and a scale table at the same word, int8 C in sorted order with an f32 scale a (row, 128)",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cMoeGemmIqrGq), NOTUNE,
+  nullptr, nullptr, r4d_rad_moe_gemm_iqr_gq, r4d_rad_moe_gemm_iqr_gq_scratch,
+  r4d_rad_layout_iqr, r4d_rad_relayout_iqr, r4d_shape_moe_gemm_iqr_gq, r4d_rad_unrelayout_iqr },
 
 /* Band read off the entry point's own rejection tests, not a kernel-side row. */
 { "gemm_w8a8_nt_m64", "gemm_nt_q", "gemm",

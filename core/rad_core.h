@@ -1122,6 +1122,20 @@ struct Config {
     int     spec_ngram_min = 2;
     int     spec_ngram_max = 4;
     DraftWindow draft_window = kDraftWindowDefault;   /* --draft-window */
+    /* --draft-ctx-borders B1,B2: the token borders of the draft depth's context buckets (lever
+     * DDC, core/sched/draft.h kCtxClasses): under B1, B1 .. B2 - 1, B2 and up. Empty (the
+     * default) = off: one bucket, the depth's price keyed by the row class alone. The borders are
+     * our own measured curve's, statically parsed once here; the engine resolves them at
+     * Scheduler::init.
+     * --draft-ctx-depths D0,D1,D2: the FIXED window's depth in each bucket (0 = no
+     * calibration there: the configured depth). It replaces the configured depth where no row
+     * hold applies, so DLH's row rule still rules at high load. The calibrated selector, set from the measured
+     * depth-vs-context curve; needs the borders. The adaptive window ignores it and prices its
+     * choice per bucket instead. Exact as far as the deployment's batch invariance pins the depths
+     * it names (on Qwen, att_bi 6 pins depth 4 to depth 3's answers; a depth outside the pinned set
+     * needs its own form, as any depth rule does). */
+    std::string draft_ctx_borders;      /* --draft-ctx-borders */
+    std::string draft_ctx_depths;       /* --draft-ctx-depths */
     /* A block drafter's short block (rad_drafter_short_block) from this many decoding sequences in
      * the step just run; 0 never. -1, auto: never for a chain, and from two for a tree
      * (rad_drafter_tree), whose nodes are verify rows every drafting sequence pays for. Ignored

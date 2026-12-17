@@ -1,4 +1,54 @@
-# NVMe KV tier — status (updated 08.12. 05:2x; rewrite at EVERY stop)
+# NVMe KV tier — status (updated 17.12.; rewrite at EVERY stop)
+
+## 17.12. — the exactness round: S3/NOMIRROR closed at host-and-counter level, the fill hold becomes an exclusion set, and the release's LRU insert is one ordered merge
+- The 16.-17.12. audit (7 groups) landed in the shared dev tree: fill lowering under built descriptors, the
+  defer gate in the pooled fetch/hot step, the rowless deferred free, the ctl read before its ordering event,
+  the refused read's incarnation, the already-rowed arm's pin, hot_step's same-commit frees, the ctl[3]
+  overflow latch, the doorbell timeout / non-final counting, the read/write failure classes, the report's
+  rank identity, the riding fill's share. Host suite green: 145 tests, 140 passed / 0 failed / 5 justified
+  skips; kvnvmes3 56 cases / 2,258 checks.
+- THE BUILD HOLD BECAME AN EXCLUSION SET: a per-row refcount (`prot`) reuses the pinned-row unlink, so a named
+  row is never a victim and `victim_row()` stays O(1); the piece row cap (`plane_rows - room`), the
+  block-verified registration, the 60-s build wait removed (only-named-rows -> RAD_E_NOMEM by name), and
+  build/piece overlap as a defined state with a counter.
+- THE LRU RELEASE FIX (17.12.): `clear_protected_locked()` re-inserted every named row with its ORIGINAL stamp,
+  so `lru_insert` walked the equal-stamp block, O(N^2/4): the 565,248-row cell reported 274,392,474,350 walk
+  steps over 959 releases (36,670 named rows, ~10 s a release) and prefill p50 1,284.8 ms vs 417.6 ms on the
+  16.12 core. Now one ordered batch merge (sort + a monotone splice; stamps untouched, recency unchanged):
+  4,096 named rows release = 2,227,728 -> 66 walk steps (test bound 65,601); a 20,000-trial offline
+  simulation matched the reference list exactly.
+- CARD (gpu01 TP4, NOMIRROR, the accepted form, tier on): cells 1-4 green — identity 6/6 SAME; rule B 0
+  differing bytes; corruption at 565,248 rows = named stop rank 3 block 78,765 step 1,198; corruption at
+  196,640 rows KVRESERVE=1 = named stop rank 3 block 8,415 step 791; cell 5 (forced pressure) accepted from
+  counters: piece rows lowered 0, stale registrations 0, floor calls denied 0, 59,335 named rows, hold
+  1,175/1,174, overlap 1,186,296 (defined), 0 OOM, 0 RankBarrier, engine exit 0.
+- PREFILL GATE on the fixed core (`radiance-lrufix1217-429817db`; accepted form 565,248 rows, tier on, 41
+  min, rc 0): prefill p50 434.7 ms (16.12. 417.6; regressed 1,284.8), ranks wait 157.3 ms (150.3), decode
+  17.9 ms (18.9), `lru insert walk` 37.0e6, 0 named stops, 0 OOM/RankBarrier; tier 4,202,043 writes /
+  1,830,107 store reads (41.2 GB), 0 errors, 0 CRC, 0 evictions. The cell's AgentX c32 (15.2 min): 229
+  requests, 137.7 out tok/s, ITL p50 26.7 ms, TTFT p50 1,165 ms, cache 78.3 %.
+- CAPACITY FACT: at 5,592,404 tokens the tier is a precondition, not a cost — with the tier off the same plan
+  needs ~250 GiB of host rows on a 184-GiB machine (refused before start). The tier on/off A/B therefore runs
+  at 9x1M (KVS_CTX 9,437,184, KVNVME_GIB 60, rows 565,248 vs KVNVME_OFF=1, RAWMIN_OVR=150, HFLOOR_OVR=16).
+- OPEN: the 9x1M A/B pair; five card-only claims (fill-exit hold, skipped-take latch, riding make-room, bell
+  age from 0, engine verdict texts); the host-side read-pool merge for adjacent blocks (host-verified: 32
+  consecutive jobs 32 -> 2 transfers; off by default).
+
+## 14.12. — the hot policy's LRU victim is an index (commit on d93b90b6; core md5 44c29fbb)
+- `victim_row()` was a sweep of the whole plane (282,624 rows, 9.04 MB) per successful victim even
+  after d93b90b6's once-a-call latch: **477,751 sweeps** in the fixed s3wo2fx cell (rank 0's
+  `lru evictions 477751`). It is now the front of a positional min-heap of the CANDIDATES (block >= 0,
+  unpinned), keyed (lru, row) — the scan's own key and tie-break (its strict `<` keeps the lowest row
+  index), so the victim is the SAME ROW. `victim_row_scan()` keeps the old walk as the tests' oracle;
+  nothing in the tier calls it. O(1) victim, O(log n) update, rows x 8 B. Every write of block /
+  pinned / lru ends in `lru_refresh(row)`; a missed free/pin is erased at the victim (never served).
+- tests: `kvnvmehot_test` case `states_and_the_index_agree` — 4,000 randomized states through the
+  public API (ensure / evict / pin / unpin / forget + complete / hot_step with random lists),
+  `victim_row() == victim_row_scan()` after EVERY operation (4,199 checks). A mutation (candidates cut
+  at `block > 0`) fails the case by name.
+- suites: 11/11 rc 0 (kvnvme, kvnvmetier, kvnvmes3, kvnvmes4, kvnvmes5, kvnvmehot, kvnvmpool,
+  kvnvmegroup, kvnvmegroupm, kvcst, kvx_pieces) on the new build. Core files
+  `radiance-s3rows4` (stripped, **44c29fbb**) in bld-s3rows; the d93b90b6 core (9d89bc52) untouched.
 
 ## State
 - Branch `build1206nvme/s5` @ **caf13d18** (+ 56ee6742 the not-final resolve fix, caf13d18 its

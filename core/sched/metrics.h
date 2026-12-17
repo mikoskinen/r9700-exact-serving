@@ -124,6 +124,14 @@ struct SchedMetrics {
      * prompt tokens the attention cache held and the admission computed again, because the hit
      * resumed at a snapshot below it or was cut to nothing. */
     int64_t hit_cut_no_snapshot = 0, hit_cut_window = 0, hit_cut_adopt = 0;
+    /* PREFIX-NM: hits refused under RADIANCE_KV_NVME_NOMIRROR because an adopted block has no
+     * row in the tier and no extent in the store (the store-backed prefix tier is not built).
+     * The request re-prefilled them; also counted in hit_cut_tokens. */
+    int64_t hit_cut_nomirror = 0;
+    /* S4-PFX: hits whose prefix was cut at the first block the store does not back under NOMIRROR
+     * (RADIANCE_KV_NVME_PREFIX_TIER, default on). The blocks the store backs are adopted and the rest
+     * is recomputed; the one line a start prints names the first cut. Also counted in hit_cut_tokens. */
+    int64_t hit_cut_tier = 0;
     int64_t hit_cut_resumed_below = 0;
     int64_t hit_cut_tokens = 0;
     /* Restores from the host tier the pool could not hold whole, even after giving up the VRAM

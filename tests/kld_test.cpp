@@ -358,6 +358,62 @@ TEST(the_reports_statistics_are_those_of_its_rows) {
     CHECK_EQ(rep["docs"].get<int64_t>(), (int64_t)2);
 }
 
+/* The report also cuts its rows by the position they score, which is the axis a context-length
+ * question asks about: a band's statistics must be its own rows' and its edges must be positions,
+ * not row indices. One document of 3,000 tokens scores positions 0..2,998, so three bands
+ * ([0, 1024), [1024, 2048), [2048, 4096)) hold 1,024, 1,024 and 951 rows. */
+TEST(the_report_bands_its_rows_by_the_position_they_score) {
+    TmpDir t;
+    REQUIRE(!t.path.empty());
+    constexpr int kDoc = 3000;
+    std::vector<int32_t> ids((size_t)kDoc);
+    for (int i = 0; i < kDoc; ++i) ids[(size_t)i] = (i * 37 + 11) % (int)V;
+    const std::vector<float> ra = make_logits(kDoc, 41);
+    Kld rec;
+    CHECK_OK(rec.add_doc("long", ids, 0));
+    CHECK_OK(rec.record_into(t.path + "/ref", V, "reference"));
+    feed(rec, 1, kDoc, ra);
+    CHECK_OK(rec.finish());
+
+    std::vector<float> ca = ra;
+    std::mt19937 g(42);
+    std::normal_distribution<float> n(0.0f, 0.8f);
+    for (float& v : ca) v += n(g);
+    Kld k;
+    CHECK_OK(k.score_against(t.path + "/ref", t.path + "/rep.json", V, "candidate"));
+    feed(k, 1, kDoc, ca);
+    CHECK_OK(k.finish());
+    const std::vector<float> rows = read_rows(t.path + "/rep.json.rows");
+    REQUIRE_EQ(rows.size(), (size_t)((kDoc - 1) * 4));
+    std::ifstream in(t.path + "/rep.json");
+    const nlohmann::json rep = nlohmann::json::parse(in, nullptr, false);
+    REQUIRE(!rep.is_discarded());
+    const nlohmann::json& b = rep["by_position"];
+    REQUIRE_EQ(b.size(), (size_t)3);
+    const int64_t edge[3][2] = { { 0, 1024 }, { 1024, 2048 }, { 2048, 4096 } };
+    const size_t r0[3] = { 0, 1024, 2048 }, r1[3] = { 1024, 2048, 2999 };
+    for (int i = 0; i < 3; ++i) {
+        CHECK_EQ(b[(size_t)i]["from"].get<int64_t>(), edge[i][0]);
+        CHECK_EQ(b[(size_t)i]["to"].get<int64_t>(), edge[i][1]);
+        double sum = 0, nq = 0;
+        int64_t t1 = 0;
+        for (size_t r = r0[i]; r < r1[i]; ++r) {
+            sum += rows[r * 4];
+            nq  += rows[r * 4 + 1];
+            t1  += (int64_t)rows[r * 4 + 3];
+        }
+        const double m = (double)(r1[i] - r0[i]);
+        CHECK_EQ(b[(size_t)i]["positions"].get<int64_t>(), (int64_t)m);
+        CHECK_NEAR(b[(size_t)i]["kld"]["mean"].get<double>(), sum / m, 1e-6);
+        CHECK_NEAR(b[(size_t)i]["top1_agreement"].get<double>(), (double)t1 / m, 1e-9);
+        CHECK_NEAR(b[(size_t)i]["ppl"]["candidate"].get<double>(), std::exp(nq / m), 1e-4);
+    }
+    /* The bands partition the report's positions: none is counted twice and none is left out. */
+    int64_t total = 0;
+    for (const auto& e : b) total += e["positions"].get<int64_t>();
+    CHECK_EQ(total, rep["all"]["positions"].get<int64_t>());
+}
+
 /* ------------------------------------------------------------------ the sparse form */
 
 void record_top(const std::string& dir, const std::vector<float>& la, const std::vector<float>& lb, int top) {

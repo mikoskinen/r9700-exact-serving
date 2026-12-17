@@ -179,6 +179,7 @@ bool PrefillStager::begin_pass(const RadBatch* b) {
     first_op_ = true;
     next_ = 0;
     first_li_ = -1;
+    live_ = 0;
     for (int32_t& g : gate_li_) g = -1;
     /* lever PSK design 2: the routed layers before the pass's layer end (all of them unless set) */
     lim_ = (int32_t)layers_.size();
@@ -364,12 +365,17 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
     *resync = false;
 
     /* At the pass's first op of any kind, stage its first routed layer and the ones after it as
-     * far as the pace and ring allow. Layers the previous pass staged early are adopted here. */
+     * far as the pace and ring allow. Layers the previous pass staged early are adopted here.
+     *
+     * The pass's first routed layer is the first whose SPAN is not entirely behind this op
+     * (`last_op`), not the first whose declared first op is at or after it: a layer whose
+     * declared first op an earlier handle took the place of (a fused op) is still read by this
+     * pass, and skipping it here would leave its copies unstaged for the op that does read it. */
     if (first_op_) {
         first_op_ = false;
         if (rebase_) RAD_TRY(rebase(s));
         const auto it = std::lower_bound(layers_.begin(), layers_.end(), (int32_t)h,
-                                         [](const Layer& L, int32_t op) { return L.first_op < op; });
+                                         [](const Layer& L, int32_t op) { return L.last_op < op; });
         if (it != layers_.end()) {
             next_ = (int32_t)(it - layers_.begin());
             first_li_ = next_;
@@ -383,8 +389,18 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
         }
     }
 
-    if ((size_t)h >= first_of_.size()) return RAD_OK;
-    const int32_t li = first_of_[(size_t)h];
+    /* The layer this op reads. Its declared first op, when the pass issued that handle; otherwise
+     * the earliest layer whose declared first op is behind this one and that the pass has not
+     * entered yet. Ops are issued in program order, so the first op at or past a layer's declared
+     * first op is the first op that can read its units: a fused op issued in place of the declared
+     * one (under another handle) still waits for the layer's copies before it is issued. */
+    int32_t li = -1;
+    if ((size_t)h < first_of_.size()) li = first_of_[(size_t)h];
+    if (li >= 0) {
+        if (li + 1 > live_) live_ = li + 1;
+    } else if (live_ < lim_ && layers_[(size_t)live_].first_op <= (int32_t)h) {
+        li = live_++;
+    }
     if (li < 0) return RAD_OK;
     /* The run's arrival at this layer paces the copies kLead layers on. */
     RAD_TRY(rad_event_record(gate_[li % kGates], s));
@@ -392,14 +408,26 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
     /* This layer's copies were published when issued; this one wait orders its ops behind them. */
     for (int32_t i : ring_order_) {
         Place& p = place_[i];
-        if (!p.retired && p.li == li) RAD_TRY(rad_event_wait(s, p.done));
+        if (!p.retired && p.li == li) {
+            RAD_TRY(rad_event_wait(s, p.done));
+            ++waits_;
+        }
     }
     /* Earlier layers are done: every pass of rows issued their last op and recorded `free`, and
      * layers do not interleave. They are retired here, not at their last op, which may repeat for
-     * another pass of rows. */
+     * another pass of rows. A layer whose declared last op the pass did not issue (a fused op took
+     * its place) has no `free` yet: this op is already past its whole span, so record it here
+     * before the copies are published away. */
     for (int32_t i : ring_order_) {
         Place& p = place_[i];
-        if (!p.retired && p.li < li && p.read) retire(p);
+        if (p.retired || p.li >= li) continue;
+        if (!p.read) {
+            if (layers_[(size_t)p.li].last_op >= (int32_t)h) continue;
+            RAD_TRY(rad_event_record(p.free, s));
+            p.free_rec = true;
+            p.read = true;
+        }
+        retire(p);
     }
     /* Stage further ahead into the freed room. */
     if (next_ <= li) next_ = li + 1;
@@ -726,16 +754,16 @@ int FileStager::before_op(rad_op h, RadStream s, bool* resync) {
 
     /* Read the pass's first routed layer at its first op of any kind, when it is read whole.
      * A layer with a routing source is not read here: its router has not run, so the read would
-     * take every expert. It is read at its own trigger, below, with the counts. */
+     * take every expert. It is read at its own trigger, below, with the counts -- unless the source
+     * has no counts for it (it has not reported), in which case it is whole and is read here as it
+     * is without a source (counted() is false for it). */
     if (first_op_) {
         first_op_ = false;
-        if (!routes_) {
-            const auto it = std::lower_bound(layers_.begin(), layers_.end(), (int32_t)h,
-                                             [](const Layer& L, int32_t op) { return L.first_op < op; });
-            if (it != layers_.end()) {
-                const int32_t li = (int32_t)(it - layers_.begin());
-                if (will_issue(li) && !counted(li)) RAD_TRY(start(li, s, resync));
-            }
+        const auto it = std::lower_bound(layers_.begin(), layers_.end(), (int32_t)h,
+                                         [](const Layer& L, int32_t op) { return L.first_op < op; });
+        if (it != layers_.end()) {
+            const int32_t li = (int32_t)(it - layers_.begin());
+            if (will_issue(li) && !counted(li)) RAD_TRY(start(li, s, resync));
         }
     }
 
@@ -755,8 +783,10 @@ int FileStager::before_op(rad_op h, RadStream s, bool* resync) {
 
     const int32_t next = li + 1;
     /* Same rule: do not read the next layer ahead when its router has not run. That read is the
-     * whole expert set, and it is what a short prompt was paying for. */
-    if (!routes_ && (size_t)next < layers_.size() && will_issue(next) && !counted(next))
+     * whole expert set, and it is what a short prompt was paying for. A layer the source has NO
+     * counts for is read whole either way, so it is read ahead exactly as it is without a source
+     * (counted() is false for it: the source declines for that layer). */
+    if ((size_t)next < layers_.size() && will_issue(next) && !counted(next))
         RAD_TRY(start(next, s, resync));
     return RAD_OK;
 }

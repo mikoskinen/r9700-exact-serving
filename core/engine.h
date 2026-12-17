@@ -354,6 +354,14 @@ private:
     bool                          bgio_in_ = false;
     struct BgLaneIO {
         RadEvent step_end = nullptr, tok_end = nullptr;
+        /* lever BGL stage 2b: each lane's probe landing areas (audit #4). Two lanes overlapping
+         * write and read one pinned buffer otherwise -- and with #9 the word read decides a run
+         * kill -- so the three buffers and their sizes follow the lane with the copies above. */
+        int32_t* ctl_p = nullptr;
+        int32_t* ctlr_p = nullptr;
+        int32_t* sel_p = nullptr;
+        size_t   ctl_n = 0, ctlr_n = 0, ctlr_r = 0;
+        int64_t  sel_stride = 0, sel_n = 0;
         int32_t* rb_p = nullptr;
         int64_t  rb_n = 0;
         StepSlot* slots_host = nullptr;
@@ -713,6 +721,26 @@ private:
      * step issued ahead. The engine waits on this event, not the stream, so the card runs the
      * next step while the host commits this one. */
     int  mark_step_end(const RadBatch* b, StepOut& so);
+    /* THE COMPLETION WRITE'S ORDER (kv nvme S5/S3, 14.12.2026). Under RADIANCE_KV_NVME_WRITE_AT_
+     * COMPLETION the commit copies every block it completed out of the host mirror
+     * (stream_complete_blocks), and a block's bytes are final only once the step that computed them
+     * has COMPLETED on the card. The host's only wait before the commit is the sampled ids'
+     * (tok_end_, collect_step) -- and a step that produces no logits row (a mid-prompt prefill
+     * chunk) waits for nothing at all -- so without this the gather can copy a mirror row the
+     * device has not written yet (the 13.12. mirror+HOT+WAC cell's VERIFY audit: an extent whose
+     * index, CRC and incarnation all matched, holding bytes that were never the block's). These are
+     * the step's own end on EVERY rank (each rank's tier gathers that rank's own mirror), recorded
+     * by mark_step_end BEFORE the step is issued ahead, and waited before the completion writes.
+     * complete_order_mark() creates the events on first use; complete_order_wait() is a no-op
+     * without them (the switch off).
+     *
+     * `rank_mask` records only those ranks: audit #9's follower copies are enqueued on each
+     * follower's OWN stream, so the take must wait on that rank's event and no other, and a rank
+     * with no streamed group gets neither a record nor a sync. The default keeps every existing
+     * caller as it was. */
+    int  complete_order_mark(uint32_t rank_mask = 0xFFFFFFFFu);
+    int  complete_order_wait();
+    std::vector<RadEvent> wac_end_;          /* the step's end, one a rank (created on first use) */
     RadEvent step_end_ = nullptr;
     /* The sampled ids' copy, ahead of the drafter's passes (collect_issue's `fence`). */
     RadEvent tok_end_ = nullptr;
@@ -734,6 +762,21 @@ private:
     /* Pinned landing area for the copies: [n_kv_groups][16] i32, grown on first use. */
     int32_t*                stream_ctl_p_ = nullptr;
     size_t                  stream_ctl_n_ = 0;
+    /* (a) THE FOLLOWER RANKS' RESOLVE COUNTERS. The strict resolve runs on every rank with its own
+     * ctl; a latch (ctl[13]) on a follower is a step whose rows on that rank were served from
+     * neither a row nor the store. Copied beside rank 0's in stream_probe_issue (same stream, same
+     * step) and checked in stream_probe_take, so a step fails by name whichever rank refused. */
+    int32_t*                stream_ctlr_p_ = nullptr;
+    size_t                  stream_ctlr_n_ = 0;
+    size_t                  stream_ctlr_r_ = 0;
+    /* audit #9: the resolve's overflow latch (ctl[3], core/kvstream/latch.h), read for every rank.
+     * The clear rides with the copies (stream_probe_issue) and is enqueued only on a step whose own
+     * take will read them (latch_clear_after_copy), so the first counter counts clears enqueued, not
+     * steps that latched, and the second counts copies left latched on the card for a later take. */
+    int64_t                 stream_overflow_rank_ = 0;  /* follower latches that failed a step */
+    int64_t                 stream_overflow_sym_  = 0;  /* steps where rank 0 and a follower latched together */
+    int64_t                 stream_ovf_clear_n_   = 0;   /* ctl[3] clears enqueued */
+    int64_t                 stream_ovf_hold_n_    = 0;   /* ctl[3] clears held back (this step's take is skipped) */
     /* The NVMe KV tier's fetch driver (RADIANCE_KV_NVME=1, core/kvstream/nvmetier.h): each streamed
      * group's ring contents (slot_block: `slots` x layers i32) land in pinned memory with the
      * counters, and the commit hands them to the group's tier, which makes those blocks resident in
@@ -747,7 +790,13 @@ private:
     int64_t                 stream_sel_n_ = 0;        /* groups in stream_sel_p_ (a selection that needs more is re-allocated) */
     int64_t                 stream_tier_fetched_ = 0; /* rows the tier filled since the last report */
     int64_t                 stream_tier_missing_ = 0; /* hot ids that had no row since the last report */
-    int  stream_probe_issue(const RadBatch* b);
+    /* Whether this rank's batch carries a resolve control block (a streamed group): what decides
+     * which ranks' copies and end events the probe touches. A pure function of the batch, so no
+     * per-lane state is needed to read it back in mark_step_end and the take. */
+    bool stream_probe_rank_has(const RadBatch* br) const;
+    /* `take` is this step's own gate (so.n_rows > 0): its copy is cleared after issue only when a
+     * take will read it (core/kvstream/latch.h, latch_clear_after_copy). */
+    int  stream_probe_issue(const RadBatch* b, bool take);
     int  stream_probe_take(const RadBatch* b, bool prefill_done, bool request_end);
     /* kv nvme S5: the per-commit completion seam (core/kvstream/nvmetier.h). `stream_before_` is
      * each entry's committed length captured just before lsched().commit; after the commit this
@@ -930,6 +979,7 @@ private:
      * The nine phases sum to the whole step, including the readback, commit and drafter after the
      * join. */
     enum Ph { PH_PLAN, PH_BEGIN, PH_BUILD, PH_PRE, PH_RANKS, PH_SAVE, PH_COLLECT, PH_COMMIT,
+              PH_WAC, PH_FETCH,   /* S4-TRACE: the completion's store writes, and the fetch driver */
               PH_DRAFT, PH_N };
     double phase_us_[PH_N] = {};
     int    phase_n_ = 0;

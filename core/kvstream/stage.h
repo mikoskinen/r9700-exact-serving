@@ -118,4 +118,41 @@ void kvstream_bound_live(Ctx* c, const std::vector<std::vector<KVStageRun>>& run
  * layer's attention (rad_kv_stage_next) rather than before its store. */
 int kvstage_run(Ctx* c, int group, int layer, bool after);
 
+/* S3-P + 16.12. (audit #13): whether a staged fill may make room in PIECES. The rule is the pass's
+ * row-return mode (S3-P) and the card's DMA queue. A RIDING pass is NOT excluded: the tier keeps a
+ * share for it (kvnvmetier.h "THE RIDING FILL'S SHARE") and a fill denied the loop stops at its
+ * first unrowable block and fails the step by name. */
+inline bool stage_pieces_on(bool stage_return_on, bool dma_ok) {
+    return stage_return_on && dma_ok;
+}
+
+/* THE MOST ROWS ONE PIECE MAY NAME (17.12., the exclusion list's bound). A piece's rows are the
+ * stage's exclusion set, and every one of them is a row no taker -- the pass's floor, the commit's
+ * reserve, the step's own BUILD -- may lower or re-scatter until the piece's copy has landed. A walk
+ * that never stopped would let one warm layer name the WHOLE plane (all hits, no miss: the 17.12.
+ * card gate's shape, 196,640 rows), and the step's build would find nothing to reserve -- the same
+ * rank-barrier timeout the exclusion list exists to remove, merely narrower.
+ *
+ * THE CAP LEAVES ROOM, IT DOES NOT UNPROTECT: a row the walk stops before is not named by THIS piece
+ * -- it goes into the NEXT piece, after this one has been copied and its rows returned -- so the
+ * protection stays exact and the plane always keeps `room` rows reachable by the build. The room is
+ * four make-room batches (kStageTake, core/kvstream/stage.cpp): the fill's next take, the step's
+ * write set (1,024 blocks a 4,096-token chunk), and the doorbell's and the fill's own margins, which
+ * the commit parks from the same unprotected rows -- so no consumer has to fight another for a row.
+ * On a miniature plane (the unit tests') the room is an eighth, as the pass's floor's is -- at least
+ * one row.
+ *
+ * Why the cap is a stop and not a per-piece row budget (a 4,096-row piece, say): on the dominant
+ * shape -- a warm layer, every row resident -- such a budget would replace one pipelined list with
+ * tens of host-waited copies a layer; the share of the plane changes nothing there (the piece still
+ * fits), and it is only the piece that would have named essentially every row that gets split. The
+ * named rows are also unlinked from the tier's LRU index (core/mem/kvnvmetier.cpp, lru_refresh), so
+ * a large set costs the victim search nothing; the cap's job is the build's room, not the search. */
+inline int64_t stage_piece_row_cap(int64_t plane_rows) {
+    if (plane_rows <= 0) return 0;
+    const int64_t tiny = plane_rows / 8;
+    const int64_t room = tiny < 4 * 4096 ? (tiny < 1 ? 1 : tiny) : 4 * 4096;   /* kStageTake = 4,096 */
+    return plane_rows > room ? plane_rows - room : 1;   /* never 0: a miniature plane still builds a piece */
+}
+
 }  /* namespace rad */

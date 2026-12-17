@@ -434,9 +434,14 @@ __device__ __forceinline__ float wave_sum(float v) { return r4d_wave_sum(v); }
 /* A barrier that orders LDS only. __syncthreads() fences at workgroup scope, which in
  * WGP mode on gfx12 waits for every outstanding global load: a load issued for the next pass of a
  * K loop cannot stay in flight across it, so a software-pipelined loop runs as serially as the
- * plain one. Where a barrier guards only LDS tiles, this one leaves global loads in flight. */
+ * plain one. Where a barrier guards only LDS tiles, this one leaves global loads in flight.
+ * The explicit s_wait_dscnt is the gfx12 drain the release fence is meant to lower to but
+ * misses across a loop back-edge; see lds_barrier() in r4d_common.h. */
 __device__ __forceinline__ void hc_lds_barrier() {
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+#ifndef R4D_EMU_HOST
+    asm volatile("s_wait_dscnt 0x0" ::: "memory");
+#endif
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }

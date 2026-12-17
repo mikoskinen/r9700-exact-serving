@@ -2443,7 +2443,10 @@ static const RadOpSchema kSchemas[] = {
  * arithmetic and the same schema as the op named in each string. */
 { "rmsnorm_rows", ARR(pRmsnorm), ARR(oRmsnorm),
   "rmsnorm, for rows a model declares in thousands (the head norms over head_dim)." },
-{ "rope_rows", ARR(pRope), ARR(oRope),
+{ "rope_rows", ARR(pRopeRows), ARR(oRopeRows),
+  "ds41_rope_rows under its row-form name: the same op, the same arithmetic and the same "
+  "schema." },
+{ "rope_row", ARR(pRope), ARR(oRope),
   "rope, for a model that wants the per-(token, pair) angles form at prefill row counts." },
 { "gemm_nt_q_short", ARR(pGemmQ), ARR(oGemmQ),
   "gemm_nt_q, for the short-prompt split rule's rows." },
@@ -3207,7 +3210,10 @@ SIMPLE("ref_sub_i32", "sub_i32", "elem", "a device int32 vector less a device sc
 /* The row-form names (see the schema table): each the base op's reference row. */
 SIMPLE("ref_rmsnorm_rows", "rmsnorm_rows", "norm", "rmsnorm under its row-form name", DT_FLOAT,
        ref_rmsnorm),
-SIMPLE("ref_rope_rows", "rope_rows", "attn", "rope under its row-form name", DT_FLOAT, ref_rope),
+SIMPLE("ref_rope_rows", "rope_rows", "attn", "rope_rows under its row-form name", DT_FLOAT,
+       ref_rope_rows),
+SIMPLE("ref_rope_row", "rope_row", "attn", "rope under its per-(token, pair) row-form name",
+       DT_FLOAT, ref_rope),
 ROWL_GQ("ref_gemm_nt_q_short", "gemm_nt_q_short", "gemm", "gemm_nt_q under its row-form name",
      "as ref_gemm_nt_q", ref_check_gemm_q, ref_gemm_nt_q_m2, ref_layout_gemm_q_m2,
      ref_relayout_gemm_q_m2, ref_unrelayout_gemm_q_m2),

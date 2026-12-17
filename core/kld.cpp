@@ -785,6 +785,48 @@ int Kld::report() {
     }
     rep["by_source"] = std::move(src);
 
+    /* The same statistics cut by the position a row scores. A corpus' first page and its long-range
+     * tail are different measurements -- a lossy attention leg costs more the longer the history it
+     * reads, and one mean over the whole document hides that -- while the text the documents are
+     * made of does not separate them. Edges are powers of two from 1,024 (a first page) to 1M; the
+     * last band has no upper edge, and a band with no position is left out of the report. */
+    static constexpr int64_t kBandEdge[] = { 1024, 2048, 4096, 8192, 16384, 32768, 65536,
+                                             131072, 262144, 1048576 };
+    constexpr size_t kNBand = sizeof(kBandEdge) / sizeof(kBandEdge[0]) + 1;
+    struct Band {
+        std::vector<float> kl;
+        int64_t top1 = 0;
+        double  nq = 0, np = 0;
+    };
+    std::vector<Band> band(kNBand);
+    for (const Doc& d : docs_) {
+        for (int64_t r = d.row0; r < d.row0 + d.rows(); ++r) {
+            const int64_t pos = d.score_from + (r - d.row0);
+            size_t b = 0;
+            while (b + 1 < kNBand && pos >= kBandEdge[b]) ++b;
+            band[b].kl.push_back(kl_[(size_t)r]);
+            band[b].top1 += top1_[(size_t)r];
+            band[b].nq   += nll_q_[(size_t)r];
+            band[b].np   += nll_p_[(size_t)r];
+        }
+    }
+    json by_pos = json::array();
+    for (size_t b = 0; b < kNBand; ++b) {
+        if (band[b].kl.empty()) continue;
+        const int64_t from = b ? kBandEdge[b - 1] : 0;
+        const int64_t to   = b + 1 < kNBand ? kBandEdge[b] : 0;   /* 0: no upper edge */
+        const Summary g = summarise(std::move(band[b].kl), band[b].top1, band[b].nq, band[b].np);
+        const std::string label =
+            to ? fmt("%lld-%lld", (long long)from, (long long)to) : fmt("%lld-up", (long long)from);
+        RAD_INFO("kld:   pos %-16s %6lld pos  mean %.5f  median %.6f  p99.9 %.4f  top-1 %.2f%%",
+                 label.c_str(), (long long)g.n, g.mean, g.median, g.p999, 100.0 * g.top1);
+        json e = summary_json(g);
+        e["from"] = from;
+        e["to"]   = to;
+        by_pos.push_back(std::move(e));
+    }
+    if (!by_pos.empty()) rep["by_position"] = std::move(by_pos);
+
     if (out_.empty()) return RAD_OK;
     {
         std::ofstream o(out_);

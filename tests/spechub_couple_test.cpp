@@ -27,6 +27,7 @@
 
 #include "rad_sample.h"
 #include "rad_spechub.h"
+#include "../plugin/spechub/spechub.h"   /* rad_mtp_couple_propose_row: the plugin's row, host and device */
 
 #include <algorithm>
 #include <cmath>
@@ -516,6 +517,179 @@ TEST(the_emitted_sequence_follows_the_target_over_coupled_steps) {
     std::fprintf(stderr, "  joint law of %d tokens over %d trials: chi2 %.1f, %d dof, p %.3f\n", L,
                  trials, chi, dof, tail);
     CHECK(tail > 1e-4);
+}
+
+/* ============================================ the Qwen line's coupled round (fn4 draft_sample)
+ *
+ * On Qwen 4 the drafter is the MTP head, whose proposal is its final reranked top eight: column 0
+ * an id the advance takes, the other columns the coarse head's candidates. A coupled round replaces
+ * column 0 with x ~ Q over those eight and stores the law for the verify; the head's own token
+ * stays when the row is greedy. This is `rad_mtp_couple_propose_row` (plugin/spechub/spechub.h),
+ * which is the host reference row and the device kernel's per-row body both -- compiled into this
+ * test from the same header, so what it pins is what the plugin runs.
+ *
+ * What a card comparison of draft_sample 0 and 1 rests on, and the reason for each check:
+ *   - mode 0 (draft_sample 0, or a temperature-0 / top_k-1 row at any value): column 0, the state
+ *     is status 0, Q empty. Nothing is coupled, so the tokens are today's exactly -- the control.
+ *   - mode 1 on the row's own card: status 1, x in the shortlist, column 0 rewritten to x, the
+ *     stored q[] a law that sums to 1 and the verify's bind accepts. A draw that names another card
+ *     (a stale row) is status -1 with column 0 kept: the plugin keeps the greedy proposal.
+ *   - the drawn token is distributed as Q, not as the head's argmax: the frequencies over many
+ *     coordinates match build_q's q[] (chi-square), so the round really samples the head's law. */
+namespace {
+
+/* One propose row over the head's shortlist `kIdx`, `kVal`: `draw` as the engine stages it on
+ * `row_card`. Returns column 0 after the row and the state the row wrote for that round. */
+struct ProposeOut {
+    int32_t           idx0;
+    RadMtpCoupleState s;
+};
+
+ProposeOut propose_row(const RadMtpCoupleDraw& draw, int32_t row_card, int round = 1,
+                       uint64_t base_override = 0, bool override_base = false) {
+    static const int32_t kIdx[8] = { 5, 9, 3, 17, 1, 12, 7, 20 };
+    static const float   kVal[8] = { -0.10f, -0.45f, -1.10f, -1.50f, -2.00f, -2.20f, -3.00f, -3.40f };
+    int32_t idx[8];
+    float   val[8];
+    for (int i = 0; i < 8; ++i) { idx[i] = kIdx[i]; val[i] = kVal[i]; }
+    RadMtpCoupleDraw d = draw;
+    if (override_base) d.base = base_override;
+    int32_t cardrow[1] = { row_card };
+    std::vector<uint32_t> st((size_t)RAD_MTP_COUPLE_MAX_ROUNDS * RAD_MTP_COUPLE_STATE_WORDS, 0);
+    RadMtpCoupleProposeCall c{};
+    c.idx     = idx;
+    c.val     = val;
+    c.card    = cardrow;
+    c.draw    = reinterpret_cast<const uint32_t*>(&d);
+    c.state   = st.data();
+    c.M       = 1;
+    c.vocab   = 32;
+    c.ld_idx  = 8;
+    c.ld_val  = 8;
+    c.ld_draw = (int64_t)RAD_MTP_COUPLE_DRAW_WORDS;
+    c.st_round = (int64_t)RAD_MTP_COUPLE_STATE_WORDS;
+    c.st_row   = (int64_t)RAD_MTP_COUPLE_STATE_WORDS;
+    c.round    = round;
+    rad_mtp_couple_propose_row(c, 0);
+    ProposeOut out{};
+    out.idx0 = idx[0];
+    out.s = *reinterpret_cast<const RadMtpCoupleState*>(
+        st.data() + (size_t)(round - 1) * RAD_MTP_COUPLE_STATE_WORDS);
+    return out;
+}
+
+RadMtpCoupleDraw sampled_draw(uint64_t base = 40) {
+    RadMtpCoupleDraw d{};
+    d.seed = 777;
+    d.base = base;
+    d.seq  = 101;
+    d.card = 5;
+    d.mode = 1;
+    return d;
+}
+
+}  /* namespace */
+
+TEST(the_mtp_round_keeps_a_greedy_rows_proposal_and_draws_on_a_sampled_one) {
+    /* draft_sample 0 (the engine stages mode 0 on every row) and a temperature-0 row at 1: the same
+     * draw the plan would carry, and column 0 is the head's own pick either way. */
+    RadMtpCoupleDraw greedy = sampled_draw();
+    greedy.mode = 0;
+    const ProposeOut g = propose_row(greedy, 5);
+    CHECK_EQ(g.idx0, 5);              /* kIdx[0]: the head's proposal, untouched */
+    CHECK_EQ(g.s.status, 0);
+    CHECK_EQ(g.s.x, 5);
+    CHECK_EQ(g.s.count, 0);
+    CHECK_EQ(g.s.q[0], 0.0);
+    /* A status-0 state is never coupled at the verify (rad_mtp_couple_state_valid refuses it), so
+     * a temperature-0 request emits exactly what draft_sample 0 emits. */
+    CHECK(!rad_mtp_couple_state_valid(g.s, 32));
+    CHECK(!rad_mtp_couple_binds(g.s, 101, 777, 0, 0, 5, 32));
+
+    /* draft_sample 1 at temperature 1: x ~ Q replaces the proposal. */
+    const ProposeOut s = propose_row(sampled_draw(), 5);
+    CHECK_EQ(s.s.status, 1);
+    CHECK(s.s.count > 0 && s.s.count <= 8);
+    CHECK_EQ(s.s.round, 1);
+    CHECK_EQ(s.idx0, s.s.x);          /* column 0 is what the advance takes */
+    bool in_shortlist = false;
+    double qsum = 0;
+    for (int i = 0; i < s.s.count; ++i) {
+        qsum += s.s.q[i];
+        in_shortlist |= s.s.ids[i] == s.s.x;
+        /* the eight are the head's own reranked top eight, ids as the head wrote them */
+        bool known = false;
+        for (int32_t k : { 5, 9, 3, 17, 1, 12, 7, 20 }) known |= k == s.s.ids[i];
+        CHECK(known);
+    }
+    CHECK(in_shortlist);
+    CHECK(std::fabs(qsum - 1.0) < 1e-12);
+    CHECK(rad_mtp_couple_state_valid(s.s, 32));
+    /* And the verify's own row check takes it at the row the round is verified at. The propose row
+     * leaves `pos` 0 (the device writes 0 too); the engine's bind fills the position after the
+     * commit, so the check here is at output length 0, the coordinate the host binds. */
+    CHECK_EQ(s.s.pos, (uint64_t)0);
+    CHECK(rad_mtp_couple_binds(s.s, 101, 777, 0, 0, s.s.x, 32));
+
+    /* A draw naming another card (a row the advance moved, a stale staging) keeps the greedy
+     * proposal: status -1, nothing to couple, column 0 unchanged. */
+    const ProposeOut stale = propose_row(sampled_draw(), 6);
+    CHECK_EQ(stale.s.status, -1);
+    CHECK_EQ(stale.idx0, 5);
+    CHECK_EQ(stale.s.count, 0);
+    CHECK(!rad_mtp_couple_state_valid(stale.s, 32));
+
+    /* Same draw, same x: the round is deterministic in (seed, base, round), so a rerun of a step
+     * cannot silently redraw. */
+    const ProposeOut again = propose_row(sampled_draw(), 5);
+    CHECK_EQ(again.s.x, s.s.x);
+    /* Another coordinate is another stream (the engine's base is the pre-commit output length, so
+     * consecutive steps never share one): same round, its own draw. */
+    const ProposeOut other = propose_row(sampled_draw(), 5, 1, 41, true);
+    CHECK_EQ(other.s.round, 1);
+    CHECK(rad_mtp_couple_state_valid(other.s, 32));
+    /* Round 2 has its own stream on the same base, and its own state row. */
+    const ProposeOut r2 = propose_row(sampled_draw(), 5, 2);
+    CHECK_EQ(r2.s.round, 2);
+    CHECK(rad_mtp_couple_state_valid(r2.s, 32));
+    CHECK_EQ(r2.idx0, r2.s.x);
+}
+
+/* THE ROUND SAMPLES THE HEAD'S LAW, NOT ITS ARGMAX. Over many draw coordinates the emitted x's
+ * frequencies follow the stored q[] (the head's FP64 softmax at q_temp, here the op's default 1.0),
+ * with the argmax (id 5) getting only its own share. A round that kept the argmax, or drew
+ * uniformly, fails the chi-square. */
+TEST(the_mtp_round_draws_x_from_the_heads_own_law) {
+    const int trials = 20000;
+    std::map<int32_t, int64_t> seen;
+    for (int k = 0; k < trials; ++k) {
+        const ProposeOut o = propose_row(sampled_draw(), 5, 1, (uint64_t)k + 1, true);
+        CHECK_EQ(o.s.status, 1);
+        ++seen[o.idx0];
+    }
+    /* Q from the same shortlist and the same FP64 formula build_q uses. */
+    RadMtpCoupleState q{};
+    {
+        const int32_t ids[8] = { 5, 9, 3, 17, 1, 12, 7, 20 };
+        const float   val[8] = { -0.10f, -0.45f, -1.10f, -1.50f, -2.00f, -2.20f, -3.00f, -3.40f };
+        CHECK(rad_mtp_couple_build_q(ids, val, 32, &q));
+    }
+    double chi = 0;
+    int dof = 0;
+    for (int i = 0; i < q.count; ++i) {
+        const auto it = seen.find(q.ids[i]);
+        const double got = it == seen.end() ? 0.0 : (double)it->second;
+        const double e = q.q[i] * trials;
+        chi += (got - e) * (got - e) / e;
+        ++dof;
+    }
+    const double tail = chi2_tail(chi, dof - 1);
+    std::fprintf(stderr, "  the head's Q over %d draws: chi2 %.1f, %d dof, p %.3f; argmax %lld\n",
+                 trials, chi, dof - 1, tail, (long long)seen[5]);
+    CHECK(tail > 1e-4);
+    CHECK_EQ((int64_t)seen.size(), (int64_t)q.count);   /* every Q token can come out */
+    /* The argmax is not what the round emits every time. */
+    CHECK((double)seen[5] < 0.95 * trials);
 }
 
 RAD_TEST_MAIN()

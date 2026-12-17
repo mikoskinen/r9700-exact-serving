@@ -1086,7 +1086,7 @@ extern "C" int r4d_fuse_rmsnorm_rope_roundtrip(const RadParam* p, int n_p, uint6
         return RAD_E_UNSUPPORTED;
     switch (step) {
     case 0: { Step s(out, "rmsnorm"); mirror_norm(s, p, n_p); return s.wire({ 0, 1, 2 }); }
-    case 1: { Step s(out, "rope_rows"); mirror_rope(s, p, n_p); return s.wire({ 2, 3, 4 }); }
+    case 1: { Step s(out, "ds41_rope_rows"); mirror_rope(s, p, n_p); return s.wire({ 2, 3, 4 }); }
     case 2: { Step s(out, "quant_roundtrip"); mirror_quant(s, p, n_p, n); return s.wire({ 2 }); }
     default: return RAD_E_NOTFOUND;
     }
@@ -1098,7 +1098,7 @@ extern "C" int r4d_fuse_rope_rows_roundtrip(const RadParam* p, int n_p, uint64_t
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n_head") * pi(p, n_p, "head_dim");
     if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
     switch (step) {
-    case 0: { Step s(out, "rope_rows"); mirror_rope(s, p, n_p); return s.wire({ 0, 1, 2 }); }
+    case 0: { Step s(out, "ds41_rope_rows"); mirror_rope(s, p, n_p); return s.wire({ 0, 1, 2 }); }
     case 1: { Step s(out, "quant_roundtrip"); mirror_quant(s, p, n_p, n); return s.wire({ 0 }); }
     default: return RAD_E_NOTFOUND;
     }

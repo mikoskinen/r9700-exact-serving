@@ -19,6 +19,7 @@
 #include "rad_abi.h"
 #include "../libref/ref_common.h"
 #include "../core/sample/host_ref.h"   /* the host chain, for the whitelist's op-for-op form */
+#include "kvstream/latch.h"            /* the resolve's latch words, as the engine reads them (audit #9) */
 #include "rad_sample.h"
 #include "rad_philox.h"
 #include "rad_runtime.h"   /* RAD_VGEOM_* */
@@ -2101,8 +2102,7 @@ TEST(op_vocabulary) {
         "rmsnorm", "rmsnorm_p", "rmsnorm_add", "hc_enter", "hc_read", "hc_write", "hc_project",
         "mtp_enter",
         "mhc_pre", "mhc_pre_partial", "mhc_pre_finish", "mhc_post", "mhc_contract",
-        "mhc_mix", "mhc_collapse", "swiglu_clamped", "router_sigmoid_topk", "router_scored_topk", "rope_rows", "quant_roundtrip", "softmax_pool", "attn_sparse_sink", "index_score", "index_candidates", "index_topk", "entry_store", "token_map", "stream_gate_add", "gemm_nt_ggml", "moe_gemm_ggml", "logits_gemm_ggml", "embed_lookup_ggml", "embed_lookup_planes", "dsa_pool", "dsa_query", "dsa_score", "mla_attn", "mla_project", "gemm_nt_f32",
-        "mhc_pre", "mhc_pre_partial", "mhc_pre_finish", "mhc_post", "mhc_contract", "swiglu_clamped", "router_sigmoid_topk", "dsa_pool", "dsa_query", "dsa_score", "mla_attn", "mla_project", "gemm_nt_f32",
+        "mhc_mix", "mhc_collapse", "swiglu_clamped", "router_sigmoid_topk", "router_scored_topk", "quant_roundtrip", "softmax_pool", "attn_sparse_sink", "index_score", "index_candidates", "index_topk", "entry_store", "token_map", "stream_gate_add", "gemm_nt_ggml", "moe_gemm_ggml", "moe_gemm_mxil", "logits_gemm_ggml", "embed_lookup_ggml", "embed_lookup_planes", "dsa_pool", "dsa_query", "dsa_score", "mla_attn", "mla_project", "gemm_nt_f32",
         "swiglu_step", "router_sigmoid_group_topk", "mla_attn_paged",
         "kda_update", "ssd_update",
         "layernorm", "add", "mul", "mul_weight", "silu_mul", "gelu_mul", "act_mul", "seg_mean",
@@ -2138,11 +2138,13 @@ TEST(op_vocabulary) {
         /* Runtime LoRA's two halves, issued by the core beside a trunk GEMM. */
         "lora_shrink", "lora_expand", "lora_expand_mm",
         "grid_embed_aa", "grid_embed_cpe",
-        "attn_paged", "attn_dense", "kv_store", "kv_store_streamed", "rope", "rope_table",
+        "attn_paged", "attn_dense", "kv_store", "kv_store_streamed", "kv_store_streamed_rows",
+        "window_store", "stage_send", "stage_recv", "rope", "rope_table",
         "attn_paged_sink",
         "qk_norm_rope", "qsa_block_key",
         /* libr4d's row-form names, served by the base op's row. */
-        "rmsnorm_rows", "rope_rows", "gemm_nt_q_short", "gemm_nt_q_gated_wide",
+        "rmsnorm_rows", "ds41_rope_rows", "rope_rows", "rope_row", "gemm_nt_q_short",
+        "gemm_nt_q_gated_wide",
         /* The rest of the QSA indexer and DFlash2's convolution: not fusions, so a model that
          * issues them has no other host path. */
         "qsa_score", "qsa_select", "qsa_tail_store", "qsa_work", "kv_resolve", "kv_resolve_rows",
@@ -10753,6 +10755,134 @@ TEST(kv_resolve_overflow_latches_instead_of_taking_a_slot_it_just_filled) {
     CHECK_EQ(f.ctl.iat(3), 1);             /* overflow, latched */
     CHECK_EQ(f.ctl.iat(4), 1);
     CHECK_EQ(f.ctl.iat(6), 5);
+    /* audit #9: the ENGINE reads that latch through the shared predicates (core/kvstream/latch.h),
+     * not off a hand-picked word, so this joins the kernel's write to the engine's read: the word
+     * the reference set is the word latch_overflow() reads, and it is not the strict latch. */
+    const int32_t* w = (const int32_t*)f.ctl.t.data;
+    CHECK_EQ(rad::kvstream::latch_overflow(w), 1);
+    CHECK_EQ(rad::kvstream::latch_strict(w), 0);
+}
+
+/* The two latch words and the rank-local rule the engine applies to them (audit #9). Each word is
+ * read on its own: ctl[3] is the resolve's overflow latch and ctl[13] the strict resolve's refusal,
+ * and a predicate that reacted to the other word would fail a step on the wrong cause. */
+TEST(kv_latch_words_and_the_follower_rule_are_the_ones_the_engine_reads) {
+    int32_t w[16];
+    auto shape = [&](int32_t w3, int32_t w13) {
+        std::memset(w, 0, sizeof w);
+        w[3] = w3;
+        w[13] = w13;
+    };
+    shape(0, 0);
+    CHECK_EQ(rad::kvstream::latch_overflow(w), 0);
+    CHECK_EQ(rad::kvstream::latch_strict(w), 0);
+    /* The case today's `if (cx[13] == 0) continue;` skipped: an overflow with no strict refusal. */
+    shape(1, 0);
+    CHECK_EQ(rad::kvstream::latch_overflow(w), 1);
+    CHECK_EQ(rad::kvstream::latch_strict(w), 0);
+    shape(0, 1);
+    CHECK_EQ(rad::kvstream::latch_overflow(w), 0);
+    CHECK_EQ(rad::kvstream::latch_strict(w), 1);
+    shape(1, 1);
+    CHECK_EQ(rad::kvstream::latch_overflow(w), 1);
+    CHECK_EQ(rad::kvstream::latch_strict(w), 1);
+    /* The words beside them (the claim counter, the bell header's refused block) are not latches. */
+    shape(0, 0);
+    w[13] = 1;
+    w[14] = 7;
+    w[15] = 9;
+    CHECK_EQ(rad::kvstream::latch_overflow(w), 0);
+    CHECK_EQ(rad::kvstream::latch_strict(w), 1);
+    /* A follower's latch fails the step by name; rank 0's latch in the same step is the documented
+     * recoverable path (fail_prefilling), so the second report must not kill the run. */
+    CHECK_EQ(rad::kvstream::follower_overflow_is_fatal(false), 1);
+    CHECK_EQ(rad::kvstream::follower_overflow_is_fatal(true), 0);
+}
+
+/* THE STEP WHOSE TAKE IS SKIPPED (review fix, 17.12.): a latch must not be cleared unread -- and the
+ * clear must come AFTER the copy that will be read.
+ *
+ * The engine's own per-step sequence, both sides of it: the resolve latches ctl[3] on the card
+ * (sticky -- no kernel clears it), Engine::stream_probe_issue copies the 16-word block to the host
+ * and then clears ctl[3] ON THE SAME STREAM, and Engine::stream_probe_take reads the copy after the
+ * step's end event -- but the take runs only for a step that produced a row (`so.n_rows > 0`), so a
+ * prefill chunk that finishes no prompt never reads its own copy. The clear is therefore enqueued
+ * only when that step's take will read it (latch_clear_after_copy, core/kvstream/latch.h): a
+ * skipped step leaves the word latched, the next copy carries it, and the first take that does run
+ * reports it -- the step fails by name there (rank 0's fail_prefilling, a follower's fatal check).
+ *
+ * THE ORDER IS ASSERTED TOO (test-quality review): the engine's sequence runs in the three
+ * placements the code can have, and each has its exact outcome:
+ *   - kAsEngine (copy, then the gated clear): the rowless chunk's latch reaches step 3's take (3)
+ *     and the card ends clean (0) -- the fix;
+ *   - kClearAlways (copy, then an unconditional clear): the latch is wiped at the chunk -- the
+ *     pre-fix gate, a swallowed overflow (no take ever reads one, -1);
+ *   - kClearFirst (the gated clear, then the copy): the copy carries the card's zero -- the order
+ *     the audit #9 change removed -- so the take reports nothing (-1) and the overflowed KV is
+ *     served silently. The placement's consequence is asserted, not only the gate's.
+ *
+ * WHAT THIS STILL CANNOT DO, said plainly: the engine itself cannot be instantiated on the host
+ * (Engine::start needs ranks, devices and a model), and its issue site is two enqueued operations
+ * with no host-callable helper for their order, so NO test in this binary fails if somebody swaps
+ * them in core/engine.cpp. The engine's placement is therefore CARD-VERIFIED ONLY (a card run with
+ * PROBE_POISON, the audit's own check), and this case -- like the device contract in
+ * device_test.cpp's kv_probe_clear_after_the_copy_keeps_the_copy_its_own_step -- must not be counted
+ * as proof of that site: it pins the rule the engine must implement, and the result of violating it. */
+TEST(a_latch_on_a_step_whose_take_is_skipped_fails_the_next_take_by_name) {
+    /* A run of five steps: decode, two prefill chunks (the first one overflows), the chunk that
+     * produces the prompt's row, a decode step. */
+    struct Step { bool rows; bool latches; };
+    const Step run[] = {
+        {true,  false},   /* 0 decode */
+        {false, true},    /* 1 a chunk that finishes no prompt and overflows */
+        {false, false},   /* 2 another chunk (the latch is still unread) */
+        {true,  false},   /* 3 the chunk that finishes the prompt: its take runs */
+        {true,  false},   /* 4 decode (the latch was consumed at 3) */
+    };
+    /* The three placements the issue site can have, all with this step's own gate where the gate
+     * exists: kAsEngine = copy, then (clear iff this step's take reads it) -- the engine's;
+     * kClearAlways = copy, then an unconditional clear -- the pre-fix gate (a swallowed latch);
+     * kClearFirst = the gate's clear, then the copy -- the ORDER the audit #9 change removed. */
+    enum Order { kAsEngine, kClearAlways, kClearFirst };
+    /* Returns the first step whose take read a latch, and leaves the card's word in *dev3. */
+    const auto run_steps = [&run](Order o, int32_t* dev3) {
+        int32_t dev[16] = {0};
+        int first = -1;
+        for (size_t i = 0; i < sizeof run / sizeof run[0]; ++i) {
+            if (run[i].latches) dev[3] = 1;                     /* the resolve (the card's latch) */
+            const bool clear = rad::kvstream::latch_clear_after_copy(run[i].rows);
+            if (o == kClearFirst && clear) dev[3] = 0;          /* the clear BEFORE the copy */
+            int32_t copy[16];
+            std::memcpy(copy, dev, sizeof copy);                /* the copy at issue */
+            if (o == kAsEngine && clear) dev[3] = 0;            /* the clear AFTER the copy */
+            if (o == kClearAlways) dev[3] = 0;                  /* the pre-fix unconditional clear */
+            if (run[i].rows && first < 0 && rad::kvstream::latch_overflow(copy))
+                first = (int)i;                                 /* the take's overflow arm */
+        }
+        *dev3 = dev[3];
+        return first;
+    };
+    int32_t dev3 = 0;
+    /* THE FIX: the latch set at a rowless step is read -- and its step failed by name -- at the
+     * first step whose take runs (3), not lost. */
+    CHECK_EQ(run_steps(kAsEngine, &dev3), 3);
+    /* CLEAR ONLY WHAT WAS READ: the clear did land, at that step's own issue, so the card is clean
+     * for the next resolve (a leak here would fail an innocent step later). */
+    CHECK_EQ(dev3, 0);
+    /* THE GATE'S CONTROL: the unconditional clear loses it -- the pre-fix behaviour (a swallowed
+     * overflow), so this case discriminates rather than merely exercising the new predicate. */
+    CHECK_EQ(run_steps(kClearAlways, &dev3), -1);
+    CHECK_EQ(dev3, 0);
+    /* THE ORDER'S CONTROL: clear-before-copy loses it even with the right gate -- the copy carries
+     * the card's zero, the take at step 3 reports nothing, and the overflowed KV is served silently.
+     * This is the consequence of the placement the audit #9 change fixed; the engine's own placement
+     * is card-verified (see the comment above the case). */
+    CHECK_EQ(run_steps(kClearFirst, &dev3), -1);
+    CHECK_EQ(dev3, 0);
+    /* A STEP WITH A TAKE NEVER HOLDS ITS CLEAR BACK: the ordinary decode path is unchanged (the
+     * word is cleared at the same issue it always was, and the take reads this step's own latch). */
+    CHECK_EQ(rad::kvstream::latch_clear_after_copy(true), 1);
+    CHECK_EQ(rad::kvstream::latch_clear_after_copy(false), 0);
 }
 
 /* A launch's claim count is derived from its own operands, never a constant: one claim is one
@@ -12065,10 +12195,17 @@ std::vector<Geo> geometries() {
         G("kv_store_streamed", "M", 3,
           a.i("M", R).i("head_dim", 8).i("n_head_kv", 2).i("block_size", 8)
            .s("kv_dtype", "fp8_e4m3")),
+        /* S6's row store: the same geometry, the layer's row plane in place of the mirror. */
+        G("kv_store_streamed_rows", "M", 3,
+          a.i("M", R).i("head_dim", 8).i("n_head_kv", 2).i("block_size", 8)
+           .s("kv_dtype", "fp8_e4m3")),
+        /* The fp8 window slot: 32 values a row, a slot a block (the description's slot rule). */
+        G("window_store", "M", 2,
+          a.i("M", R).i("n", 32).i("block_size", 2).s("format", "fp8_e4m3").s("dtype", "bf16")),
         G("rope", "M", 3, a.i("M", R).i("head_dim", 8).i("n_head", 2).i("n_head_kv", 1)
                           .d("theta", 1e4).d("scale", 1.0).s("mode", "neox")),
-        G("rope_rows", "M", 3, a.i("M", R).i("head_dim", 8).i("n_head", 2).i("n_head_kv", 1)
-                          .d("theta", 1e4).d("scale", 1.0).s("mode", "neox")),
+        G("rope_row", "M", 3, a.i("M", R).i("head_dim", 8).i("n_head", 2).i("n_head_kv", 1)
+                              .d("theta", 1e4).d("scale", 1.0).s("mode", "neox")),
         G("qk_norm_rope", "M", 3, a.i("M", R).i("head_dim", 8).i("n_head", 2).i("n_head_kv", 1)
                                   .d("theta", 1e4).d("eps", 1e-6)),
         G("rope_table", "M", 3, a.i("M", R).i("rot", 8).d("theta", 1e4).d("scale", 1.0)
@@ -12095,6 +12232,8 @@ std::vector<Geo> geometries() {
         G("gemm_nt_ggml", "M", 3, a.i("M", R).i("N", 5).i("K", 64).s("type", "q8_0").s("dtype", "bf16")),
         G("stream_gate_add", "M", 3, a.i("M", R).i("n", 8).i("hc", 4).d("eps", 1e-6).d("gate_eps", 1e-6)
                                      .s("dtype", "bf16")),
+        G("ds41_rope_rows", "M", 3, a.i("M", R).i("n_head", 2).i("head_dim", 12).i("rot", 8)
+                                    .i("off", 4).s("mode", "gptj").i("inverse", 0).s("dtype", "f32")),
         G("rope_rows", "M", 3, a.i("M", R).i("n_head", 2).i("head_dim", 12).i("rot", 8).i("off", 4)
                                .s("mode", "gptj").i("inverse", 0).s("dtype", "f32")),
         G("qsa_block_key", "M", 2, a.i("M", R).i("n", 32).i("ratio", 4).i("rotary_dim", 8)
@@ -12125,6 +12264,9 @@ std::vector<Geo> geometries() {
                               .s("a_order", "token").s("dtype", "f32")),
         G("moe_gemm_ggml", "M", 3, a.i("M", R).i("N", 16).i("K", 64).i("n_expert", 4).i("top_k", 2)
                                    .s("a_order", "token").s("type", "q8_0").s("dtype", "f32")),
+        /* libr4d's WIL: moe_gemm_ggml at type mxfp4 over the tile-interleaved weight form. */
+        G("moe_gemm_mxil", "M", 3, a.i("M", R).i("N", 16).i("K", 64).i("n_expert", 4).i("top_k", 2)
+                                   .s("a_order", "token").s("type", "mxfp4").s("dtype", "f32")),
         G("moe_gemm_q", "M", 3, a.i("M", R).i("N", 16).i("K", 128).i("n_expert", 4).i("top_k", 2)
                                 .i("group", 128).s("a_order", "token").s("dtype", "fp8a8")),
         G("moe_gemm_q", "M", 3, a.i("M", R).i("N", 16).i("K", 128).i("n_expert", 4).i("top_k", 2)
@@ -12161,6 +12303,8 @@ std::vector<Geo> geometries() {
                                                    .i("conv_width", 4).i("n_head_k", 1)
                                                    .i("n_head_v", 2)),
         G("gdn_gated_rmsnorm", "M", 3, a.i("M", R).i("channels", 8).d("eps", 1e-6).s("act", "silu")),
+        G("stage_send", "M", 2, a.i("M", R).i("ring", 1).i("parts", 1)),
+        G("stage_recv", "M", 2, a.i("M", R).i("ring", 1).i("parts", 1)),
         G("all_reduce", "numel", 16, a.i("world_size", 1).i("numel", R).s("dtype", "f32")
                                      .i("exact", 1)),
         G("all_gather", "numel", 16, a.i("world_size", 1).i("numel", R).s("dtype", "f32")),
@@ -12375,7 +12519,10 @@ bool undrawable(const char* op) {
            !std::strcmp(op, "sample_merge_topk") || !std::strcmp(op, "gather_rows2") ||
            !std::strcmp(op, "pixtral_merge") ||
            /* sample_logprobs rows (sorted pairs, positive sums): avx_check_hand.cpp builds them */
-           !std::strcmp(op, "lili_cand");
+           !std::strcmp(op, "lili_cand") ||
+           /* A crossing is the core's ring, not a drawable geometry (ref_shapes.cpp declines
+            * every description of both): their hand cases are the two-node pipeline tests. */
+           !std::strcmp(op, "stage_send") || !std::strcmp(op, "stage_recv");
 }
 
 uint32_t lcg(uint32_t* s) { *s = *s * 1664525u + 1013904223u; return *s >> 8; }

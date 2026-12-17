@@ -5860,6 +5860,8 @@ uint32_t* rad_kvx_busy_word(int device) { return rad::kvx_busy_word(device); }
 
 #else
 
+#include <atomic>
+
 #include "aql.h"
 
 namespace rad {
@@ -5868,8 +5870,19 @@ namespace aql {
 bool ride_reusable(void*) { return false; }
 /* ... and issues no wait kernel (tp8 loop W1). */
 WaitkCounts waitk_counts() { return WaitkCounts{}; }
-void waitk_set_for_test(int) {}
-int waitk_mode_now() { return 0; }
+/* The MODE is still answered the way the backend answers it -- the test value, else fn4 aql_waitk
+ * (Qwen loop round 64) -- so a switch's POST reads back the same on a host build (tests/pp_switch_test.cpp);
+ * nothing here waits, so the value only reports. */
+static std::atomic<int> g_waitk_test{-1};
+void waitk_set_for_test(int mode) {
+    g_waitk_test.store(mode < 0 ? -1 : mode >= 2 ? 2 : mode, std::memory_order_relaxed);
+}
+int waitk_mode_now() {
+    const int t = g_waitk_test.load(std::memory_order_relaxed);
+    if (t >= 0) return t;
+    const int sw = rad::fn4::aql_waitk();
+    return sw <= 0 ? 0 : sw >= 2 ? 2 : 1;
+}
 }  // namespace aql
 }  // namespace rad
 /* Qwen lane L2 lever KVX-T: no AQL backend, no busy word (the lists run ungated) */

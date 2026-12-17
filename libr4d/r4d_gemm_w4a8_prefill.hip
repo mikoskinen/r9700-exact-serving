@@ -147,10 +147,16 @@ __global__ __launch_bounds__(WM * WN * 32, 8) void r4d_gemm_w4a8_prefill_kernel(
     }
   };
   auto bar = [&]() {
-    // The release fence makes commit's LDS stores land before the signal. Unlike
-    // __syncthreads(), s_barrier_signal emits no s_wait_dscnt, so without the fence other
-    // waves would read the previous k block's LDS contents.
+    // The release fence is meant to make commit's LDS stores land before the signal, but the
+    // compiler's waitcnt pass drops the s_wait_dscnt it lowers to on some paths elsewhere in
+    // libr4d (see lds_barrier() in r4d_common.h, where the missing drain is confirmed), and
+    // s_barrier_signal emits none of its own, so without the explicit drain other waves could
+    // read the previous k block's LDS contents. Keep the drain here so this split barrier has
+    // the same shape (the audit of this TU was clean before the edit: this is a hardening cost).
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
+#ifndef R4D_EMU_HOST
+    asm volatile("s_wait_dscnt 0x0" ::: "memory");
+#endif
     __builtin_amdgcn_s_barrier_signal(-1);
     __builtin_amdgcn_s_barrier_wait(-1);
   };

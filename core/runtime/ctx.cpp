@@ -883,23 +883,32 @@ void Ctx::mark_credited(int layer, int bank) {
  * them in device order. A bank is skipped until its event says the copy completed: `step[b]` is
  * stamped at issue, and the staging would otherwise still hold the previous occupant's histogram.
  * A bank of a step still being issued is skipped too (see `before_step` in ctx.h).
+ *
+ * The OLDEST bank of a step in range is the only candidate, and while its copy is in flight this
+ * returns -1 rather than a newer bank that has already landed. The caller moves its after_step to
+ * the bank it takes, so an older bank passed over here is never visited again: its histogram would
+ * be lost with no counter moving (route_dropped counts only a bank recycled while still
+ * uncredited). Which of two banks lands first is not something this may assume: the route-ring
+ * drain test (tests/runtime_test.cpp) took a newer bank while an older one in range was still
+ * pending, and had then no way back to the older one -- found=2 of 3, 1 run in ~25 under a loaded
+ * host, with the missed bank's event complete a few microseconds later. "Drain, do not sample"
+ * (ctx.h): -1 means come back later, and the older bank is still there when it lands.
  */
 int Ctx::next_histogram(int layer, int after_step, int before_step, int8_t* landed) const {
     if (layer < 0 || (size_t)layer >= route_.size()) return -1;
     const RouteSlot& s = route_[(size_t)layer];
-    int best = -1;
+    int oldest = -1;
     for (int b = 0; b < kRouteBanks; ++b) {
         if (s.step[b] < 0 || s.step[b] <= after_step || s.step[b] >= before_step) continue;
-        if (best >= 0 && s.step[b] >= s.step[best]) continue;
-        int8_t ok = landed ? landed[b] : (int8_t)-1;
-        if (ok < 0) {
-            ok = (route_done_[b] && rad_event_query(route_done_[b]) == 1) ? 1 : 0;
-            if (landed) landed[b] = ok;
-        }
-        if (!ok) continue;
-        best = b;
+        if (oldest < 0 || s.step[b] < s.step[oldest]) oldest = b;
     }
-    return best;
+    if (oldest < 0) return -1;
+    int8_t ok = landed ? landed[oldest] : (int8_t)-1;
+    if (ok < 0) {
+        ok = (route_done_[oldest] && rad_event_query(route_done_[oldest]) == 1) ? 1 : 0;
+        if (landed) landed[oldest] = ok;
+    }
+    return ok ? oldest : -1;
 }
 
 const int32_t* Ctx::last_histogram(int layer, int bank) const {

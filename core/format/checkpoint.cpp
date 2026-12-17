@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cstdint>
 #include <fstream>
 #include <sstream>
 #include <map>
@@ -464,7 +465,10 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
         if (kv.is_array) {
             v = fmt("[%zu values]", kv.type == GGUF_STR ? kv.s.size()
                                   : !kv.i.empty()       ? kv.i.size() : kv.f.size());
-            if (kv.type != GGUF_STR && kv.i.size() <= 8 && !kv.i.empty()) {
+            /* Up to 1024 integers are spelled out in full: a plugin reads them at declare,
+             * and the whole array fits a metadata value comfortably. A longer one stays a
+             * count here and is readable as a tensor (open_gguf). */
+            if (kv.type != GGUF_STR && kv.i.size() <= 1024 && !kv.i.empty()) {
                 v.clear();
                 for (size_t j = 0; j < kv.i.size(); ++j)
                     v += fmt("%s%lld", j ? "," : "", (long long)kv.i[j]);
@@ -506,6 +510,38 @@ int Checkpoint::open_gguf(const std::string& path) {
             RAD_ERR("%s: '%s' has no readable extent", path.c_str(), t.name.c_str());
             return RAD_E_FORMAT;
         }
+        index_.emplace(s.name, tensors_.size());
+        tensors_.push_back(std::move(s));
+    }
+    /* Every integer metadata array is also a tensor under its own key (GGUF has no tensor of
+     * that name, so nothing is shadowed): I64 for 64-bit elements, I32 otherwise. The bytes
+     * are the array's values in row-major, native order, owned here because the mmap holds the
+     * wire widths (u8/u16/u32 widen). A reader that cannot take the metadata value (an array
+     * longer than 1024) reads this. */
+    for (const GgufKV& kv : gguf_.kv()) {
+        if (!kv.is_array || kv.i.empty() || index_.count(kv.key)) continue;
+        const bool wide = kv.type == GGUF_U64 || kv.type == GGUF_I64 ||
+                          std::any_of(kv.i.begin(), kv.i.end(), [](int64_t v) {
+                              return v < INT32_MIN || v > INT32_MAX;
+                          });
+        const int64_t width = wide ? 8 : 4;
+        gguf_arrays_.emplace_back((size_t)((int64_t)kv.i.size() * width));
+        std::vector<uint8_t>& bytes = gguf_arrays_.back();
+        for (size_t j = 0; j < kv.i.size(); ++j) {
+            if (wide) {
+                const int64_t v = kv.i[j];
+                std::memcpy(bytes.data() + j * 8, &v, 8);
+            } else {
+                const int32_t v = (int32_t)kv.i[j];
+                std::memcpy(bytes.data() + j * 4, &v, 4);
+            }
+        }
+        SrcTensor s;
+        s.name = kv.key;
+        s.rad_dtype = wide ? RAD_I64 : RAD_I32;
+        s.shape = { (int64_t)kv.i.size() };
+        s.data = bytes.data();
+        s.bytes = (int64_t)bytes.size();
         index_.emplace(s.name, tensors_.size());
         tensors_.push_back(std::move(s));
     }
@@ -1233,10 +1269,23 @@ void Checkpoint::detect_import() {
         if (qc("scale_fmt") == "ue8m0" && qc("expert_dtype") == "fp4" && fp8_br_ == 32 &&
             fp8_bc_ == 32)
             import_ = Import::Fp8Mx;
-        else
+        else {
+            /* BY NAME: the refusal says which field of the file is not the release form's, as the
+             * other branches do (`act-order`, `M2XFP4`, `W4A8_AWQ`), so a reader says why. */
+            std::string off;
+            auto note = [&](const char* k, const char* want) {
+                if (qc(k) == want) return;
+                off += (off.empty() ? "" : ", ") + std::string(k) + " '" + qc(k) + "' (not '" + want + "')";
+            };
+            note("scale_fmt", "ue8m0");
+            note("expert_dtype", "fp4");
+            if (fp8_br_ != 32 || fp8_bc_ != 32)
+                off += (off.empty() ? "" : ", ") + std::string("weight_block_size ") +
+                       std::to_string(fp8_br_) + "x" + std::to_string(fp8_bc_) + " (not 32x32)";
             import_why_ = "fp8 here is neither ue8m0 block scales in 32x32 blocks with packed "
                           "FP4 experts, which is the DeepSeek-V4 release form, nor a stock FP8 "
-                          "checkpoint";
+                          "checkpoint: " + off;
+        }
     } else if (qm == "auto-round") {
         /* AutoRound's GPTQ-compatible export; its own `auto_round` packing is not read. */
         const std::string pf = qc("packing_format");
@@ -2570,19 +2619,20 @@ static int resolve_derived(Checkpoint& ck, const std::vector<const RadNameMap*>&
     out->rank = (uint32_t)rank;
     for (size_t i = 0; i < rank; ++i) out->shape[i] = a->shape[i];
     if (m.mode == RAD_MAP_MUL) {
-        /* A gain shipped as two equal factors: one elementwise product, flattened to the
-         * logical vector every model declares it as. */
+        /* A gain shipped as two equal factors: one elementwise product in the factors' own
+         * shape. The product is the same matrix the model declares (an Engram q_weight or
+         * k_weight), so it keeps the rank and extents; both factors are named as pieces, since
+         * a reader of the weight reads both. */
         if (a->shape.size() != u->shape.size() || a->shape != u->shape)
             return refuse(RAD_E_SHAPE, "'" + a->name + "' and '" + u->name +
-                                       "' are not the same shape to multiply");
+                                       "' are not one shape, so their elementwise product is not "
+                                       "defined");
         int64_t n = 1;
         for (int64_t x : a->shape) n *= x;
         std::vector<float> b((size_t)n);
         if (piece_f32(*a, 0, n, src.data()) < 0 || piece_f32(*u, 0, n, b.data()) < 0)
             return refuse(RAD_E_FORMAT, "a gain factor of '" + out->name + "' cannot be read as f32");
         for (int64_t i = 0; i < n; ++i) src[(size_t)i] *= b[(size_t)i];
-        out->rank = 1;
-        out->shape[0] = n;
         out->derived = std::move(src);
         out->why = "it is the product of '" + a->name + "' and '" + u->name +
                    "', at convert -- a recipe rule stores it";
@@ -2654,7 +2704,8 @@ static int resolve_derived(Checkpoint& ck, const std::vector<const RadNameMap*>&
         out->why = "it is '" + a->name + "' transposed, at convert -- a recipe rule stores it";
     }
     out->pieces.assign(1, a);
-    out->scales.assign(1, nullptr);
+    if (mul) out->pieces.push_back(u);   /* a product reads both factors */
+    out->scales.assign(out->pieces.size(), nullptr);
     out->concat_dim = 0;
     rad_enc_view(out->rank, out->shape, &out->rows, &out->cols);
     out->trivial = false;
@@ -3103,7 +3154,7 @@ namespace {
  * ggml block types decodable to f32. Their geometry lives in core/text; decoding lives here, where
  * weights are read. Q4_K and Q6_K are the K-quants this HYV3 GGUF adapter needs. */
 enum { GGML_F32 = 0, GGML_F16 = 1, GGML_Q4_0 = 2, GGML_Q4_1 = 3, GGML_Q5_0 = 6, GGML_Q5_1 = 7,
-       GGML_Q8_0 = 8, GGML_Q4_K = 12, GGML_Q6_K = 14, GGML_BF16 = 30 };
+       GGML_Q8_0 = 8, GGML_Q4_K = 12, GGML_Q6_K = 14, GGML_BF16 = 30, GGML_MXFP4 = 39 };
 
 int ggml_rows_f32(uint32_t type, const uint8_t* p, int64_t n, float* dst) {
     auto half = [&](const uint8_t* q) { uint16_t h; std::memcpy(&h, q, 2); return rad_f16_to_f32(h); };
@@ -3177,6 +3228,19 @@ int ggml_rows_f32(uint32_t type, const uint8_t* p, int64_t n, float* dst) {
                         const int code = (v % 64) < 32 ? q & 15 : q >> 4;
                         dst[b * 256 + v] = ds * (float)code - ms;
                     }
+                }
+            }
+            return RAD_OK;
+        case GGML_MXFP4:
+            /* block_mxfp4: e8m0 @0, qs[16] @1. Element k < 16 is qs[k]'s low nibble, k >= 16
+             * qs[k - 16]'s high; the value is kvalues_mxfp4[q] * 2^(e - 127). */
+            for (int64_t b = 0; b < n / 32; ++b, p += 17) {
+                static const float kE2m1[16] = { 0, .5f, 1, 1.5f, 2, 3, 4, 6,
+                                                 0, -.5f, -1, -1.5f, -2, -3, -4, -6 };
+                const float d = std::ldexp(1.0f, (int)p[0] - 127);
+                for (int k = 0; k < 16; ++k) {
+                    dst[b * 32 + k]      = kE2m1[p[1 + k] & 15] * d;
+                    dst[b * 32 + k + 16] = kE2m1[p[1 + k] >> 4] * d;
                 }
             }
             return RAD_OK;

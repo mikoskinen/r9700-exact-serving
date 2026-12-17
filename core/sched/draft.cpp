@@ -48,6 +48,23 @@ int DraftController::configure(const Params& p) {
                 p.max_depth, RAD_SCHED_MAX_SPEC, RAD_SCHED_MAX_SPEC);
         return RAD_E_INVAL;
     }
+    if (p.ctx_b1 < 0 || p.ctx_b2 < 0 || (p.ctx_b2 > 0 && p.ctx_b2 <= p.ctx_b1)) {
+        RAD_ERR("draft context borders %d / %d are not an increasing pair of token counts (0 / 0 is "
+                "off)", p.ctx_b1, p.ctx_b2);
+        return RAD_E_INVAL;
+    }
+    for (int x = 0; x < kCtxClasses; ++x) {
+        if (p.ctx_depth[x] < 0 || p.ctx_depth[x] > p.max_depth) {
+            RAD_ERR("draft context depth %d of bucket %d is outside 0..%d", p.ctx_depth[x], x,
+                    p.max_depth);
+            return RAD_E_INVAL;
+        }
+        if (p.ctx_depth[x] > 0 && p.ctx_b1 <= 0) {
+            RAD_ERR("draft context depth %d of bucket %d needs the context borders "
+                    "(--draft-ctx-borders)", p.ctx_depth[x], x);
+            return RAD_E_INVAL;
+        }
+    }
     p_ = p;
     tot_drafted_ = tot_accepted_ = 0;
     for (int j = 0; j < RAD_SCHED_MAX_SPEC; ++j) { reach_[j] = 0; hit_[j] = 0; }
@@ -62,9 +79,12 @@ int DraftController::configure(const Params& p) {
     for (int j = 0; j < RAD_SCHED_MAX_SPEC; ++j) prior_[j] = 0.0f;
     for (int d = 0; d <= RAD_SCHED_MAX_SPEC; ++d) {
         by_depth_[d] = 0;
-        for (int c = 0; c < kCostClasses; ++c) { cost_ms_[d][c] = 0.0; cost_n_[d][c] = 0; cost_at_[d][c] = 0; }
+        for (int c = 0; c < kCostClasses; ++c)
+            for (int x = 0; x < kCtxClasses; ++x) { cost_ms_[d][c][x] = 0.0; cost_n_[d][c][x] = 0; cost_at_[d][c][x] = 0; }
     }
     steps_seen_ = 0;
+    step_ctx_ = 0;
+    n_ctx_cycles_ = 0;
     depth0_ = p.depth0;
     forced_ = p.depth0 && p.depth0_forced;
     occ_only_ = p.depth0 && p.depth0_occ && !forced_;
@@ -111,6 +131,11 @@ int DraftController::configure(const Params& p) {
         RAD_INFO("draft probe back-off: each probe that leaves depth 0 in place doubles the interval to "
                  "the next, up to %d cycles; a move between 0 and drafting starts it over",
                  (int)std::min<int64_t>((int64_t)probe_every_ << backoff_max_, 4096));
+    if (ctx_on())
+        RAD_INFO("draft context classes (lever DDC): steps under %d tokens, %d .. %d, and %d and up; %s",
+                 p_.ctx_b1, p_.ctx_b1, p_.ctx_b2 > p_.ctx_b1 ? p_.ctx_b2 - 1 : p_.ctx_b1, p_.ctx_b2,
+                 adapt_ ? "the depth's price is kept per bucket"
+                        : "the fixed window's depth is held per bucket's calibration");
     return RAD_OK;
 }
 
@@ -141,10 +166,14 @@ int DraftController::cost_class(int n_rows) {
     return c;
 }
 
-void DraftController::step_time(int depth, int n_rows, double ms, double tokens, int lend) {
+void DraftController::step_time(int depth, int n_rows, double ms, double tokens, int lend, int ctx) {
     if (!adapt_ || depth < (depth0_ ? 0 : 1) || depth > p_.max_depth || n_rows < 1 ||
         !(ms > 0.0) || !std::isfinite(ms))
         return;
+    int x = ctx >= 0 ? ctx : step_ctx_;              /* lever DDC: the step's context bucket */
+    if (!ctx_on()) x = 0;                            /* off: one key, whatever bucket was named */
+    if (x < 0) x = 0;
+    if (x >= kCtxClasses) x = kCtxClasses - 1;
     ++steps_seen_;                    /* DCA: the age of a cost key is counted in these steps */
     lent_seen_ = lend == kLendLent;   /* lever Z0-H: the lend's state at the last step */
     /* A plain step still warming up (kPlainWarm) is no sample. */
@@ -157,14 +186,15 @@ void DraftController::step_time(int depth, int n_rows, double ms, double tokens,
     if (depth == 0) plain_at_[c] = cycles_;
     if (lend == kLendLent) {
         /* A plain step while lent: its own mean, and its ratio to the unlent plain step as last
-         * measured (that mean does not move while lent: no unlent plain step runs). */
+         * measured (that mean does not move while lent: no unlent plain step runs). The ratio and
+         * the lent mean stay per row class: they price a fraction of the step, not its window. */
         double t = ms;
         if (lent_n_[c] >= kCostClipAfter && t > kCostOutlier * lent_ms_[c]) t = kCostOutlier * lent_ms_[c];
         const double w = settle_weight(kCostHalfLife, lent_n_[c]);
         lent_ms_[c] = lent_n_[c] ? lent_ms_[c] + w * (t - lent_ms_[c]) : t;
         ++lent_n_[c];
-        if (cost_n_[0][c] > 0 && cost_ms_[0][c] > 0.0) {
-            const double r = std::fmin(std::fmax(t / cost_ms_[0][c], kLentRatioMin), kLentRatioMax);
+        if (cost_n_[0][c][x] > 0 && cost_ms_[0][c][x] > 0.0) {
+            const double r = std::fmin(std::fmax(t / cost_ms_[0][c][x], kLentRatioMin), kLentRatioMax);
             const double wr = settle_weight(kCostHalfLife, lent_rn_[c]);
             lent_ratio_[c] = lent_rn_[c] ? lent_ratio_[c] + wr * (r - lent_ratio_[c]) : r;
             ++lent_rn_[c];
@@ -180,14 +210,14 @@ void DraftController::step_time(int depth, int n_rows, double ms, double tokens,
         ++dn_[c];
     }
     /* DCA: a key sampled again after it went stale starts over -- its old mean is the other conditions'. */
-    if (cost_stale(depth, c)) cost_n_[depth][c] = 0;
-    double&  m = cost_ms_[depth][c];
-    int64_t& n = cost_n_[depth][c];
+    if (cost_stale(depth, c, x)) cost_n_[depth][c][x] = 0;
+    double&  m = cost_ms_[depth][c][x];
+    int64_t& n = cost_n_[depth][c][x];
     if (n >= kCostClipAfter && ms > kCostOutlier * m) ms = kCostOutlier * m;
     const double w = settle_weight(kCostHalfLife, n);
     m = n ? m + w * (ms - m) : ms;
     ++n;
-    cost_at_[depth][c] = steps_seen_;
+    cost_at_[depth][c][x] = steps_seen_;
 }
 
 double DraftController::borrowed_ratio(int c) const {
@@ -200,15 +230,19 @@ double DraftController::borrowed_ratio(int c) const {
     return 0.0;
 }
 
-double DraftController::plain_ms(int n_rows, bool* borrowed) const {
+double DraftController::plain_ms(int n_rows, bool* borrowed, int ctx) const {
     if (borrowed) *borrowed = false;
+    int x = ctx >= 0 ? ctx : step_ctx_;
+    if (!ctx_on()) x = 0;
+    if (x < 0) x = 0;
+    if (x >= kCtxClasses) x = kCtxClasses - 1;
     const int c = n_rows >= 1 ? cost_class(n_rows) : 0;
-    const double base = cost_ms_[0][c];
+    const double base = cost_ms_[0][c][x];
     if (lend_hold() <= 0) return base;
-    if (lent_n_[c] > 0 && cost_n_[0][c] <= 0) return lent_ms_[c];
+    if (lent_n_[c] > 0 && cost_n_[0][c][x] <= 0) return lent_ms_[c];
     if (lent_rn_[c] > 0) return base * lent_ratio_[c];
     /* No ratio of its own: the unlent plain step, or under the borrow a neighbour's ratio on it. */
-    if (borrow_ && cost_n_[0][c] > 0) {
+    if (borrow_ && cost_n_[0][c][x] > 0) {
         const double r = borrowed_ratio(c);
         if (r > 0.0) {
             if (borrowed) *borrowed = true;
@@ -218,43 +252,59 @@ double DraftController::plain_ms(int n_rows, bool* borrowed) const {
     return base;
 }
 
-int64_t DraftController::cost_samples(int depth, int n_rows) const {
+int64_t DraftController::cost_samples(int depth, int n_rows, int ctx) const {
     if (depth < 0 || depth > RAD_SCHED_MAX_SPEC || n_rows < 1) return 0;
-    return cost_n_[depth][cost_class(n_rows)];
+    int x = ctx >= 0 ? ctx : step_ctx_;
+    if (!ctx_on()) x = 0;
+    if (x < 0) x = 0;
+    if (x >= kCtxClasses) x = kCtxClasses - 1;
+    return cost_n_[depth][cost_class(n_rows)][x];
 }
 
-double DraftController::step_cost(int depth, int n_rows) const {
+double DraftController::step_cost(int depth, int n_rows, int ctx) const {
     /* Depth 0 has a key of its own, and like an unmeasured depth borrows the nearest measured
      * window scaled by the prior's shape. plan_step never chooses 0 on a borrowed price: a plain
      * step costs much less than the prior's 1 / 1.06 of a one-draft step wherever verify rows
      * read experts, so it is measured first (a plain probe). */
     if (depth < 0 || depth > RAD_SCHED_MAX_SPEC) return 0.0;
+    int x = ctx >= 0 ? ctx : step_ctx_;
+    if (!ctx_on()) x = 0;
+    if (x < 0) x = 0;
+    if (x >= kCtxClasses) x = kCtxClasses - 1;
     const int c = n_rows >= 1 ? cost_class(n_rows) : 0;
-    if (cost_n_[depth][c] > 0 && !cost_stale(depth, c)) return cost_ms_[depth][c];
+    if (cost_n_[depth][c][x] > 0 && !cost_stale(depth, c, x)) return cost_ms_[depth][c][x];
     if (cost_age_ > 0 && depth > 0) {
         /* DCA: a stale or unmeasured drafting depth takes the nearest FRESH drafting key of this class (shallower
          * on a tie) by the prior's ratio; with none fresh here, its own mean if it has one, else the rule below. */
         int best = -1;
         for (int d = 1; d <= p_.max_depth; ++d) {
-            if (cost_n_[d][c] <= 0 || cost_stale(d, c)) continue;
+            if (cost_n_[d][c][x] <= 0 || cost_stale(d, c, x)) continue;
             if (best < 0 || std::abs(d - depth) < std::abs(best - depth)) best = d;
         }
-        if (best > 0) return cost_ms_[best][c] * cost_prior(depth) / cost_prior(best);
-        if (cost_n_[depth][c] > 0) return cost_ms_[depth][c];
+        if (best > 0) return cost_ms_[best][c][x] * cost_prior(depth) / cost_prior(best);
+        if (cost_n_[depth][c][x] > 0) return cost_ms_[depth][c][x];
     }
-    /* Nearest measured key: this class first (nearest depth, shallower on a tie), then the
-     * nearest class. Only its ratio to the prior is borrowed, so D's comparison across depths in
-     * one class follows the prior's shape until those depths are measured. */
-    for (int dc = 0; dc < kCostClasses; ++dc) {
+    /* Nearest measured key: the step's own context bucket first, another bucket's only when its
+     * own has none (nearest bucket, the lower one on a tie, as the row classes below); within a
+     * bucket this class first (nearest depth, shallower on a tie), then the nearest row class. Only
+     * its ratio to the prior is borrowed, so D's comparison across depths in one class follows the
+     * prior's shape until those depths are measured. */
+    for (int dx = 0; dx < kCtxClasses; ++dx) {
         for (int sgn = 0; sgn < 2; ++sgn) {
-            const int k = sgn ? c + dc : c - dc;
-            if (k < 0 || k >= kCostClasses || (dc == 0 && sgn)) continue;
-            int best = -1;
-            for (int d = 1; d <= p_.max_depth; ++d) {
-                if (cost_n_[d][k] <= 0) continue;
-                if (best < 0 || std::abs(d - depth) < std::abs(best - depth)) best = d;
+            const int kx = sgn ? x + dx : x - dx;
+            if (kx < 0 || kx >= kCtxClasses || (dx == 0 && sgn)) continue;
+            for (int dc = 0; dc < kCostClasses; ++dc) {
+                for (int sc = 0; sc < 2; ++sc) {
+                    const int k = sc ? c + dc : c - dc;
+                    if (k < 0 || k >= kCostClasses || (dc == 0 && sc)) continue;
+                    int best = -1;
+                    for (int d = 1; d <= p_.max_depth; ++d) {
+                        if (cost_n_[d][k][kx] <= 0) continue;
+                        if (best < 0 || std::abs(d - depth) < std::abs(best - depth)) best = d;
+                    }
+                    if (best > 0) return cost_ms_[best][k][kx] * cost_prior(depth) / cost_prior(best);
+                }
             }
-            if (best > 0) return cost_ms_[best][k] * cost_prior(depth) / cost_prior(best);
         }
     }
     return cost_prior(depth);
@@ -355,7 +405,8 @@ int DraftController::adapt_observe(DraftAdapt& s, int drafted, int accepted) con
 }
 
 /* ------------------------------------------------------------------ the step */
-int DraftController::plan_step(DraftAdapt* const* seq, int n_seq, int n_rows) {
+int DraftController::plan_step(DraftAdapt* const* seq, int n_seq, int n_rows, int64_t ctx_tokens) {
+    step_ctx_ = ctx_class_of(ctx_tokens);   /* lever DDC: the step's bucket, for its prices */
     if (!adapt_ || n_seq <= 0) return step_d_;
     if (n_rows < n_seq) n_rows = n_seq;
     const int M = p_.max_depth;
@@ -498,6 +549,7 @@ void DraftController::plan_zero(const double* tok, double plain, int n_rows) {
         return;
     }
     const int c  = cost_class(n_rows);
+    const int x  = step_ctx_;   /* lever DDC: the plain step's key in the step's context bucket */
     const int dd = step_w_ > 0 ? step_w_ : kMinDepth;
 
     /* A probe runs its cycles out first, and the decision below reads what it measured. */
@@ -514,7 +566,7 @@ void DraftController::plan_zero(const double* tok, double plain, int n_rows) {
     /* The hold counts every cycle, probes included, and starts spent: the first measured plain
      * step decides at once, as the first drafting step takes the best depth outright. Under the
      * lend the plain step is the lent one where measured (plain_ms). */
-    const bool measured = cost_n_[0][c] > 0 || (lend_hold() > 0 && lent_n_[c] > 0);
+    const bool measured = cost_n_[0][c][x] > 0 || (lend_hold() > 0 && lent_n_[c] > 0);
     bool moved = false;
     if (forced_) {
         /* Depth 0 forced (draft_depth0 2): to 0 at once and held there; only the probes below draft. */
@@ -577,7 +629,7 @@ void DraftController::plan_zero(const double* tok, double plain, int n_rows) {
      * cycles: a probe whose steps all carried a prefill chunk measured nothing, and must not be
      * followed by another at once. */
     const bool stale = !measured || cycles_ - plain_at_[c] > (int64_t)kPlainStale * probe_every_;
-    if (stale && cost_n_[dd][c] >= kCostClipAfter && cycles_ - plain_probe_at_ >= probe_every_) {
+    if (stale && cost_n_[dd][c][x] >= kCostClipAfter && cycles_ - plain_probe_at_ >= probe_every_) {
         plain_probe_at_ = cycles_;
         probe_d_ = 0;
         probe_left_ = 1 + kPlainWarm + (measured ? 1 : 3);

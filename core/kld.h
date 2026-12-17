@@ -8,7 +8,9 @@
  *
  * Reported: the distribution of per-position KL(P_ref || Q_candidate) (mean, median, 99th, 99.9th,
  * 99.99th percentile, max), top-1 agreement, and both models' perplexity on the corpus's next
- * tokens. The tail matters: a small mean KL can hide confidently wrong positions.
+ * tokens. The tail matters: a small mean KL can hide confidently wrong positions. It is reported
+ * per source and per band of the position a row scores (`by_position`), since a lossy attention leg
+ * costs more the longer the history it reads and one mean over a long document hides that.
  *
  * The whole vocabulary by default, not a top-k: a truncated KL is a lower bound, loosest for flat
  * distributions, which are the high-KL tail. `--kld-top N` records the sparse form instead, for a

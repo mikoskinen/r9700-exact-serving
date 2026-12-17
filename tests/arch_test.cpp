@@ -1968,6 +1968,177 @@ RadModelMeta qwen4exp_meta() {
 }
 }  /* namespace */
 
+/* ------------------------- fn4 BI's tracer: the request rule (RADIANCE_FN4_BITRACE) -------------------------
+ *
+ * Digest 17.12. item 1 (Qwen 4's short-prompt batch divergence): the census is one card run of a prompt ALONE and the
+ * same prompt 2 / 4 / 8 times in a batch, compared row by row. Its whole value rests on the tracer following each of
+ * those requests as its own request, whatever the step's other sequences are, and on the run SAYING SO when a request
+ * is too wide or off-window to be traced -- otherwise an empty trace reads as an identical one. bt_plan is the rule
+ * bt_flush writes from (the plugin calls it for every step), so what it decides here is what a card run carries. */
+namespace {
+/* One step as bt_flush hands it to bt_plan: sequence i runs on slot slots[i] at context ctx[i] with lens[i] query rows
+ * from position pos0[i]; the rows of the sequences in order, cu ascending (the core's layout, decode sequences first
+ * when `decode` counts them). */
+struct BtrStep {
+    std::vector<int32_t> cu, sid, pos, ql, cl;
+    int64_t T = 0, S = 0, seqdec = 0;
+    BtrStep(std::vector<int32_t> slots, std::vector<int32_t> ctx, std::vector<int32_t> pos0, std::vector<int32_t> lens)
+        : sid(std::move(slots)), ql(std::move(lens)), cl(std::move(ctx)), S((int64_t)sid.size()) {
+        cu.push_back(0);
+        for (int64_t s = 0; s < S; ++s) {
+            for (int32_t k = 0; k < ql[(size_t)s]; ++k) pos.push_back(pos0[(size_t)s] + k);
+            cu.push_back((int32_t)pos.size());
+        }
+        T = (int64_t)pos.size();
+    }
+    void plan(qwen4exp_fp8::BiTr& t, qwen4exp_fp8::BiTrPlan& p) {
+        qwen4exp_fp8::bt_plan(t, T, S, seqdec, cu.data(), sid, pos.data(), ql.data(), cl.data(), p);
+    }
+};
+BtrStep btr_repeat(int n, int32_t slot0, int32_t ctx, int32_t len) {
+    std::vector<int32_t> slots, ctxs, pos0, lens;
+    for (int i = 0; i < n; ++i) {
+        slots.push_back(slot0 + i);
+        ctxs.push_back(ctx);
+        pos0.push_back(ctx);
+        lens.push_back(len);
+    }
+    return BtrStep(std::move(slots), std::move(ctxs), std::move(pos0), std::move(lens));
+}
+}  /* namespace */
+
+TEST(qwen4exp_bitrace_plan_traces_one_request_alone_and_the_same_one_2_4_8_times_alike) {
+    /* the item's cells: c1 / c2 / c4 / c8 of a short prompt, each request its own serial and every row traced */
+    for (int n : {1, 2, 4, 8}) {
+        qwen4exp_fp8::BiTr t{};
+        BtrStep st = btr_repeat(n, /*slot0*/ 5, /*ctx*/ 0, /*len*/ 40);
+        qwen4exp_fp8::BiTrPlan p;
+        st.plan(t, p);
+        CHECK(p.notes.empty());
+        REQUIRE_EQ((int)p.fol.size(), n);
+        REQUIRE_EQ((int)p.sel.size(), 40 * n);
+        REQUIRE_EQ((int)p.selq.size(), 40 * n);
+        for (int i = 0; i < n; ++i) {
+            CHECK_EQ((int)p.fol[(size_t)i], 1);
+            CHECK_EQ(st.sid[(size_t)i], i + 1);           /* serials 1..n, one a request, in slot order */
+            for (int k = 0; k < 40; ++k) {                /* every row of every sequence, in its own sequence */
+                const int row = i * 40 + k;
+                CHECK_EQ(p.sel[(size_t)row], row);
+                CHECK_EQ(p.selq[(size_t)row], i);
+                CHECK_EQ(st.pos[(size_t)row], k);
+            }
+        }
+    }
+}
+
+TEST(qwen4exp_bitrace_plan_keeps_a_serial_across_steps_and_gives_a_reused_slot_a_new_one) {
+    qwen4exp_fp8::BiTr t{};
+    qwen4exp_fp8::BiTrPlan p;
+    BtrStep prefill = btr_repeat(1, 5, 0, 40);          /* the request's prefill: context 0, first row at 0 */
+    prefill.plan(t, p);
+    CHECK_EQ(prefill.sid[0], 1);
+    CHECK_EQ((int)p.sel.size(), 40);
+    BtrStep decode({5}, {40}, {40}, {1});                   /* its decode at position 40: the same request */
+    decode.plan(t, p);
+    CHECK_EQ(decode.sid[0], 1);
+    CHECK_EQ((int)p.fol[0], 1);
+    CHECK_EQ((int)p.sel.size(), 1);
+    CHECK(p.notes.empty());
+    BtrStep next = btr_repeat(1, 5, 0, 30);              /* the slot reused by a new request: a new serial */
+    next.plan(t, p);
+    CHECK_EQ(next.sid[0], 2);
+    CHECK_EQ((int)p.sel.size(), 30);
+}
+
+TEST(qwen4exp_bitrace_plan_says_why_a_request_is_not_traced) {
+    qwen4exp_fp8::BiTr t{};
+    qwen4exp_fp8::BiTrPlan p;
+    /* a query wider than PLEN (128) is a long prefill, refused whole -- and said, not silently absent */
+    BtrStep wide = btr_repeat(1, 5, 0, 200);
+    wide.plan(t, p);
+    CHECK_EQ((int)p.fol[0], 0);
+    CHECK(p.sel.empty());
+    REQUIRE_EQ((int)p.notes.size(), 1);
+    CHECK_EQ(p.notes[0].why, 2);
+    CHECK_EQ((int)p.notes[0].ctx, 0);
+    CHECK_EQ((int)p.notes[0].ql, 200);
+    /* a request first seen mid-stream (its first row is not where its context puts it) is not a probe */
+    qwen4exp_fp8::BiTr t2{};
+    BtrStep mid({5}, {100}, {100}, {1});
+    mid.plan(t2, p);
+    CHECK_EQ((int)p.fol[0], 0);
+    REQUIRE_EQ((int)p.notes.size(), 1);
+    CHECK_EQ(p.notes[0].why, 1);
+    CHECK_EQ((int)p.notes[0].pos, 100);
+    /* followed, but every row below PMIN (a run with PMIN set beside a cold request): traced is not carried */
+    qwen4exp_fp8::BiTr t3{};
+    t3.pmin = 300;
+    BtrStep past({5}, {0}, {0}, {4});
+    past.plan(t3, p);
+    CHECK_EQ((int)p.fol[0], 1);
+    CHECK(p.sel.empty());
+    REQUIRE_EQ((int)p.notes.size(), 1);
+    CHECK_EQ(p.notes[0].why, 3);
+    /* the window's own edge: a hit sibling at 250, 12 rows, PMIN 250 / PMAX 256 carries 250..255 */
+    qwen4exp_fp8::BiTr t4{};
+    t4.pmin = 250;
+    BtrStep edge({5}, {250}, {250}, {12});
+    edge.plan(t4, p);
+    CHECK_EQ((int)p.fol[0], 1);
+    REQUIRE_EQ((int)p.sel.size(), 6);
+    CHECK_EQ(edge.pos[(size_t)p.sel[0]], 250);
+    CHECK_EQ(edge.pos[(size_t)p.sel[5]], 255);
+    CHECK(p.notes.empty());
+}
+
+TEST(qwen4exp_bitrace_plan_follows_a_prefix_hit_sibling_only_with_pmin) {
+    /* the server's prefix cache hands requests 2..8 a hit: without PMIN they are not probes (and the run says so),
+     * with PMIN they are, from the hit's first position */
+    qwen4exp_fp8::BiTr t{};
+    qwen4exp_fp8::BiTrPlan p;
+    BtrStep hit = btr_repeat(2, 5, 32, 40);
+    hit.plan(t, p);
+    CHECK_EQ((int)p.sel.size(), 0);
+    REQUIRE_EQ((int)p.notes.size(), 2);
+    CHECK_EQ(p.notes[0].why, 1);
+    qwen4exp_fp8::BiTr t2{};
+    t2.pmin = 32;                                          /* a run with RADIANCE_FN4_BITRACE_PMIN=32 */
+    BtrStep hit2 = btr_repeat(2, 5, 32, 40);
+    hit2.plan(t2, p);
+    CHECK(p.notes.empty());
+    CHECK_EQ((int)p.sel.size(), 80);
+    CHECK_EQ((int)p.fol[0], 1);
+    CHECK_EQ((int)p.fol[1], 1);
+    CHECK_EQ(hit2.sid[0], 1);
+    CHECK_EQ(hit2.sid[1], 2);
+    CHECK_EQ(hit2.pos[(size_t)p.sel[0]], 32);
+}
+
+TEST(qwen4exp_bitrace_plan_follows_a_newcomer_beside_decodes_of_a_mixed_step) {
+    /* c4 of a short prompt arriving while three others decode: the newcomer is its own request and its rows are traced
+     * (this is the shape the 2/4/8 cells meet when the batch is not built in one step) */
+    qwen4exp_fp8::BiTr t{};
+    qwen4exp_fp8::BiTrPlan p;
+    BtrStep first = btr_repeat(3, 5, 0, 40);             /* three requests prefilled together */
+    first.plan(t, p);
+    CHECK_EQ(first.sid[2], 3);
+    BtrStep mixed({5, 6, 7}, {40, 40, 0}, {40, 40, 0}, {1, 1, 40});
+    mixed.seqdec = 2;                                      /* the core lays decode sequences first */
+    mixed.plan(t, p);
+    CHECK(p.notes.empty());
+    CHECK_EQ(mixed.sid[0], 1);                             /* the decoders keep their serials */
+    CHECK_EQ(mixed.sid[1], 2);
+    CHECK_EQ(mixed.sid[2], 4);                             /* the newcomer takes the next one */
+    REQUIRE_EQ((int)p.fol.size(), 3);
+    CHECK_EQ((int)p.fol[0], 1);
+    CHECK_EQ((int)p.fol[1], 1);
+    CHECK_EQ((int)p.fol[2], 1);
+    REQUIRE_EQ((int)p.sel.size(), 42);                     /* 1 + 1 decode rows and the newcomer's 40 */
+    CHECK_EQ(p.selq[0], 0);
+    CHECK_EQ(p.selq[1], 1);
+    CHECK_EQ(p.selq[2], 2);
+}
+
 TEST(qwen4exp_pass_key_reuses_only_proven_uniform_prefill_grids) {
     RadModelMeta meta = qwen4exp_meta();
     RadBuildCtx build = build_ctx(0, 1);
@@ -4848,7 +5019,7 @@ std::vector<std::string> lfm2_layer_ops(bool attention) {
     std::vector<std::string> v = { "rmsnorm" };
     if (attention) {
         for (const char* s : { "gemm_nt", "gemm_nt", "gemm_nt", "rmsnorm_rows", "rmsnorm_rows",
-                               "rope_rows", "rope_rows", "attn_paged", "kv_store", "gemm_nt" })
+                               "rope_row", "rope_row", "attn_paged", "kv_store", "gemm_nt" })
             v.push_back(s);
     } else {
         for (const char* s : { "gemm_nt", "mul", "causal_conv1d", "mul", "gemm_nt" })
@@ -4889,8 +5060,8 @@ TEST(lfm2_declares_the_checkpoints_own_schedule) {
     CHECK_NEAR(pflt(norm, "eps"), 1e-5, 1e-9);
     CHECK_EQ(param(norm, "wadd") ? pflt(norm, "wadd") : 0.0, 0.0);
     REQUIRE(find_op(b, "rmsnorm_rows") != nullptr);
-    CHECK_EQ(pstr(find_op(b, "rope_rows"), "mode"), "neox");
-    CHECK_EQ(pint(find_op(b, "rope_rows"), "rotary_dim"), 16);
+    CHECK_EQ(pstr(find_op(b, "rope_row"), "mode"), "neox");
+    CHECK_EQ(pint(find_op(b, "rope_row"), "rotary_dim"), 16);
     CHECK_EQ(pint(find_op(b, "attn_paged"), "gqa"), 4);
     CHECK_EQ(pint(find_op(b, "causal_conv1d"), "width"), 3);
 
@@ -10278,6 +10449,180 @@ TEST(qwen35moe_fp8_serves_the_experts_in_their_stored_format) {
     }
 }
 
+/* ---- IQR experts (format 11; r4d_iqr.h) and the fused gate_up + gated quantiser (digest 17.12.
+ * items 5 + 7). The container's plain forms -- affine codes with a scalar table, a 4-vector grid
+ * or a zero plane, a bf16 scale a (row, 128), /fwht128 -- and the stored lane form are declared
+ * as format 11 with the pair `moe_gemm_iqr`; the fused `moe_gemm_iqr_gq` is declared beside them
+ * for the plain forms only, with N the weight table's rows (2 x the gated width), the same N as
+ * the pair's gate_up op, so the layout hook reads the one stored weight from either op. */
+static RadEncoding iqr_plain_enc(int kind, int B, int V = 0) {
+    static const uint32_t kU[] = { 0, RAD_U1, RAD_U2, RAD_U3, RAD_U4, RAD_U5, RAD_U6, RAD_U7, RAD_U8,
+                                   RAD_U9, RAD_U10, RAD_U11, RAD_U12 };
+    RadEncoding e = rad_enc_affine(kU[B], RAD_BF16, 1, 128);
+    if (kind == 4) {                       /* vector grid: V values a code */
+        e.plane[0].block[1] = V;
+        rad_enc_add_table(&e, "grid", RAD_I8, (int64_t)1 << B, V);
+    } else if (kind == 3) {                /* scalar table */
+        rad_enc_add_table(&e, "table", RAD_I8, 1, (int64_t)1 << B);
+    } else {                               /* zero */
+        rad_enc_add_plane(&e, "zero", kU[B], 1, 128);
+    }
+    rad_enc_copy_str(e.transform, "fwht128");
+    return e;
+}
+
+/* A computed trellis as a container holds it (kTrellisMad, u4, L 16 on the tcq_rb=32 grid). */
+static RadEncoding iqr_trellis_enc() {
+    RadEncoding e{};
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "trellis");
+    rad_enc_add_plane(&e, "codes", RAD_U4, 1, 1);
+    rad_enc_add_plane(&e, "scale", RAD_F32, 1, 0);
+    const int ti = rad_enc_add_table(&e, "trellis", RAD_I8, (int64_t)1 << 16, 1);
+    e.plane[ti].block[0] = 256;
+    e.plane[ti].block[1] = 1;
+    rad_enc_add_table(&e, "trellis.mad", RAD_U32, 2, 1);
+    rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
+    rad_enc_copy_str(e.transform, "fwht128");
+    return e;
+}
+
+/* The stored lane form (iqr-permute): the lane-ordered weight and scale tables and the form word. */
+static RadEncoding iqr_stored_enc(uint32_t word, int64_t K) {
+    RadEncoding e{};
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "stored");
+    rad_enc_copy_str(e.transform, "fwht128");
+    rad_enc_add_plane(&e, "codes", RAD_U8, 1, K);
+    rad_enc_add_table(&e, "lane", RAD_U8, 1, 1024);
+    rad_enc_add_table(&e, "scale", RAD_U8, 1, 256);
+    const int fi = rad_enc_add_table(&e, "form", RAD_U32, 1, 1);
+    e.plane[fi].block[0] = word;
+    return e;
+}
+
+TEST(qwen35moe_fp8_declares_the_fused_gate_up_for_plain_iqr_experts) {
+    MetaKV mk = q35moe_meta();
+    const long long ne = 16, n2 = 2 * 512, K = 5120, nkb = K / 128;
+    for (int kind : { 3, 4, 2 }) {                 /* table u4, grid u8 V=4, zero u6 */
+        const int B = kind == 3 ? 4 : kind == 4 ? 8 : 6, V = kind == 4 ? 4 : 0;
+        const RadEncoding enc = iqr_plain_enc(kind, B, V);
+        REQUIRE(rad_enc_valid(&enc));
+        RadBuilder b;
+        b.encs = { { "ffn_gate_up_exps", enc }, { "ffn_down_exps", enc } };
+        RadBuildCtx ctx = build_ctx();
+        REQUIRE_EQ(qwen35moe_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_op(b, "moe_gemm_iqr"), 2 * 8);
+        CHECK_EQ(count_op(b, "moe_gemm_iqr_gq"), 8);
+        CHECK_EQ(count_op(b, "gated_had_quant_i8g"), 8);
+        /* One fused op a layer; N is the weight table's rows, as on the pair's gate_up op. */
+        for (const auto& o : b.ops) {
+            if (o.op != "moe_gemm_iqr_gq") continue;
+            CHECK_EQ(pint(&o, "N"), n2);
+            CHECK_EQ(pint(&o, "K"), K);
+            CHECK_EQ(pint(&o, "n_expert"), ne);
+            CHECK_EQ(pstr(&o, "a_order"), std::string("token"));
+            CHECK_EQ(pstr(&o, "dtype"), std::string("i8a8h"));
+        }
+        int gu_token = 0;
+        for (const auto& o : b.ops)
+            if (o.op == "moe_gemm_iqr" && pstr(&o, "a_order") == "token") {
+                CHECK_EQ(pint(&o, "N"), n2);
+                CHECK_EQ(pint(&o, "K"), K);
+                ++gu_token;
+            }
+        CHECK_EQ(gu_token, 8);
+        /* The codes view selects the codes with the form's aux plane; the scale view is the one
+         * bf16 plane at its own extents [rows, K/128]. */
+        const RecWeight* w = find_w(b, "blk.0.ffn_gate_up_exps.0.weight");
+        const RecWeight* s = find_w(b, "blk.0.ffn_gate_up_exps.0.scale");
+        const RecWeight* wd = find_w(b, "blk.0.ffn_down_exps.0.weight");
+        const RecWeight* sd = find_w(b, "blk.0.ffn_down_exps.0.scale");
+        REQUIRE(w != nullptr); REQUIRE(s != nullptr); REQUIRE(wd != nullptr); REQUIRE(sd != nullptr);
+        const char* want_planes = kind == 3 ? "codes,table" : kind == 4 ? "codes,grid" : "codes,zero";
+        CHECK_EQ(w->d.dtype, (uint32_t)enc.plane[0].dtype);
+        CHECK_EQ(std::string(w->d.planes), std::string(want_planes));
+        CHECK_EQ(w->d.rank, 2u);
+        CHECK_EQ(w->d.shape[0], n2);
+        CHECK_EQ(w->d.shape[1], K);
+        CHECK_EQ(s->d.dtype, (uint32_t)RAD_BF16);
+        CHECK_EQ(std::string(s->d.planes), std::string("scale"));
+        CHECK_EQ(s->d.rank, 2u);
+        CHECK_EQ(s->d.shape[0], n2);
+        CHECK_EQ(s->d.shape[1], nkb);
+        CHECK_EQ(wd->d.dtype, (uint32_t)enc.plane[0].dtype);
+        CHECK_EQ(std::string(wd->d.planes), std::string(want_planes));
+        CHECK_EQ(wd->d.shape[0], K);
+        CHECK_EQ(wd->d.shape[1], 512);
+        CHECK_EQ(sd->d.dtype, (uint32_t)RAD_BF16);
+        CHECK_EQ(std::string(sd->d.planes), std::string("scale"));
+        CHECK_EQ(sd->d.shape[0], K);
+        CHECK_EQ(sd->d.shape[1], 512 / 128);
+    }
+}
+
+TEST(qwen35moe_fp8_keeps_the_pair_for_trellis_iqr_experts) {
+    MetaKV mk = q35moe_meta();
+    const RadEncoding trel = iqr_trellis_enc();
+    REQUIRE(rad_enc_valid(&trel));
+    /* kTrellisMad u4 L16 tcq_rb32 E4M3 under kE4m3Tensor: a computed trellis form word. */
+    const RadEncoding stored_trel = iqr_stored_enc(0x1B0046u, 5120);
+    REQUIRE(rad_enc_valid(&stored_trel));
+    for (const RadEncoding* enc : { &trel, &stored_trel }) {
+        RadBuilder b;
+        b.encs = { { "ffn_gate_up_exps", *enc }, { "ffn_down_exps", *enc } };
+        RadBuildCtx ctx = build_ctx();
+        REQUIRE_EQ(qwen35moe_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_op(b, "moe_gemm_iqr"), 2 * 8);
+        CHECK_EQ(count_op(b, "moe_gemm_iqr_gq"), 0);
+        const RecWeight* w = find_w(b, "blk.0.ffn_gate_up_exps.0.weight");
+        const RecWeight* s = find_w(b, "blk.0.ffn_gate_up_exps.0.scale");
+        REQUIRE(w != nullptr); REQUIRE(s != nullptr);
+        const bool stored = rad_enc_is(enc, "stored");
+        CHECK_EQ(std::string(w->d.planes), std::string(stored ? "lane,codes" : "codes,trellis,trellis.mad"));
+        CHECK_EQ(w->d.dtype, (uint32_t)(stored ? RAD_U8 : RAD_U4));
+        CHECK_EQ(std::string(s->d.planes), std::string(stored ? "scale,codes" : "scale,scale.col"));
+        CHECK_EQ(s->d.dtype, (uint32_t)(stored ? RAD_U8 : RAD_F32));
+        CHECK_EQ(s->d.shape[0], 2 * 512);
+        CHECK_EQ(s->d.shape[1], 5120);
+    }
+}
+
+/* A stored container whose form word is a plain one declares the fused op at the same dims; without
+ * the op in the loaded library the pair stands alone (the CPU backend's fallback). */
+TEST(qwen35moe_fp8_declares_a_stored_plain_iqr_table_and_falls_back_without_the_fused_op) {
+    MetaKV mk = q35moe_meta();
+    /* kTable u4 on the bf16 scale: 3 | 4 << 4. */
+    const RadEncoding stored_plain = iqr_stored_enc(0x43u, 5120);
+    REQUIRE(rad_enc_valid(&stored_plain));
+    for (bool have_gq : { true, false }) {
+        RadBuilder b;
+        if (!have_gq) b.undeclared.insert("moe_gemm_iqr_gq");
+        b.encs = { { "ffn_gate_up_exps", stored_plain }, { "ffn_down_exps", stored_plain } };
+        RadBuildCtx ctx = build_ctx();
+        REQUIRE_EQ(qwen35moe_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_op(b, "moe_gemm_iqr"), 2 * 8);
+        CHECK_EQ(count_op(b, "moe_gemm_iqr_gq"), have_gq ? 8 : 0);
+        if (have_gq) {
+            const RecOp* gq = find_op(b, "moe_gemm_iqr_gq");
+            REQUIRE(gq != nullptr);
+            CHECK_EQ(pint(gq, "N"), 2 * 512);
+            CHECK_EQ(pint(gq, "K"), 5120);
+        }
+        const RecWeight* w = find_w(b, "blk.0.ffn_gate_up_exps.0.weight");
+        const RecWeight* s = find_w(b, "blk.0.ffn_gate_up_exps.0.scale");
+        REQUIRE(w != nullptr); REQUIRE(s != nullptr);
+        CHECK_EQ(w->d.dtype, (uint32_t)RAD_U8);
+        CHECK_EQ(std::string(w->d.planes), std::string("lane,codes"));
+        CHECK_EQ(w->d.shape[0], 2 * 512);
+        CHECK_EQ(w->d.shape[1], 5120);
+        CHECK_EQ(s->d.dtype, (uint32_t)RAD_U8);
+        CHECK_EQ(std::string(s->d.planes), std::string("scale,codes"));
+        CHECK_EQ(s->d.shape[0], 2 * 512);
+        CHECK_EQ(s->d.shape[1], 5120);
+    }
+}
+
 /* The routed model's engine steps, its routed MTP head included, lint clean at one and two
  * ranks. */
 TEST(qwen35moe_fp8_steps_lint_clean_with_its_routed_mtp_head) {
@@ -10995,6 +11340,140 @@ TEST(flashnext_draft_passes_refill_the_rope_table_where_the_carry_is_live) {
                                       { ver.get(), his.get(), r2.get(), r3.get() }, 0, world);
             CHECK_PASSES(b, v);
         }
+}
+
+/* ============================================================ lever SD on the Qwen line
+ *
+ * fn4 draft_sample, the comparison the 17.12. digest asks for on Qwen 4: the coupled round draws
+ * x ~ Q from the head's own final reranked top eight instead of keeping its argmax, and the verify
+ * couples the target's own draw to it. Nothing exercises it on the Qwen line yet, and two host
+ * facts decide whether a card comparison can run at all:
+ *
+ *   - the declaration: with --draft-coupling on and the checkpoint's 2-bit draft head (the recipe's
+ *     `mtp.draft_head.weight rtn codes=u2`), the head declares the two planes the engine finds by
+ *     name and checks at bringup, and one `mtp_couple_propose` op a round, over the whole
+ *     vocabulary and the final reranked shortlist, issued once in that round's draft pass;
+ *   - a form whose recipe leaves the draft head bf16 declares no such plane, and --draft-coupling
+ *     on then dies at bringup on the engine's own line ("declared no coupled MTP planes"): the
+ *     comparison needs the served recipe, and a bf16-head form cannot start coupled by accident.
+ *
+ * The temperature-0 control (rule B) is not here, because it holds before any card: at T = 0 the
+ * scheduler stages mode 0 draws whatever the switch says (sched/mtp_couple_plan.h,
+ * mtp_couple_plan_test.cpp), and a mode-0 draw leaves the proposal and the verify as today's. */
+TEST(flashnext_draft_sample_declares_the_coupled_rounds_the_engine_reads) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    RadBuilder b;
+    b.encs = { { "draft_head", u2_head() } };
+    RadBuildCtx ctx = q4_ctx(0, 1, 4);
+    ctx.draft_coupling = true;
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+    REQUIRE_EQ((int)b.drafter.kind, (int)RAD_DRAFT_SERIAL);
+    CHECK_EQ(b.drafter.depth, 3);
+
+    /* The engine's contract with the head (engine_draft.cpp): the draws plane is one row a card
+     * slot, the states a [rounds, rows, words] plane, both persistent so a staged draw survives the
+     * cycle. */
+    const RecBuf* draws = find_b(b, "mtp_couple_draws");
+    const RecBuf* state = find_b(b, "mtp_couple_state");
+    REQUIRE(draws != nullptr && state != nullptr);
+    CHECK_EQ(draws->d.shape[0], ctx.max_seqs);
+    CHECK_EQ(draws->d.shape[1], (int64_t)RAD_MTP_COUPLE_DRAW_WORDS);
+    CHECK_EQ((int)draws->d.kind, (int)RAD_BUF_PERSIST);
+    CHECK_EQ((int)state->d.rank, 3);
+    CHECK_EQ(state->d.shape[0], ctx.max_spec);
+    CHECK_EQ(state->d.shape[1], ctx.max_seqs);
+    CHECK_EQ(state->d.shape[2], (int64_t)RAD_MTP_COUPLE_STATE_WORDS);
+    CHECK_EQ((int)state->d.kind, (int)RAD_BUF_PERSIST);
+
+    /* One propose op a round: the whole vocabulary (the shortlist's ids are global, the merge
+     * keeps them), the final reranked shortlist in, column 0 rewritten in place, and the round's
+     * state written for the engine's readback. */
+    CHECK_EQ(count_op(b, "mtp_couple_propose"), 3);
+    const rad_buf didx = (rad_buf)buf_named(b, "mtp_didx");
+    const rad_buf dval = (rad_buf)buf_named(b, "mtp_dval");
+    const rad_buf cdr = (rad_buf)buf_named(b, "mtp_couple_draws");
+    const rad_buf cst = (rad_buf)buf_named(b, "mtp_couple_state");
+    REQUIRE(didx && dval && cdr && cst);
+    int round = 0;
+    for (const auto& o : b.ops) {
+        if (o.op != "mtp_couple_propose") continue;
+        ++round;
+        CHECK_EQ(pint(&o, "round"), round);
+        CHECK_EQ(pint(&o, "max_rounds"), 3);
+        CHECK_EQ(pint(&o, "n_vocab"), meta.n_vocab);
+        CHECK(in(o.reads, didx) && in(o.reads, dval) && in(o.reads, cdr));
+        CHECK_EQ(o.writes.size(), (size_t)2);
+        CHECK(in(o.writes, didx) && in(o.writes, cst));
+    }
+    CHECK_EQ(round, 3);
+
+    /* A draft pass issues its own round's op once, over the pass's drafting rows, and last: the
+     * shortlist it rewrites is what the advance takes, so nothing after it may read the argmax.
+     * Round 1 runs in the history pass (the head refuses a draft_pass 1: "that round is carried by
+     * the history pass"), rounds 2 and 3 in their own one-row-a-sequence passes. */
+    auto check_round = [&](const RadCtx& c, int r) {
+        const auto pro = issues_of(b, c, "mtp_couple_propose");
+        REQUIRE_EQ(pro.size(), (size_t)1);
+        CHECK_EQ(pro[0]->n, 4);
+        CHECK_EQ(pint(b.op_of(pro[0]->op), "round"), r);
+        CHECK_EQ(pro[0]->op, c.issues.back().op);
+        /* Its draws are the pass's rows of the plane, and its states the round's whole plane (the
+         * round is the op's param; the kernel indexes the plane by it). */
+        bool got_draws = false, got_state = false;
+        for (const RadOperand& od : pro[0]->opd) {
+            if (od.kind != RAD_OPK_BUF) continue;
+            if (od.handle == cdr) { got_draws = true; CHECK_EQ(od.rows, 4); CHECK_EQ(od.offset, (int64_t)0); }
+            if (od.handle == cst) { got_state = true; CHECK_EQ(od.offset, (int64_t)0); }
+        }
+        CHECK(got_draws && got_state);
+    };
+    const auto ver = kit(b, std::vector<int>(4, 4), {});
+    const auto his = history_pass(b, *ver);
+    const auto r2 = round_pass(b, 4, 2), r3 = round_pass(b, 4, 3);
+    const auto v = run_passes(b, qwen4exp_fp8::step,
+                              { ver.get(), his.get(), r2.get(), r3.get() });
+    CHECK_PASSES(b, v);
+    check_round(*v[1], 1);
+    check_round(*v[2], 2);
+    check_round(*v[3], 3);
+}
+
+/* The same start without the checkpoint's 2-bit draft head: the rounds read the bf16 head, there is
+ * no candidate shortlist to draw Q over, and no coupled plane is declared -- so the engine's
+ * bringup line refuses --draft-coupling on rather than the head pretending to couple. And a depth
+ * past the state plane's rounds is refused at declare. */
+TEST(flashnext_draft_coupling_needs_the_two_bit_draft_head_and_a_round_in_range) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    {
+        RadBuilder b;   /* no "draft_head" encoding: the head stays bf16 */
+        RadBuildCtx ctx = q4_ctx(0, 1, 4);
+        ctx.draft_coupling = true;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        CHECK(find_b(b, "mtp_couple_draws") == nullptr);
+        CHECK(find_b(b, "mtp_couple_state") == nullptr);
+        CHECK_EQ(count_op(b, "mtp_couple_propose"), 0);
+        /* The control: the head runs through the ordinary logits path instead (no candidate plane,
+         * so nothing to propose from, and the drafter keeps no proposal buffer of its own). */
+        CHECK(find_b(b, "mtp_didx") == nullptr);
+        CHECK(!b.drafter.proposal);
+        const auto ver = kit(b, std::vector<int>(2, 4), {});
+        const auto his = history_pass(b, *ver);
+        const auto v = run_passes(b, qwen4exp_fp8::step, { ver.get(), his.get() });
+        CHECK_PASSES(b, v);
+        CHECK_EQ(issues_of(b, *v[1], "mtp_couple_propose").size(), (size_t)0);
+        CHECK_EQ(issues_of(b, *v[1], "logits_gemm").size() > 0, true);
+    }
+    {
+        RadBuilder b;
+        b.encs = { { "draft_head", u2_head() } };
+        RadBuildCtx ctx = q4_ctx(0, 1, 4);
+        ctx.draft_coupling = true;
+        ctx.max_spec = (int64_t)RAD_MTP_COUPLE_MAX_ROUNDS + 1;
+        CHECK_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, &meta, &ctx); }),
+                 RAD_E_UNSUPPORTED);
+    }
 }
 
 /* The vocab-parallel draft head gathers each rank's top-R as (id, value) pairs: a row is 2R
@@ -12353,7 +12832,7 @@ struct ArchCases {
             llama_fp8::step, 7, {}, 0xdcf36a1d31aba73cull);
         add("lfm2_bf16", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return lfm2_bf16::declare(b, &lfm, &c); },
-            lfm2_bf16::step, 0, {}, 0x5bce917918dbd478ull);
+            lfm2_bf16::step, 0, {}, 0x6d2adffaff3831f8ull);
         add("gemma4_bf16", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return gemma4_bf16::declare(b, &g4, &c); },
             gemma4_bf16::step, 0, {}, 0x2ba2f4943031468full);

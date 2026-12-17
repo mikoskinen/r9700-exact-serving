@@ -30,6 +30,20 @@
  *   6. perf_: the pool's read throughput on the drive it is meant for (8 readers, gated like the S1
  *      test: >= 1.5 GB/s on gpu01's NVMe, KVNVME_PERF_GATE=1) -- the cell a cold step's cold fetch
  *      runs at, printed beside a sequential single-thread read for context.
+ *   7. THE HOT POLICY'S STEP IS FED (14.12.): hot_step()'s missing-block reads run on the same pool
+ *      (core/mem/kvnvmetier.cpp, hot_fill_pooled). The same three hot steps -- a store fill, a hit and
+ *      a mirror fill, a victim lowering -- leave a pool-off tier and a pool-on tier in the same state
+ *      (rows, seam bytes, counters, free/parked rows), and the pool's batches / reads / fetched rows
+ *      are non-zero (the counters read 0 / 0 in every cell of the mirror+HOT form before this).
+ *   8. THE HOT STEP'S POOLED READ STILL REFUSES A TORN EXTENT: one payload byte of an extent flipped
+ *      in the ring behind the store's back fails the step at that block on both arms (same rows, same
+ *      counters, the mirror served) -- the mutation a pooled fill that published unverified bytes
+ *      would serve.
+ *   9. S4-DEFER2/S4-DEFER3: an id whose free is deferred one commit is never adopted into a row --
+ *      by the sequential fetch, the pooled fetch, the hot step, the pooled hot step, the prefetch or
+ *      a staged pass's re-adoption (which leaves the id's parked row PARKED, not freed) -- and a
+ *      ROWLESS entry APPLIES at the apply: the `defer(cancel:re-reserved)` arm is the rowed entry's
+ *      form only. Host only: the doorbell's own leg (bell_fetch, deliberately ungated) needs a card.
  *
  * Geometry is the miniature the other tier tests use: three layers of 2 KiB a block (one block 6,144
  * B, extent 8,192 B). O_DIRECT: every store opens with the buffered fallback so a tmpfs TMPDIR still
@@ -122,6 +136,28 @@ struct PoolEnv {
     std::string saved_;
 };
 
+/* A scoped environment value: set before tier.open() (the tier reads these once, inside open) and
+ * restored on scope exit, so the cases after this one keep the defaults. The same idiom as PoolEnv,
+ * for the switches a NOMIRROR row-cache cell has to pin down: the build's floor (what a staged pass
+ * leaves parked) and the bell / fill margins (which hold rows away from the free pool). */
+struct EnvGuard {
+    EnvGuard(const char* name, const char* value) : name_(name) {
+        const char* old = std::getenv(name);
+        if (old) { saved_ = old; had_ = true; }
+        if (value) setenv(name, value, 1);
+        else       unsetenv(name);
+    }
+    ~EnvGuard() {
+        if (had_) setenv(name_.c_str(), saved_.c_str(), 1);
+        else      unsetenv(name_.c_str());
+    }
+    EnvGuard(const EnvGuard&)            = delete;
+    EnvGuard& operator=(const EnvGuard&) = delete;
+    std::string name_;
+    bool had_ = false;
+    std::string saved_;
+};
+
 /* One tier over its own store file and plane, the group's shared mirror, a fixed scenario. */
 struct Fixture {
     KVNvmeTier              tier;
@@ -130,7 +166,7 @@ struct Fixture {
     std::string             path;
     bool                    open_ok = false;
 
-    int open(int64_t rows, bool nomirror, const std::string& tag) {
+    int open(int64_t rows, bool nomirror, const std::string& tag, bool verify = false) {
         path = radtest::tmp_path("kvnvmpool" + tag + ".ring");
         KVNvmeTier::Cfg c;
         c.path                = path;
@@ -142,6 +178,7 @@ struct Fixture {
         c.generation          = 1;
         c.allow_buffered      = true;
         c.nomirror            = nomirror;
+        c.verify              = verify;
         c.write_at_completion = false;   /* extents come from write_back(), not the commit */
         const int rc = tier.open(c);
         if (rc != RAD_OK) return rc;
@@ -256,6 +293,143 @@ Snap snapshot_of(Fixture& f) {
 
 bool bytes_equal(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
     return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size()) == 0;
+}
+
+/* A snapshot of what a hot policy's step left visible -- the seam's bytes and rows, the step's own
+ * outputs and every counter the step and its reservation pass touch, the plane's free/parked rows and
+ * the pool's counters. Two runs that agree on every field ran the same step, bit for bit. */
+struct HotSnap {
+    std::vector<uint8_t> bytes;
+    std::vector<int32_t> row;
+    int64_t fetched = 0, missing = 0;
+    int64_t hot_pins = 0, hot_missing = 0, hot_evictions = 0, prefetch_hit = 0;
+    int64_t from_store = 0, from_mirror = 0, not_final = 0, bad_blocks = 0, absent = 0, rows_full = 0;
+    int64_t row_hits = 0, free_rows = 0, parked = 0;
+    int64_t pool_batches = 0, pool_reads = 0, pool_fetched = 0;
+};
+
+/* The hot-cache fixture: `n_store` blocks completed and written to the store, every block final (the
+ * policy copies only a final block), the policy armed, then each selection as one hot_step -- the
+ * engine's own seam (core/kvstream/nvmetier.cpp, hot_step under the HOT switch). */
+struct HotFixture {
+    KVNvmeTier tier;
+    std::unique_ptr<Aligned> plane;
+    FakeMirror mirror;
+    std::string path;
+    int64_t last_fetched = 0, last_missing = 0;
+
+    /* `nomirror` / `row_cache` are the S4-DEFER2 cells': the deferral exists only under NOMIRROR,
+     * and the staged pass's re-adoption only under the row cache. The defaults keep case 7 and case
+     * 8 (the mirror form) exactly as they were. */
+    int open(int64_t rows, int32_t n_store, const std::string& tag,
+             bool nomirror = false, bool row_cache = false) {
+        path = radtest::tmp_path("kvnvmhotpool" + tag + ".ring");
+        KVNvmeTier::Cfg c;
+        c.path                = path;
+        c.cap_bytes           = 48 * kPitch;
+        c.blocks              = kBlocks;
+        c.block_bytes         = kBbytes;
+        c.n_layers            = kLayers;
+        c.rows                = rows;
+        c.generation          = 1;
+        c.allow_buffered      = true;
+        c.nomirror            = nomirror;
+        c.row_cache           = row_cache;   /* the tier ANDs it with nomirror_ (open) */
+        c.write_at_completion = false;
+        const int rc = tier.open(c);
+        if (rc != RAD_OK) return rc;
+        tier.bind_mirror(mirror.bytes.data(), kLayerStride);
+        plane.reset(new Aligned(tier.plane_bytes()));
+        if (!*plane) return RAD_E_NOMEM;
+        const int brc = tier.bind_plane(plane->p, tier.plane_bytes());
+        if (brc != RAD_OK) return brc;
+        std::vector<int32_t> all;
+        for (int32_t b = 0; b < kBlocks; ++b) all.push_back(b);
+        int64_t q = 0, fl = 0;
+        const int crc = tier.complete_blocks(all.data(), (int64_t)all.size(), &q, &fl);
+        if (crc != RAD_OK) return crc;
+        CHECK_EQ(fl, int64_t{0});
+        for (int32_t b = 0; b < n_store; ++b) {
+            const int wrc = tier.write_back(b);
+            if (wrc != RAD_OK) return wrc;
+        }
+        tier.flush();
+        KVNvmeTier::HotCfg hc;
+        hc.on       = true;
+        hc.prefetch = false;   /* the prefetch has its own fill path (synchronous, no I/O off) */
+        hc.sink     = 1;
+        hc.local    = 8;
+        return tier.hot_cfg(hc);
+    }
+
+    int hot(const std::vector<int32_t>& sel) {
+        KVNvmeTier::HotSet hs;
+        hs.sel = sel.data(); hs.n_sel = (int64_t)sel.size();
+        int64_t fetched = 0, missing = 0;
+        const int rc = tier.hot_step(hs, &fetched, &missing);
+        last_fetched = fetched;
+        last_missing = missing;
+        return rc;
+    }
+
+    /* The prefetch's own entry: a selection plus the caller's prediction for the step after it
+     * (`next` is what hot_step()'s prefetch may fill). */
+    int hot_next(const std::vector<int32_t>& sel, const std::vector<int32_t>& next) {
+        KVNvmeTier::HotSet hs;
+        hs.sel = sel.data();  hs.n_sel = (int64_t)sel.size();
+        hs.next = next.data(); hs.n_next = (int64_t)next.size();
+        int64_t fetched = 0, missing = 0;
+        const int rc = tier.hot_step(hs, &fetched, &missing);
+        last_fetched = fetched;
+        last_missing = missing;
+        return rc;
+    }
+
+    /* Every layer of `block` through the seam against the mirror: 0 when they agree. */
+    int64_t mismatch_hot(int32_t block) const {
+        int64_t n = 0;
+        for (int64_t l = 0; l < kLayers; ++l) {
+            const uint8_t* src = tier.source(block, l, nullptr);
+            if (!src || std::memcmp(src, mirror.at(l, block), (size_t)kBbytes) != 0) ++n;
+        }
+        return n;
+    }
+};
+
+HotSnap hot_snapshot_of(HotFixture& f, const std::vector<int32_t>& blocks) {
+    HotSnap s;
+    s.row.resize(blocks.size(), -2);
+    s.bytes.reserve(blocks.size() * (size_t)(kLayers * kBbytes));
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        int32_t row = -1;
+        for (int64_t l = 0; l < kLayers; ++l) {
+            int32_t r = -1;
+            const uint8_t* src = f.tier.source(blocks[i], l, &r);
+            if (l == 0) row = r;
+            if (src) s.bytes.insert(s.bytes.end(), src, src + kBbytes);
+            else     s.bytes.insert(s.bytes.end(), (size_t)kBbytes, 0xEE);
+        }
+        s.row[i] = row;
+    }
+    s.fetched       = f.last_fetched;
+    s.missing       = f.last_missing;
+    s.hot_pins      = f.tier.hot_pins.load();
+    s.hot_missing   = f.tier.hot_missing.load();
+    s.hot_evictions = f.tier.hot_evictions.load();
+    s.prefetch_hit  = f.tier.prefetch_hit.load();
+    s.from_store    = f.tier.from_store.load();
+    s.from_mirror   = f.tier.from_mirror.load();
+    s.not_final     = f.tier.not_final.load();
+    s.bad_blocks    = f.tier.bad_blocks.load();
+    s.absent        = f.tier.absent.load();
+    s.rows_full     = f.tier.rows_full.load();
+    s.row_hits      = f.tier.row_hits.load();
+    s.free_rows     = f.tier.free_rows();
+    s.parked        = f.tier.parked_rows();
+    s.pool_batches  = f.tier.read_pool_batches();
+    s.pool_reads    = f.tier.read_pool_reads();
+    s.pool_fetched  = f.tier.read_pool_fetched();
+    return s;
 }
 
 }  /* namespace */
@@ -478,6 +652,620 @@ TEST(a_mid_batch_failure_publishes_exactly_what_the_sequential_loop_does) {
     CHECK_EQ(off.absent,      int64_t{1});
     CHECK_EQ(off.fills_failed, int64_t{1});
     CHECK_EQ(off.bad_blocks,  int64_t{0});
+}
+
+/* --------- (7) the hot policy's step reads on the pool: the same bytes, rows and counters */
+TEST(the_hot_steps_reads_on_the_pool_serve_the_same_bytes_rows_and_counters) {
+    /* THE HOT POLICY'S OWN READ PATH (14.12.): the pool's counters read `0 batches, 0 reads` in every
+     * cell of the mirror+HOT form (s3wo2fx4: from store 3,650,312) because hot_step()'s fill loop read
+     * every extent synchronously on the step thread -- ensure_ids(), the fetch driver with the policy
+     * OFF, was the pool's only caller. The same three steps on a pool-off tier and a pool-on tier (8
+     * readers) must leave the tier in the same state -- the same rows, the same seam bytes, the same
+     * counters, the same free/parked rows, the same error -- and the pool must be FED: its batches and
+     * reads non-zero, and every published store row one of its reads. The steps cover the four arms
+     * the step has: a hit (step 2 names the rows step 1 filled), a store fill (step 1), a mirror fill
+     * (step 2, a final block with no extent into the two rows left free) and the victim lowering (step
+     * 3, every row pinned or parked, so its ids stay `hot_missing`, served by the mirror). */
+    std::vector<int32_t> step1, step2, step3, covered;
+    for (int32_t b = 0; b < 20; ++b) step1.push_back(b);            /* 20 store fills (extents 0..23) */
+    step2.push_back(30); step2.push_back(31);                       /* two final blocks, no extent: mirror fills
+                                                                     * (and step 1's rows leave the set: unpinned) */
+    step3.push_back(0);                                             /* a HIT on a row step 2 unpinned -- block
+                                                                     * 0's stamp is the plane's oldest -- then
+                                                                     * two misses with no free row: the LRU
+                                                                     * lowers for each. A hit whose pin is not
+                                                                     * taken in the reservation pass hands block
+                                                                     * 0's row to the first victim: the mutation
+                                                                     * that must fail. */
+    step3.push_back(20); step3.push_back(21);
+    for (int32_t b = 0; b < 32; ++b) covered.push_back(b);
+
+    HotSnap off;
+    {
+        PoolEnv env(nullptr);
+        HotFixture f;
+        REQUIRE_EQ(f.open(/*rows=*/22, /*n_store=*/24, "hseq"), RAD_OK);
+        CHECK(!f.tier.read_pool_armed());
+        REQUIRE_EQ(f.hot(step1), RAD_OK);
+        REQUIRE_EQ(f.hot(step2), RAD_OK);
+        REQUIRE_EQ(f.hot(step3), RAD_OK);
+        off = hot_snapshot_of(f, covered);
+        CHECK_EQ(off.pool_batches, int64_t{0});
+        CHECK_EQ(off.pool_reads,   int64_t{0});
+        /* The scenario really walked the paths under test. */
+        CHECK_EQ(off.from_store,    int64_t{20});
+        CHECK_EQ(off.from_mirror,   int64_t{2});
+        CHECK_EQ(off.hot_evictions, int64_t{2});
+        CHECK_EQ(off.missing,       int64_t{2});
+        CHECK_EQ(off.parked,        int64_t{2});
+        CHECK_EQ(off.free_rows,     int64_t{0});
+        /* The hit's row survived the victim search: block 0 still has its row. */
+        REQUIRE(off.row[0] >= 0);
+        CHECK_EQ(off.row[1], -1);   /* the two victims were blocks 1 and 2 */
+        CHECK_EQ(off.row[2], -1);
+    }
+
+    HotSnap on;
+    {
+        PoolEnv env("8");
+        HotFixture f;
+        REQUIRE_EQ(f.open(/*rows=*/22, /*n_store=*/24, "hpool"), RAD_OK);
+        CHECK(f.tier.read_pool_armed());
+        REQUIRE_EQ(f.hot(step1), RAD_OK);
+        REQUIRE_EQ(f.hot(step2), RAD_OK);
+        REQUIRE_EQ(f.hot(step3), RAD_OK);
+        on = hot_snapshot_of(f, covered);
+        /* THE POOL IS FED: step 1's 20 extents are one batch on its readers, and every row it
+         * published is one of its reads. */
+        CHECK_EQ(on.pool_batches, int64_t{1});
+        CHECK_EQ(on.pool_reads,   int64_t{20});
+        CHECK_EQ(on.pool_fetched, int64_t{20});
+        /* And what the seam answers is the mirror's own bytes at every covered block. */
+        for (size_t i = 0; i < covered.size(); ++i) {
+            for (int64_t l = 0; l < kLayers; ++l) {
+                const uint8_t* want = f.mirror.at(l, covered[i]);
+                const uint8_t* gotp = f.tier.source(covered[i], l, nullptr);
+                REQUIRE(gotp != nullptr);
+                CHECK_EQ(std::memcmp(gotp, want, (size_t)kBbytes), 0);
+            }
+        }
+    }
+
+    /* The same step, two read paths: identical in every observable way. */
+    CHECK(on.row == off.row);
+    CHECK(bytes_equal(on.bytes, off.bytes));
+    CHECK_EQ(on.fetched,       off.fetched);
+    CHECK_EQ(on.missing,       off.missing);
+    CHECK_EQ(on.hot_pins,      off.hot_pins);
+    CHECK_EQ(on.hot_missing,   off.hot_missing);
+    CHECK_EQ(on.hot_evictions, off.hot_evictions);
+    CHECK_EQ(on.prefetch_hit,  off.prefetch_hit);
+    CHECK_EQ(on.from_store,    off.from_store);
+    CHECK_EQ(on.from_mirror,   off.from_mirror);
+    CHECK_EQ(on.not_final,     off.not_final);
+    CHECK_EQ(on.bad_blocks,    off.bad_blocks);
+    CHECK_EQ(on.absent,        off.absent);
+    CHECK_EQ(on.rows_full,     off.rows_full);
+    CHECK_EQ(on.row_hits,      off.row_hits);
+    CHECK_EQ(on.free_rows,     off.free_rows);
+    CHECK_EQ(on.parked,        off.parked);
+}
+
+/* ------ (8) the hot step's pooled read refuses what the synchronous one refuses: a torn extent */
+TEST(a_poisoned_extent_is_refused_on_the_hot_steps_pooled_read) {
+    /* THE MUTATION THAT MUST FAIL. One payload byte of block 2's extent is flipped in the ring behind
+     * the store's back (the index keeps the good CRC), then a hot step names blocks 0..4. Both arms
+     * must refuse the step at block 2 -- the pooled read goes through the same KVNvmeStore::read(), so
+     * the CRC catches it -- with the same rows (0 and 1 served, 2 condemned and 3, 4 never published),
+     * the same counters and the mirror's bytes at every block that was served. A pooled fill that
+     * published from its scattered bytes without the store's verdict would serve block 2's torn
+     * payload: this case fails on its row, its byte and its counter. */
+    std::vector<int32_t> sel = {0, 1, 2, 3, 4};
+    std::vector<int32_t> covered = {0, 1, 3, 4};
+
+    HotSnap off;
+    HotFixture f_off, f_on;
+    {
+        PoolEnv env(nullptr);
+        REQUIRE_EQ(f_off.open(/*rows=*/8, /*n_store=*/5, "hpseq"), RAD_OK);
+        {
+            const int fd = ::open(f_off.path.c_str(), O_RDWR | O_CLOEXEC);
+            REQUIRE(fd >= 0);
+            const uint8_t bad = 0x5A;
+            const ssize_t put = ::pwrite(fd, &bad, 1, (off_t)2 * kPitch + 100);
+            CHECK_EQ(put, ssize_t{1});
+            ::fsync(fd);
+            ::close(fd);
+        }
+        CHECK_EQ(f_off.hot(sel), RAD_E_STATE);
+        off = hot_snapshot_of(f_off, covered);
+        CHECK_EQ(off.pool_reads, int64_t{0});
+    }
+
+    HotSnap on;
+    {
+        PoolEnv env("8");
+        REQUIRE_EQ(f_on.open(/*rows=*/8, /*n_store=*/5, "hppool"), RAD_OK);
+        {
+            const int fd = ::open(f_on.path.c_str(), O_RDWR | O_CLOEXEC);
+            REQUIRE(fd >= 0);
+            const uint8_t bad = 0x5A;
+            const ssize_t put = ::pwrite(fd, &bad, 1, (off_t)2 * kPitch + 100);
+            CHECK_EQ(put, ssize_t{1});
+            ::fsync(fd);
+            ::close(fd);
+        }
+        CHECK_EQ(f_on.hot(sel), RAD_E_STATE);
+        on = hot_snapshot_of(f_on, covered);
+        /* The batch ran: every extent was read (block 2's read is the one that failed). */
+        CHECK_EQ(on.pool_batches, int64_t{1});
+        CHECK_EQ(on.pool_reads,   int64_t{5});
+        CHECK_EQ(on.pool_fetched, int64_t{2});
+        /* Block 2 is condemned and holds no row; the served blocks are the mirror's bytes. */
+        CHECK_EQ(f_on.tier.row_map()[2], -1);
+        CHECK(f_on.tier.bad(2));
+        CHECK_EQ(f_on.tier.row_map()[0] >= 0, true);
+        CHECK_EQ(f_on.tier.row_map()[1] >= 0, true);
+        CHECK_EQ(f_on.tier.row_map()[3], -1);
+        CHECK_EQ(f_on.tier.row_map()[4], -1);
+        for (int32_t b : covered) CHECK_EQ(f_on.mismatch_hot(b), int64_t{0});
+    }
+
+    CHECK(on.row == off.row);
+    CHECK(bytes_equal(on.bytes, off.bytes));
+    CHECK_EQ(on.from_store,    off.from_store);
+    CHECK_EQ(on.from_mirror,   off.from_mirror);
+    CHECK_EQ(on.bad_blocks,    off.bad_blocks);
+    CHECK_EQ(on.hot_missing,   off.hot_missing);
+    CHECK_EQ(on.free_rows,     off.free_rows);
+    CHECK_EQ(on.parked,        off.parked);
+    /* And the failure is where the scenario says: two rows published, block 2 condemned by name. */
+    CHECK_EQ(off.from_store,  int64_t{2});
+    CHECK_EQ(off.bad_blocks,  int64_t{1});
+}
+
+/* ------------------------------ (9) S4-DEFER2: a pending free is never adopted into a row
+ *
+ * Under NOMIRROR every free is deferred one commit: the id's final mark and extent stay exactly as
+ * the step already recorded needs them, so the store can still serve THAT step. The price is that
+ * the state looks adoptable, and an adoption that takes it publishes the dead incarnation's row (or,
+ * with no extent, fails a whole pooled batch `absent`). The five cases below state the six adopters
+ * -- the sequential fetch, the pooled fetch, the hot step, the pooled hot step, the prefetch and the
+ * staged pass's re-adoption -- plus the one exit of the deferral that did not clear it. Host only;
+ * the doorbell's leg (bell_fetch is deliberately ungated) needs a card. */
+TEST(a_pending_free_is_never_adopted_by_the_pooled_fetch) {
+    /* Cell A1 has the extent resident (a fill that ignores the gate publishes the dead row); cell A2
+     * has none (a pooled fill that ignores the gate fails the batch `absent` where the sequential
+     * path serves it). Each cell runs on a pool-OFF and a pool-ON tier, and the two must agree. */
+    struct Arm {
+        int64_t fetched = 0, missing = 0, from_store = 0, from_mirror = 0, row_hits = 0;
+        int64_t not_final = 0, defer_skipped = 0, absent = 0, bad_blocks = 0;
+        int64_t fills_failed = 0, rows_full = 0, batches = 0;
+        int32_t r4 = 0, r5 = 0, r6 = 0;
+    };
+    Arm a1[2], a2[2];
+
+    /* A1: a pending free WITH a resident extent. */
+    for (int arm = 0; arm < 2; ++arm) {
+        const bool on = arm != 0;
+        PoolEnv env(on ? "8" : nullptr);
+        Fixture f;
+        REQUIRE_EQ(f.open(40, /*nomirror=*/true, on ? "defOnA1" : "defOffA1"), RAD_OK);
+        CHECK_EQ(f.tier.read_pool_armed(), on);
+        std::vector<int32_t> done;
+        for (int32_t b = 0; b < 8; ++b) done.push_back(b);
+        int64_t q = 0, fl = 0;
+        REQUIRE_EQ(f.tier.complete_blocks(done.data(), (int64_t)done.size(), &q, &fl), RAD_OK);
+        CHECK_EQ(fl, int64_t{0});
+        for (int32_t b = 0; b < 8; ++b) REQUIRE_EQ(f.tier.write_back(b), RAD_OK);
+        f.tier.flush();
+
+        /* No row exists yet, so this is the ROWLESS free: the whole incarnation end is deferred. */
+        REQUIRE_EQ(f.tier.forget_block(5), RAD_OK);
+        CHECK_EQ(f.tier.row_map()[5], int32_t{-1});
+        CHECK(f.tier.is_final(5));
+        CHECK(f.tier.free_pending(5));
+        CHECK(f.tier.store().extent_of(5) >= 0);
+        /* ONE commit: the entry moves defer_next_ -> defer_apply_; nothing is applied yet. */
+        REQUIRE_EQ(f.tier.complete_blocks(nullptr, 0), RAD_OK);
+        CHECK_EQ(f.tier.forgotten.load(), int64_t{0});
+        CHECK(f.tier.is_final(5));
+        CHECK(f.tier.store().extent_of(5) >= 0);
+
+        const int32_t sel[3] = {4, 5, 6};
+        int64_t fetched = 0, missing = 0;
+        REQUIRE_EQ(f.tier.ensure_ids(sel, 3, &fetched, &missing), RAD_OK);
+        Arm& s = a1[arm];
+        s.fetched = fetched;              s.missing = missing;
+        s.from_store = f.tier.from_store.load();
+        s.from_mirror = f.tier.from_mirror.load();
+        s.row_hits = f.tier.row_hits.load();
+        s.not_final = f.tier.not_final.load();
+        s.defer_skipped = f.tier.defer_skipped.load();
+        s.absent = f.tier.absent.load();
+        s.bad_blocks = f.tier.bad_blocks.load();
+        s.fills_failed = f.tier.fills_failed.load();
+        s.rows_full = f.tier.rows_full.load();
+        s.batches = f.tier.read_pool_batches();
+        s.r4 = f.tier.row_map()[4]; s.r5 = f.tier.row_map()[5]; s.r6 = f.tier.row_map()[6];
+        for (int64_t l = 0; l < kLayers; ++l) CHECK(f.tier.source(5, l, nullptr) == nullptr);
+        CHECK_EQ(f.mismatches({4, 6}), int64_t{0});
+        CHECK(f.tier.report().find("1 id(s) left unrowed while their free is pending") != std::string::npos);
+
+        /* THE SECOND commit applies it: the gate decided which id may be adopted, never the free. */
+        REQUIRE_EQ(f.tier.complete_blocks(nullptr, 0), RAD_OK);
+        CHECK_EQ(f.tier.forgotten.load(), int64_t{1});
+        CHECK(!f.tier.is_final(5));
+        CHECK_EQ(f.tier.store().extent_of(5), int32_t{-1});
+        CHECK_EQ(f.tier.row_map()[5], int32_t{-1});
+        CHECK(f.tier.row_map()[4] >= 0);
+        CHECK(f.tier.row_map()[6] >= 0);
+        CHECK_EQ(f.tier.defer_skipped.load(), int64_t{1});
+    }
+
+    /* A2: a pending free with NO extent -- the block a pooled fill used to fail the batch on. */
+    for (int arm = 0; arm < 2; ++arm) {
+        const bool on = arm != 0;
+        PoolEnv env(on ? "8" : nullptr);
+        Fixture f;
+        REQUIRE_EQ(f.open(40, /*nomirror=*/true, on ? "defOnA2" : "defOffA2"), RAD_OK);
+        std::vector<int32_t> done;
+        for (int32_t b = 0; b < 8; ++b) done.push_back(b);
+        int64_t q = 0, fl = 0;
+        REQUIRE_EQ(f.tier.complete_blocks(done.data(), (int64_t)done.size(), &q, &fl), RAD_OK);
+        CHECK_EQ(fl, int64_t{0});
+        for (int32_t b = 0; b < 8; ++b) {
+            if (b != 5) REQUIRE_EQ(f.tier.write_back(b), RAD_OK);
+        }
+        f.tier.flush();
+        CHECK_EQ(f.tier.store().extent_of(5), int32_t{-1});
+
+        REQUIRE_EQ(f.tier.forget_block(5), RAD_OK);
+        CHECK(f.tier.is_final(5));
+        CHECK(f.tier.free_pending(5));
+        REQUIRE_EQ(f.tier.complete_blocks(nullptr, 0), RAD_OK);
+
+        const int32_t sel[3] = {4, 5, 6};
+        int64_t fetched = 0, missing = 0;
+        REQUIRE_EQ(f.tier.ensure_ids(sel, 3, &fetched, &missing), RAD_OK);
+        Arm& s = a2[arm];
+        s.fetched = fetched;              s.missing = missing;
+        s.from_store = f.tier.from_store.load();
+        s.from_mirror = f.tier.from_mirror.load();
+        s.row_hits = f.tier.row_hits.load();
+        s.not_final = f.tier.not_final.load();
+        s.defer_skipped = f.tier.defer_skipped.load();
+        s.absent = f.tier.absent.load();
+        s.bad_blocks = f.tier.bad_blocks.load();
+        s.fills_failed = f.tier.fills_failed.load();
+        s.rows_full = f.tier.rows_full.load();
+        s.batches = f.tier.read_pool_batches();
+        s.r4 = f.tier.row_map()[4]; s.r5 = f.tier.row_map()[5]; s.r6 = f.tier.row_map()[6];
+        CHECK_EQ(f.tier.row_map()[5], int32_t{-1});
+        for (int64_t l = 0; l < kLayers; ++l) CHECK(f.tier.source(5, l, nullptr) == nullptr);
+        CHECK_EQ(f.mismatches({4, 6}), int64_t{0});
+
+        /* The deferred end still lands: the gate refused an adoption, it did not cancel the free. */
+        REQUIRE_EQ(f.tier.complete_blocks(nullptr, 0), RAD_OK);
+        CHECK_EQ(f.tier.forgotten.load(), int64_t{1});
+        CHECK(!f.tier.is_final(5));
+    }
+
+    for (int arm = 0; arm < 2; ++arm) {
+        const Arm& s = a1[arm];
+        CHECK_EQ(s.fetched,       int64_t{2});
+        CHECK_EQ(s.missing,       int64_t{0});
+        CHECK_EQ(s.from_store,    int64_t{2});
+        CHECK_EQ(s.from_mirror,   int64_t{0});
+        CHECK_EQ(s.row_hits,      int64_t{0});
+        CHECK_EQ(s.not_final,     int64_t{1});
+        CHECK_EQ(s.defer_skipped, int64_t{1});
+        CHECK_EQ(s.absent,        int64_t{0});
+        CHECK_EQ(s.bad_blocks,    int64_t{0});
+        CHECK_EQ(s.fills_failed,  int64_t{0});
+        CHECK_EQ(s.rows_full,     int64_t{0});
+        CHECK_EQ(s.r5,            int32_t{-1});
+        CHECK(s.r4 >= 0);
+        CHECK(s.r6 >= 0);
+        CHECK_EQ(s.batches,       int64_t{arm});   /* OFF: 0, ON: 1 -- the pooled reserve walk ran */
+    }
+    /* One fetch, two read paths: identical in every field the step reports. */
+    CHECK_EQ(a1[0].fetched,       a1[1].fetched);
+    CHECK_EQ(a1[0].missing,       a1[1].missing);
+    CHECK_EQ(a1[0].from_store,    a1[1].from_store);
+    CHECK_EQ(a1[0].from_mirror,   a1[1].from_mirror);
+    CHECK_EQ(a1[0].row_hits,      a1[1].row_hits);
+    CHECK_EQ(a1[0].not_final,     a1[1].not_final);
+    CHECK_EQ(a1[0].defer_skipped, a1[1].defer_skipped);
+    CHECK_EQ(a1[0].absent,        a1[1].absent);
+    CHECK_EQ(a1[0].fills_failed,  a1[1].fills_failed);
+    CHECK_EQ(a1[0].rows_full,     a1[1].rows_full);
+    CHECK_EQ(a1[0].r5,            a1[1].r5);
+    CHECK_EQ(a1[0].r4,            a1[1].r4);
+    CHECK_EQ(a1[0].r6,            a1[1].r6);
+
+    for (int arm = 0; arm < 2; ++arm) {
+        const Arm& s = a2[arm];
+        CHECK_EQ(s.fetched,       int64_t{2});
+        CHECK_EQ(s.missing,       int64_t{0});
+        CHECK_EQ(s.not_final,     int64_t{1});
+        CHECK_EQ(s.defer_skipped, int64_t{1});
+        CHECK_EQ(s.absent,        int64_t{0});
+        CHECK_EQ(s.fills_failed,  int64_t{0});
+        CHECK_EQ(s.bad_blocks,    int64_t{0});
+        CHECK_EQ(s.rows_full,     int64_t{0});
+        CHECK_EQ(s.r5,            int32_t{-1});
+        CHECK(s.r4 >= 0);
+        CHECK(s.r6 >= 0);
+        CHECK_EQ(s.batches,       int64_t{arm});
+    }
+    CHECK_EQ(a2[0].fetched,       a2[1].fetched);
+    CHECK_EQ(a2[0].not_final,     a2[1].not_final);
+    CHECK_EQ(a2[0].defer_skipped, a2[1].defer_skipped);
+    CHECK_EQ(a2[0].absent,        a2[1].absent);
+    CHECK_EQ(a2[0].fills_failed,  a2[1].fills_failed);
+    CHECK_EQ(a2[0].r5,            a2[1].r5);
+}
+
+TEST(a_pending_free_is_never_pinned_by_the_hot_step) {
+    /* FINDING 5's arm: the hot step fills a row for a missing hot id and PINS it, so a pending id's
+     * dead incarnation would be published AND held against the LRU. The loop and the pooled arm must
+     * give the same counters (the hot parity case's claim), and the gate must be ahead of the
+     * `have >= 0` arm so a pending id cannot be re-pinned through a row either. */
+    struct Arm {
+        int64_t fetched = 0, missing = 0, hot_pins = 0, hot_missing = 0, not_final = 0;
+        int64_t defer_skipped = 0, from_store = 0, from_mirror = 0, absent = 0, rows_full = 0;
+        int64_t batches = 0, reads = 0, pool_fetched = 0;
+        int32_t r5 = 0;
+    };
+    Arm a[2];
+    for (int arm = 0; arm < 2; ++arm) {
+        const bool on = arm != 0;
+        PoolEnv env(on ? "8" : nullptr);
+        HotFixture f;
+        REQUIRE_EQ(f.open(/*rows=*/22, /*n_store=*/24, on ? "defOnH" : "defOffH",
+                          /*nomirror=*/true), RAD_OK);
+        REQUIRE_EQ(f.tier.forget_block(5), RAD_OK);
+        CHECK_EQ(f.tier.row_map()[5], int32_t{-1});
+        CHECK(f.tier.is_final(5));
+        CHECK(f.tier.free_pending(5));
+
+        REQUIRE_EQ(f.hot({4, 5, 6}), RAD_OK);
+        Arm& s = a[arm];
+        s.fetched = f.last_fetched;       s.missing = f.last_missing;
+        s.hot_pins = f.tier.hot_pins.load();
+        s.hot_missing = f.tier.hot_missing.load();
+        s.not_final = f.tier.not_final.load();
+        s.defer_skipped = f.tier.defer_skipped.load();
+        s.from_store = f.tier.from_store.load();
+        s.from_mirror = f.tier.from_mirror.load();
+        s.absent = f.tier.absent.load();
+        s.rows_full = f.tier.rows_full.load();
+        s.batches = f.tier.read_pool_batches();
+        s.reads = f.tier.read_pool_reads();
+        s.pool_fetched = f.tier.read_pool_fetched();
+        s.r5 = f.tier.row_map()[5];
+        for (int64_t l = 0; l < kLayers; ++l) CHECK(f.tier.source(5, l, nullptr) == nullptr);
+        CHECK_EQ(f.mismatch_hot(4), int64_t{0});
+        CHECK_EQ(f.mismatch_hot(6), int64_t{0});
+
+        /* The same id alone: one id is the SEQUENTIAL loop even with the pool armed. */
+        if (on) {
+            REQUIRE_EQ(f.hot({5}), RAD_OK);
+            CHECK_EQ(f.last_fetched, int64_t{0});
+            CHECK_EQ(f.last_missing, int64_t{1});
+            CHECK_EQ(f.tier.hot_missing.load(),   int64_t{2});
+            CHECK_EQ(f.tier.not_final.load(),     int64_t{2});
+            CHECK_EQ(f.tier.defer_skipped.load(), int64_t{2});
+            CHECK_EQ(f.tier.row_map()[5],         int32_t{-1});
+        }
+    }
+    for (int arm = 0; arm < 2; ++arm) {
+        const Arm& s = a[arm];
+        CHECK_EQ(s.fetched,       int64_t{2});
+        CHECK_EQ(s.missing,       int64_t{1});
+        CHECK_EQ(s.hot_pins,      int64_t{2});
+        CHECK_EQ(s.hot_missing,   int64_t{1});
+        CHECK_EQ(s.not_final,     int64_t{1});
+        CHECK_EQ(s.defer_skipped, int64_t{1});
+        CHECK_EQ(s.from_store,    int64_t{2});
+        CHECK_EQ(s.from_mirror,   int64_t{0});
+        CHECK_EQ(s.absent,        int64_t{0});
+        CHECK_EQ(s.rows_full,     int64_t{0});
+        CHECK_EQ(s.r5,            int32_t{-1});
+        /* OFF: the loop took no batch at all; ON: one batch of the two extents (4 and 6). */
+        CHECK_EQ(s.batches,       int64_t{arm});
+        CHECK_EQ(s.reads,         arm ? int64_t{2} : int64_t{0});
+        CHECK_EQ(s.pool_fetched,  arm ? int64_t{2} : int64_t{0});
+    }
+    CHECK_EQ(a[0].hot_pins,      a[1].hot_pins);
+    CHECK_EQ(a[0].hot_missing,   a[1].hot_missing);
+    CHECK_EQ(a[0].not_final,     a[1].not_final);
+    CHECK_EQ(a[0].defer_skipped, a[1].defer_skipped);
+    CHECK_EQ(a[0].from_store,    a[1].from_store);
+    CHECK_EQ(a[0].fetched,       a[1].fetched);
+    CHECK_EQ(a[0].missing,       a[1].missing);
+    CHECK_EQ(a[0].r5,            a[1].r5);
+}
+
+TEST(a_pending_free_is_never_prefetched) {
+    /* The prefetch is an adoption too: a fresh row, published Prefetched, for a block whose free
+     * lands this commit. The prediction must be dropped at the gate -- no row, no store read, and
+     * the counters that name an unused prediction (prefetch_drop) stay 0 because nothing was filled. */
+    struct Arm {
+        int64_t issued = 0, drop = 0, defer_skipped = 0, fetched = 0, missing = 0, hot_pins = 0;
+        int32_t r5 = 0;
+    };
+    Arm a[2];
+    for (int arm = 0; arm < 2; ++arm) {
+        const bool on = arm != 0;
+        PoolEnv env(on ? "8" : nullptr);
+        HotFixture f;
+        REQUIRE_EQ(f.open(/*rows=*/22, /*n_store=*/24, on ? "defOnP" : "defOffP",
+                          /*nomirror=*/true), RAD_OK);
+        /* hot_cfg may be re-called: the hot state is empty here, so this only states the switch. */
+        KVNvmeTier::HotCfg hc;
+        hc.on = true; hc.prefetch = true; hc.prefetch_max = 8; hc.sink = 1; hc.local = 8;
+        REQUIRE_EQ(f.tier.hot_cfg(hc), RAD_OK);
+        REQUIRE_EQ(f.tier.forget_block(5), RAD_OK);
+        CHECK(f.tier.free_pending(5));
+
+        REQUIRE_EQ(f.hot_next({4}, {5}), RAD_OK);
+        Arm& s = a[arm];
+        s.issued = f.tier.prefetch_issued.load();
+        s.drop = f.tier.prefetch_drop.load();
+        s.defer_skipped = f.tier.defer_skipped.load();
+        s.fetched = f.last_fetched;
+        s.missing = f.last_missing;
+        s.hot_pins = f.tier.hot_pins.load();
+        s.r5 = f.tier.row_map()[5];
+        for (int64_t l = 0; l < kLayers; ++l) CHECK(f.tier.source(5, l, nullptr) == nullptr);
+    }
+    for (int arm = 0; arm < 2; ++arm) {
+        const Arm& s = a[arm];
+        CHECK_EQ(s.issued,        int64_t{0});
+        CHECK_EQ(s.drop,          int64_t{0});
+        CHECK_EQ(s.defer_skipped, int64_t{1});
+        CHECK_EQ(s.r5,            int32_t{-1});
+        CHECK_EQ(s.fetched,       int64_t{1});   /* block 4 only */
+        CHECK_EQ(s.missing,       int64_t{0});
+        CHECK_EQ(s.hot_pins,      int64_t{1});
+    }
+    CHECK_EQ(a[0].issued,        a[1].issued);
+    CHECK_EQ(a[0].drop,          a[1].drop);
+    CHECK_EQ(a[0].defer_skipped, a[1].defer_skipped);
+    CHECK_EQ(a[0].fetched,       a[1].fetched);
+    CHECK_EQ(a[0].missing,       a[1].missing);
+    CHECK_EQ(a[0].hot_pins,      a[1].hot_pins);
+    CHECK_EQ(a[0].r5,            a[1].r5);
+}
+
+TEST(a_pending_free_is_never_re_adopted_by_a_staged_pass) {
+    /* THE SECOND ADOPTER with a rowless free reachable: lower_row() parks a (block, row) with its
+     * presence word already -1, so a later forget_block() of that block takes the ROWLESS branch and
+     * the pass's fill would re-publish the parked row for the dead incarnation. The build's floor is
+     * 0 (read inside open) so the whole parked pool is the fill's to take; the bell and fill margins
+     * are zeroed as well, because at 22 rows their default (rows / 8 = 2 each) would hold four rows
+     * away from the free pool this case counts. */
+    EnvGuard floor_env("RADIANCE_KV_NVME_BUILD_FLOOR", "0");
+    EnvGuard bell_env("RADIANCE_KV_NVME_BELL_KEEP", "0");
+    EnvGuard fill_env("RADIANCE_KV_NVME_FILL_KEEP", "0");
+    HotFixture f;
+    REQUIRE_EQ(f.open(/*rows=*/22, /*n_store=*/24, "defStage", /*nomirror=*/true,
+                      /*row_cache=*/true), RAD_OK);
+
+    std::vector<int32_t> s1, s2, s3;
+    for (int32_t b = 0; b < 20; ++b) s1.push_back(b);       /* 20 store fills */
+    s2.push_back(20); s2.push_back(21);                     /* the last two free rows */
+    s3.push_back(22); s3.push_back(23);                     /* no free row: two victim lowerings */
+    REQUIRE_EQ(f.hot(s1), RAD_OK);
+    REQUIRE_EQ(f.hot(s2), RAD_OK);
+    REQUIRE_EQ(f.hot(s3), RAD_OK);
+    CHECK_EQ(f.tier.hot_evictions.load(), int64_t{2});
+    CHECK_EQ(f.tier.parked_rows(), int64_t{2});
+    CHECK_EQ(f.tier.free_rows(),   int64_t{0});
+
+    /* The two ids whose rows the third step lowered -- found by scan: the victim tie order is the
+     * LRU index's business, not this case's statement. */
+    std::vector<int32_t> victims;
+    for (int32_t b = 0; b < 20; ++b)
+        if (f.tier.row_map()[b] < 0) victims.push_back(b);
+    REQUIRE_EQ((int64_t)victims.size(), int64_t{2});
+    for (int32_t v : victims) {
+        REQUIRE_EQ(f.tier.forget_block(v), RAD_OK);         /* ROWLESS: the row is parked, not mapped */
+        CHECK_EQ(f.tier.row_map()[v], int32_t{-1});
+        CHECK(f.tier.is_final(v));                          /* the end is deferred, not applied */
+        CHECK(f.tier.free_pending(v));
+    }
+    CHECK_EQ(f.tier.defer_skipped.load(), int64_t{0});
+
+    /* The pass: it must not re-publish either parked row -- and, its correction (S4-DEFER3), it must
+     * not free them into the pass's own pool either (a host fill inside the window could take one).
+     * They stay PARKED for the commit that applies the free. */
+    CHECK_EQ(f.tier.stage_open(),    int64_t{0});
+    CHECK_EQ(f.tier.stage_readopts.load(), int64_t{0});
+    CHECK_EQ(f.tier.parked_rows(),   int64_t{2});
+    CHECK_EQ(f.tier.free_rows(),     int64_t{0});
+    CHECK_EQ(f.tier.frees_adopt_refused(), int64_t{2});
+    CHECK_EQ(f.tier.defer_skipped.load(), int64_t{0});   /* the gates were not the pass's arm */
+    for (int32_t v : victims) {
+        CHECK_EQ(f.tier.row_map()[v], int32_t{-1});
+        for (int64_t l = 0; l < kLayers; ++l) CHECK(f.tier.source(v, l, nullptr) == nullptr);
+    }
+
+    /* Nothing re-published a row for either id, so the deferred end is APPLIED, not cancelled. The
+     * plane's own state after these commits (free / parked rows) is maintain_reserve()'s, not this
+     * case's statement. */
+    REQUIRE_EQ(f.tier.complete_blocks(nullptr, 0), RAD_OK);
+    REQUIRE_EQ(f.tier.complete_blocks(nullptr, 0), RAD_OK);
+    CHECK_EQ(f.tier.forgotten.load(), int64_t{2});
+    for (int32_t v : victims) {
+        CHECK(!f.tier.is_final(v));
+        CHECK_EQ(f.tier.store().extent_of(v), int32_t{-1});
+    }
+}
+
+TEST(a_re_reserved_id_leaves_the_defer2_window) {
+    /* THE ONE EXIT THAT DID NOT CLEAR IT -- and, once the take-back keys on the PIN (S4-DEFER3), the
+     * reason it must not be a cancel at all: a ROWLESS entry cleared nothing at the free, so
+     * 'defer(cancel:re-reserved)' would leave final_=1 standing and the next life's completion would
+     * be skipped (a row leak plus a stale servable extent). The entry APPLIES instead; the row the
+     * build re-reserved is the next life's PINNED claim and survives the clear. The hot call at the
+     * end is the regression guard: the row is never served while its id is not final. */
+    PoolEnv env(nullptr);   /* the pool is not this case's variable */
+    Fixture f;
+    REQUIRE_EQ(f.open(8, /*nomirror=*/true, "deferRes"), RAD_OK);
+    std::vector<int32_t> done;
+    for (int32_t b = 0; b < 4; ++b) done.push_back(b);
+    int64_t q = 0, fl = 0;
+    REQUIRE_EQ(f.tier.complete_blocks(done.data(), (int64_t)done.size(), &q, &fl), RAD_OK);
+    CHECK_EQ(fl, int64_t{0});
+    for (int32_t b = 0; b < 4; ++b) REQUIRE_EQ(f.tier.write_back(b), RAD_OK);
+    f.tier.flush();
+
+    REQUIRE_EQ(f.tier.forget_block(0), RAD_OK);   /* no row exists: the ROWLESS branch */
+    CHECK(f.tier.free_pending(0));
+    CHECK(f.tier.is_final(0));
+
+    /* The build re-reserves the id: reserve_rows() arms the row's epoch and does NOT clear final_. */
+    const int32_t id = 0;
+    int64_t reserved = 0;
+    REQUIRE_EQ(f.tier.reserve_rows(&id, 1, &reserved), RAD_OK);
+    CHECK_EQ(reserved, int64_t{1});
+    CHECK(f.tier.row_map()[0] >= 0);
+    CHECK(f.tier.free_pending(0));   /* still pending: the apply has not run */
+
+    /* Two commits: the rowless entry APPLIES (the cancel arm is the rowed entry's form only). */
+    REQUIRE_EQ(f.tier.complete_blocks(nullptr, 0), RAD_OK);
+    REQUIRE_EQ(f.tier.complete_blocks(nullptr, 0), RAD_OK);
+    CHECK(!f.tier.free_pending(0));
+    CHECK_EQ(f.tier.deferred_frees(), int64_t{0});       /* applied: the count is taken, not cancelled */
+    CHECK_EQ(f.tier.forgotten.load(),      int64_t{1});   /* the free's whole incarnation end landed */
+    CHECK(!f.tier.is_final(0));
+    CHECK(f.tier.row_map()[0] >= 0);                      /* the next life's claim keeps its row */
+    CHECK_EQ(f.tier.kind_of(0), (uint8_t)KVRowKind::Reserved);
+    CHECK_EQ(f.tier.pinned_rows(), int64_t{1});
+    CHECK_EQ(f.tier.store().extent_of(0), int32_t{-1});   /* the free's own extent is given back */
+
+    /* The guard: the id is not final any more, so a host step must neither pin nor fill its row --
+     * a stale flag or a stale final mark would serve the dead incarnation here. */
+    KVNvmeTier::HotCfg hc;
+    hc.on = true; hc.prefetch = false; hc.sink = 1; hc.local = 8;
+    REQUIRE_EQ(f.tier.hot_cfg(hc), RAD_OK);
+    KVNvmeTier::HotSet hs;
+    const int32_t sel[1] = {0};
+    hs.sel = sel; hs.n_sel = 1;
+    int64_t fetched = 0, missing = 0;
+    REQUIRE_EQ(f.tier.hot_step(hs, &fetched, &missing), RAD_OK);
+    CHECK_EQ(fetched, int64_t{0});
+    CHECK_EQ(missing, int64_t{1});
+    CHECK_EQ(f.tier.not_final.load(),   int64_t{1});
+    CHECK_EQ(f.tier.hot_missing.load(), int64_t{1});
+    CHECK(f.tier.row_map()[0] >= 0);
+    CHECK_EQ(f.tier.kind_of(0), (uint8_t)KVRowKind::Reserved);
+    CHECK_EQ(f.tier.pinned_rows(), int64_t{1});
+    /* No served-byte assertion here: the re-reserved row's CONTENT is the device store's, which no
+     * host path writes. */
 }
 
 /* ------------------------------------ (6) perf_: the pool's read throughput (the gpu01 gate lives here) */

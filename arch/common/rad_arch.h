@@ -1714,8 +1714,9 @@ inline int yarn_from(Geom& g, const RadModelMeta* meta, const char* prefix, int6
 }
 
 /* `rope` declared for the geometry's rotary: M-RoPE's mode and sections when the model has them,
- * `mode` otherwise. `op` names the row: "rope" (every caller), or "rope_rows" for a model that
- * wants the per-(token, pair) angles form at prefill row counts. */
+ * `mode` otherwise. `op` names the row: "rope" (every caller), or "rope_row" for a model that
+ * wants the per-(token, pair) angles form at prefill row counts. (The separate "rope_rows" op is
+ * ds41_rope_rows' cos/sin-plane form, a different contract.) */
 inline rad_op decl_rope(RadBuilder* b, const Geom& g, int64_t rows, int64_t head_dim,
                         int64_t n_head, int64_t n_head_kv, int64_t rot, const char* mode,
                         const char* op = "rope") {

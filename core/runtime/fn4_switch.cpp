@@ -1140,8 +1140,9 @@ static bool check_here(const std::string& name, int v, std::string* err) {
             if (err)
                 *err = std::string("draft_sample=") + std::to_string(v) + " refused: " +
                        (cap < 0 ? "no engine has registered a drafter"
-                                : "this server has no coupled drafter (--draft-coupling on, and a drafter whose walk "
-                                  "declares the coupling planes: deepseek41's DSpark over 2 .. 4 ranks)");
+                                : "this server has no coupled drafter (--draft-coupling on, and a drafter whose rounds "
+                                  "declare the coupling planes: deepseek41's DSpark walk or Qwen 4's MTP head -- a "
+                                  "linear serial chain -- or DFlash2's coupled block walk)");
             return false;
         }
         return true;

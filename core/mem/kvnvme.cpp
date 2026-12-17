@@ -178,6 +178,33 @@ int32_t KVNvmeStore::claim(uint64_t tag, uint64_t* evicted_tag) {
             pick = front.first;
             break;
         }
+        if (pick < 0) {
+            /* S4-FIX (15.12.): THE RING, NOT THE LOG, IS THE AUTHORITY. The completion-order deque
+             * can be exhausted (its stale entries popped) while ext_ still holds resident extents
+             * -- the 15.12. s4fix2-m32ax cell's stop: a completion's claim found nothing and the
+             * step failed with RAD_E_STATE ("called in the wrong phase") at a step that completed
+             * six blocks. The log is an ORDER, not the set: take the OLDEST resident extent by its
+             * claim seq, which is exactly the one the log's front would name if its entry had
+             * survived, and evict it the same way. A step never fails where an evictable extent
+             * exists; the victim is the same extent the order names. */
+            int64_t oldest = (int64_t)1 << 62;
+            int32_t best = -1;
+            for (int32_t i = 0; i < extents_; ++i) {
+                const Ext& x = ext_[(size_t)i];
+                if (x.state != 2 || x.seq <= 0) continue;
+                if ((int64_t)x.seq < oldest) { oldest = (int64_t)x.seq; best = i; }
+            }
+            if (best >= 0) {
+                Ext& x = ext_[(size_t)best];
+                if (evicted_tag) *evicted_tag = x.tag;
+                if (x.tag < index_.size() && index_[(size_t)x.tag].extent == best)
+                    index_[(size_t)x.tag] = Entry{};
+                x = Ext{};
+                evicted.fetch_add(1, std::memory_order_relaxed);
+                claim_scan.fetch_add(1, std::memory_order_relaxed);
+                pick = best;
+            }
+        }
         if (pick < 0) return -1;   /* nothing resident and nothing in flight: every extent is being written */
     }
 
@@ -360,8 +387,81 @@ int KVNvmeStore::read(int32_t ext, uint64_t tag, void* dst, int64_t* bytes, uint
     return RAD_OK;
 }
 
-void KVNvmeStore::release(int32_t ext, uint64_t tag) {
-    std::lock_guard<std::mutex> lk(mu_);
+/* ITEM 9: n consecutive extents in one transfer, per-block validation and CRC exactly as read(). See
+ * kvnvme.h for the contract. */
+int KVNvmeStore::read_run(int32_t ext0, int64_t n, const uint64_t* tags, void* dst, int* rc,
+                          int64_t* bytes, uint64_t* incarnation) {
+    if (!dst || !tags || !rc || !bytes || n <= 0 || ext0 < 0) return RAD_E_INVAL;
+    const int64_t A = DirectFile::alignment();
+    if (((uintptr_t)dst % (uintptr_t)A) != 0) return RAD_E_INVAL;
+
+    const int64_t block = block_bytes_, pitch = pitch_;
+    std::vector<Entry>   ent((size_t)n);
+    std::vector<uint8_t> usable((size_t)n, 0);   /* the pair validated: its payload is in this run */
+    std::vector<uint8_t> bad_id((size_t)n, 0);   /* the tag is outside the id space */
+    int64_t present = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!open_.load(std::memory_order_relaxed)) return RAD_E_STATE;
+        if ((int64_t)ext0 + n > extents_) return RAD_E_INVAL;   /* past the ring: refused, nothing read */
+        for (int64_t i = 0; i < n; ++i) {
+            const uint64_t tag = tags[i];
+            if (tag >= index_.size()) { bad_id[(size_t)i] = 1; continue; }
+            ent[(size_t)i] = index_[(size_t)tag];
+            const Entry& e = ent[(size_t)i];
+            if (e.generation != generation_) {
+                generation_fail.fetch_add(1, std::memory_order_relaxed);
+                continue;   /* another run's extent (a restart truncated the ring) */
+            }
+            if (e.state != 2 || e.extent != ext0 + (int32_t)i) {
+                read_absent.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            usable[(size_t)i] = 1;
+            ++present;
+        }
+    }
+
+    /* The call is well-formed (a refusal above left rc[] untouched): every block's answer starts
+     * ABSENT -- a pair that does not validate is reported, never served. */
+    for (int64_t i = 0; i < n; ++i) {
+        rc[i] = bad_id[(size_t)i] ? RAD_E_INVAL : RAD_E_STATE;
+        bytes[i] = 0;
+        if (incarnation) incarnation[i] = 0;
+    }
+    if (present == 0) return RAD_OK;   /* every block absent: rc[] says so, nothing to read */
+
+    /* ONE pread for the whole span. It covers an absent block's extent too when the run has one: those
+     * bytes are in the ring, are nobody's, and are discarded -- reading them costs the drive a pitch,
+     * not a second transfer. */
+    if (!transfer(false, dst, (int64_t)ext0 * pitch, n * pitch)) {
+        read_io_fail.fetch_add(present, std::memory_order_relaxed);
+        for (int64_t i = 0; i < n; ++i)
+            if (usable[(size_t)i]) rc[i] = RAD_E_IO;
+        return RAD_E_IO;
+    }
+    int64_t served = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        if (!usable[(size_t)i]) continue;
+        const uint8_t* p = (const uint8_t*)dst + i * pitch;
+        if (net::crc32c(p, (size_t)block) != ent[(size_t)i].crc) {
+            crc_fail.fetch_add(1, std::memory_order_relaxed);
+            rc[i] = RAD_E_STATE;   /* torn / foreign: absent for THIS block, its neighbours unaffected */
+            continue;
+        }
+        rc[i] = RAD_OK;
+        bytes[i] = block;
+        if (incarnation) incarnation[i] = ent[(size_t)i].incarnation;
+        ++served;
+    }
+    merged_reads.fetch_add(1, std::memory_order_relaxed);
+    merged_blocks.fetch_add(served, std::memory_order_relaxed);
+    reads.fetch_add(served, std::memory_order_relaxed);
+    read_bytes.fetch_add(served * block, std::memory_order_relaxed);
+    return RAD_OK;
+}
+
+void KVNvmeStore::release(int32_t ext, uint64_t tag) {    std::lock_guard<std::mutex> lk(mu_);
     if (!open_.load(std::memory_order_relaxed)) return;
     if (ext < 0 || ext >= extents_ || tag >= index_.size()) return;
     Ext& e = ext_[(size_t)ext];

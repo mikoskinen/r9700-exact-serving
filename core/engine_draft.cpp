@@ -238,6 +238,10 @@ void Engine::step_state_fini() {
     couple_readback_ = nullptr;
     if (step_end_) rad_event_destroy(step_end_);
     step_end_ = nullptr;
+    /* The completion write's per-rank end events (engine.h, complete_order_wait), made on first use
+     * under the write-at-completion switch: destroyed with the step's own. */
+    for (RadEvent e : wac_end_) if (e) rad_event_destroy(e);
+    wac_end_.clear();
     if (tok_end_) rad_event_destroy(tok_end_);
     tok_end_ = nullptr;
     if (conf_host_) rad_dev_free(conf_host_, RAD_MEM_HOST_PINNED);
@@ -1058,10 +1062,11 @@ int Engine::stage_couple_draws(const Row* rows, int n) {
         return stg;
     }
     /* Lever SD: draft_sample 0 drafts greedily (mode 0: the proposer keeps its greedy token, status 0, and the
-     * sampler couples nothing) -- the serial drafter stages draws every cycle; the block drafter stages none at 0. */
-    if (fn4::get(fn4::kDraftSample) < 1)
-        for (int i = 0; i < n; ++i) couple_draw_stage_[i].mode = 0;
-    for (int i = 0; i < n; ++i) ++(couple_draw_stage_[i].mode == 1 ? couple_n_samp_ : couple_n_greedy_);
+     * sampler couples nothing) -- the serial drafter stages draws every cycle; the block drafter stages none at 0.
+     * The rule is sched/mtp_couple_plan.h's, tested without a card. */
+    const int n_samp = mtp_couple_stage_modes(couple_draw_stage_, n, fn4::get(fn4::kDraftSample));
+    couple_n_samp_ += n_samp;
+    couple_n_greedy_ += n - n_samp;
     for (auto& rk : ranks_) {
         void* dst = rk->ctx.buf_ptr(couple_draws_rank_[(size_t)rk->index]);
         if (!dst) return RAD_E_STATE;

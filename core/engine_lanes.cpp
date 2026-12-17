@@ -313,6 +313,16 @@ void Engine::lane_select(int l) {
     if (bgl2b_ && (l == 1) != bgio_in_) {
         std::swap(step_end_, bgio_.step_end);
         std::swap(tok_end_, bgio_.tok_end);
+        /* audit #4: each lane's probe landing areas, so two overlapping lanes never write and read
+         * one buffer -- with #9 the word read there now decides a run kill. */
+        std::swap(stream_ctl_p_, bgio_.ctl_p);
+        std::swap(stream_ctlr_p_, bgio_.ctlr_p);
+        std::swap(stream_sel_p_, bgio_.sel_p);
+        std::swap(stream_ctl_n_, bgio_.ctl_n);
+        std::swap(stream_ctlr_n_, bgio_.ctlr_n);
+        std::swap(stream_ctlr_r_, bgio_.ctlr_r);
+        std::swap(stream_sel_stride_, bgio_.sel_stride);
+        std::swap(stream_sel_n_, bgio_.sel_n);
         std::swap(readback_.p, bgio_.rb_p);
         std::swap(readback_.n, bgio_.rb_n);
         std::swap(slots_host_, bgio_.slots_host);
@@ -2653,7 +2663,9 @@ int Engine::lane_tail_issue(int lane, const RadBatch* b, StepOut& so, std::vecto
         pfp->tissue += (double)(rad_mono_ns() - pft0) / 1e6;
         ++pfp->nt;
     }
-    RAD_TRY(stream_probe_issue(b));
+    /* The take's gate is the lane's own (lane_tail_finish's `so.n_rows > 0` below): the clear rides
+     * only with a copy a take will read (core/kvstream/latch.h, latch_clear_after_copy). */
+    RAD_TRY(stream_probe_issue(b, so.n_rows > 0));
     RAD_TRY(mark_step_end(b, so));
     /* tp8 dev 1b: the scored rows' copies here, before another lane's model part can follow on the stream (a no-op
      * outside --kld-record; with nothing between, the copies sit where collect's score_rows put them) */

@@ -257,7 +257,7 @@ struct SchedReq {
     bool     hit_owed = false;
     /* Why that hit was cut, for the counters (SchedMetrics::hit_cut_*): to nothing, or to a
      * snapshot more than an interval below it. */
-    enum class HitCut : uint8_t { None, NoSnapshot, Window, Adopt, ResumedBelow };
+    enum class HitCut : uint8_t { None, NoSnapshot, Window, Adopt, ResumedBelow, Nomirror, Tier };
     HitCut   hit_cut = HitCut::None;
     /* Admission waited a step for a sequence's deferred release before cutting its restore
      * (Scheduler::admit_one); it waits once. */
@@ -1360,6 +1360,9 @@ private:
      * allocate. */
     std::vector<DraftAdapt*> draft_est_;
     void    draft_cycle();
+    /* The step's deepest context: the most tokens among the rows it decodes (lever DDC, the context
+     * buckets of draft.h's cost table). 0 with the buckets off and when nothing decodes. */
+    int64_t step_ctx_tokens();
 
     /* The built-in prompt-lookup drafter (scheduler.cpp, ngram.h). Fills s.draft and returns how
      * many tokens it proposed; 0 when the sequence has no repeated pattern to extend. It tries

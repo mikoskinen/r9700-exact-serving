@@ -22,6 +22,20 @@
  *   5. A FULL PLANE STILL ANSWERS NOMEM AND READS THE MIRROR: ensure() keeps S2's RAD_E_NOMEM, the
  *      hot step never fails on a full plane (it counts the missing hot ids), and every seam answer
  *      is the mirror's own bytes.
+ *   6. THE LRU INDEX IS THE SCAN (14.12.2026): victim_row() -- the O(1) candidate heap -- equals
+ *      victim_row_scan(), the pre-index full-plane walk, over thousands of randomized states driven
+ *      through the public API (ensure / evict / pin / unpin / forget / hot_step with random lists),
+ *      after EVERY operation. A mutation of the index (a candidate cut at block > 0 instead of
+ *      >= 0, or the pinned test dropped in the heap's validation) fails this case by name.
+ *
+ *   7. THE SELECTION DIFF + CARRY-OVER (14.12.2026): the selection is diffed against the previous
+ *      call's copy, so only the entries that changed are acted on and only the ids whose last entry
+ *      changed away are unpinned; a stale copy, a missing departure or a dropped retry fails the case.
+ *      An id the previous step named and pinned is not walked
+ *      again -- hot_ids_ carries only what the step must act on -- and a pin taken back by unpin /
+ *      evict / an id's incarnation ending (forget_block) is acted on again at the next step. The
+ *      carried count, the filled count and the pin count separate the three hands; a mutation that
+ *      drops the carry-over, a miss's retry, or one invalidation fails the case by name.
  *
  * Geometry is the design's shape in miniature, as in kvnvmetier_test: three layers of 2 KiB a block,
  * so one block is 6,144 B and its extent 8,192 B.
@@ -95,8 +109,12 @@ struct HotFixture {
     FakeMirror mirror;
     std::string path;
 
-    /* Open at the geometry above, bind both buffers and arm `hc` (the policy). */
-    int open(int64_t rows, const KVNvmeTier::HotCfg& hc, const std::string& tag = "") {
+    /* Open at the geometry above, bind both buffers and arm `hc` (the policy). NOMIRROR is a case's
+     * own statement (the deferred-free cases need it); Cfg::row_cache is left at its default false,
+     * so row_cache_ = nomirror && row_cache is false here and maintain_reserve() is a no-op -- only
+     * the hot step's own lowering parks. */
+    int open(int64_t rows, const KVNvmeTier::HotCfg& hc, const std::string& tag = "",
+             int read_threads = -1, bool nomirror = false) {
         path = radtest::tmp_path("kvnvmehot" + tag + ".ring");
         KVNvmeTier::Cfg c;
         c.path           = path;
@@ -107,6 +125,8 @@ struct HotFixture {
         c.rows           = rows;
         c.generation     = 1;
         c.allow_buffered = true;
+        c.read_threads   = read_threads;   /* -1 reads the start switch; n arms the pool */
+        c.nomirror       = nomirror;
         const int rc = tier.open(c);
         if (rc != RAD_OK) return rc;
         tier.bind_mirror(mirror.bytes.data(), kLayerStride);
@@ -474,6 +494,384 @@ TEST(a_full_plane_still_answers_nomem_and_reads_the_mirror) {
     CHECK_EQ(f.tier.row_map()[11], -1);
     CHECK_EQ(f.tier.pinned_rows(), int64_t{2});
     for (int32_t x : { 1, 2, 9, 11 }) CHECK_EQ(f.mismatch(x), int64_t{0});
+}
+
+/* ------------------------------------------------------------------ (f) the index is the scan */
+/* THE LRU INDEX (14.12.2026): victim_row() is the candidate heap's front; victim_row_scan() is the
+ * pre-index full-plane walk (the rule the tier used through commit d93b90b6). The two must return the
+ * SAME ROW, not merely a row with the same stamp: the comparator's tie-break (lowest row index on an
+ * equal stamp) is the scan's strict `<`. Random ops over the public API drive the states -- fills from
+ * store and mirror, hits, prefetches, pins, unpins, evictions, frees -- and the equality is checked
+ * after EVERY one of them, so a missed lru_refresh (a candidate the heap lost) or a stale entry (a
+ * row that left the candidate set) fails here. `checks` states how many states were compared. */
+TEST(states_and_the_index_agree) {
+    HotFixture f;
+    REQUIRE_EQ(f.open(12, policy_cfg(/*prefetch=*/true, /*sink=*/1, /*local=*/4), "i"), RAD_OK);
+    uint64_t s = 0x0DDBA11CAFEF00Dull;
+    auto rnd = [&](int64_t n) -> int64_t {
+        s = mix(s + 0x9E3779B97F4A7C15ull);
+        return (int64_t)(s % (uint64_t)(n > 0 ? n : 1));
+    };
+    int64_t checks = 0, with_victim = 0, no_victim = 0;
+    for (int it = 0; it < 4000; ++it) {
+        const int64_t op = rnd(8);
+        if (op == 0) {
+            (void)f.tier.ensure((int32_t)rnd(kBlocks));
+        } else if (op == 1) {
+            (void)f.tier.evict((int32_t)rnd(kBlocks));          /* RAD_E_STATE when pinned: a state too */
+        } else if (op == 2) {
+            (void)f.tier.pin((int32_t)rnd(kBlocks));
+        } else if (op == 3) {
+            (void)f.tier.unpin((int32_t)rnd(kBlocks));
+        } else if (op == 4) {
+            const int32_t b = (int32_t)rnd(kBlocks);
+            (void)f.tier.forget_block(b);
+            /* The freed id starts a NEW incarnation: mark it final again so the states keep rows in
+             * play (and complete_blocks' own pin/unpin path runs here). */
+            (void)f.tier.complete_blocks(&b, 1, nullptr, nullptr);
+        } else {
+            /* A hot step with random lists (ids may repeat and may be absent: both are states). */
+            std::vector<int32_t> sink(1), local(6), sel(10), next(6);
+            for (auto& b : sink)  b = (int32_t)rnd(kBlocks);
+            for (auto& b : local) b = (int32_t)rnd(kBlocks);
+            for (auto& b : sel)   b = (int32_t)rnd(kBlocks);
+            for (auto& b : next)  b = (int32_t)rnd(kBlocks);
+            const int64_t n_sel  = rnd(11), n_local = rnd(7), n_next = rnd(7);
+            KVNvmeTier::HotSet hs;
+            hs.sink = sink.data();   hs.n_sink  = 1;
+            /* The local window is "oldest to newest": the tier keeps the tail (cfg.local = 4). */
+            hs.local = local.data(); hs.n_local = n_local;
+            hs.sel = sel.data();     hs.n_sel   = n_sel;
+            hs.next = next.data();   hs.n_next  = n_next;
+            (void)f.tier.hot_step(hs);
+        }
+        const int32_t idx  = f.tier.victim_row();
+        const int32_t scan = f.tier.victim_row_scan();
+        CHECK_EQ(idx, scan);
+        if (idx != scan) std::fprintf(stderr, "index %d != scan %d after op %lld of iteration %d\n",
+                                      idx, scan, (long long)op, it);
+        if (idx >= 0) ++with_victim; else ++no_victim;
+        ++checks;
+    }
+    CHECK_EQ(checks, int64_t{4000});
+    /* Both classes of state were really reached: a plane with candidates (the victim is a row) and
+     * one with none (every row pinned or free). An index that answered -1 everywhere, or one that
+     * answered a row at random, would pass neither count. */
+    CHECK(with_victim > 100);
+    CHECK(no_victim > 10);
+}
+
+/* --------------------------- (g) THE CARRY-OVER HOT SET (14.12.2026) */
+TEST(the_carry_over_walks_only_what_the_step_must_act_on) {
+    HotFixture f;
+    REQUIRE_EQ(f.open(8, policy_cfg(/*prefetch=*/false, /*sink=*/1, /*local=*/2), "g"), RAD_OK);
+
+    const int32_t sink[]  = { 10 };
+    const int32_t local[] = { 20, 21, 22 };   /* oldest to newest: 21 and 22 are taken */
+    const int32_t sel[]   = { 30, 31 };
+    KVNvmeTier::HotSet s;
+    s.sink = sink;  s.n_sink  = 1;
+    s.local = local; s.n_local = 3;
+    s.sel = sel;    s.n_sel   = 2;
+    int64_t fetched = -1, missing = -1;
+    REQUIRE_EQ(f.tier.hot_step(s, &fetched, &missing), RAD_OK);
+    CHECK_EQ(fetched, int64_t{5});            /* sink + 21,22 + 30,31: every one a new id */
+    CHECK_EQ(missing, int64_t{0});
+    CHECK_EQ(f.tier.hot_carried.load(), int64_t{0});
+    CHECK_EQ(f.tier.pinned_rows(), int64_t{5});
+    const int64_t pins0 = f.tier.hot_pins.load();
+    CHECK_EQ(pins0, int64_t{5});
+
+    /* STEP 2, THE SAME LISTS: every id is carried over -- nothing fetched, nothing counted missing,
+     * no pin taken, and every row still the mirror's bytes. A mutation that drops the carry-over
+     * (hot_ids_ gets every id again) fails the carried count here. */
+    fetched = missing = -1;
+    REQUIRE_EQ(f.tier.hot_step(s, &fetched, &missing), RAD_OK);
+    CHECK_EQ(fetched, int64_t{0});
+    CHECK_EQ(missing, int64_t{0});
+    CHECK_EQ(f.tier.hot_carried.load(), int64_t{2});   /* the SELECTION's two members (the feed is acted on) */
+    CHECK_EQ(f.tier.pinned_rows(), int64_t{5});
+    CHECK_EQ(f.tier.hot_pins.load(), pins0);
+    for (int32_t x : { 10, 21, 22, 30, 31 }) {
+        CHECK_EQ(f.tier.kind_of(x), kPinned);
+        CHECK_EQ(f.mismatch(x), int64_t{0});
+    }
+
+    /* A NEW ID IN THE LIST IS STILL ACTED ON, the carried ones are not. */
+    const int32_t sel2[] = { 30, 31, 32 };
+    s.sel = sel2; s.n_sel = 3;
+    fetched = missing = -1;
+    REQUIRE_EQ(f.tier.hot_step(s, &fetched, &missing), RAD_OK);
+    CHECK_EQ(fetched, int64_t{1});
+    CHECK_EQ(f.tier.hot_carried.load(), int64_t{2});   /* step 2's 30,31; step 3 changed the length:
+                                                        * a rebuild, so 30,31 were entered again */
+    CHECK_EQ(f.tier.kind_of(32), kPinned);
+    CHECK_EQ(f.mismatch(32), int64_t{0});
+
+    /* THE PIN THE CALLER TAKES BACK (unpin): the carry-over ends and the next step pins it again
+     * (a mutation that drops hot_invalidate from unpin leaves the row unpinned and fails here). */
+    REQUIRE_EQ(f.tier.unpin(30), RAD_OK);
+    const int64_t pins1 = f.tier.hot_pins.load();
+    REQUIRE_EQ(f.tier.hot_step(s, &fetched, &missing), RAD_OK);
+    CHECK_EQ(f.tier.kind_of(30), kPinned);
+    CHECK_EQ(f.tier.hot_pins.load(), pins1 + 1);
+
+    /* THE ROW THE CALLER EVICTS (evict): the same statement for evict(). */
+    REQUIRE_EQ(f.tier.unpin(31), RAD_OK);
+    REQUIRE_EQ(f.tier.evict(31), RAD_OK);
+    CHECK_EQ(f.tier.row_map()[31], -1);
+    fetched = missing = -1;
+    REQUIRE_EQ(f.tier.hot_step(s, &fetched, &missing), RAD_OK);
+    CHECK_EQ(fetched, int64_t{1});            /* the row is filled again */
+    CHECK(f.tier.row_map()[31] >= 0);
+    CHECK_EQ(f.tier.kind_of(31), kPinned);
+    CHECK_EQ(f.mismatch(31), int64_t{0});
+
+    /* THE ID'S INCARNATION ENDING (forget_block): the carry-over ends with it; the id is acted on
+     * again (a mutation that drops the invalidate from forget_block leaves block 10 without a row). */
+    REQUIRE_EQ(f.tier.forget_block(10), RAD_OK);
+    REQUIRE_EQ(f.tier.note_complete(sink, 1), RAD_OK);
+    fetched = missing = -1;
+    REQUIRE_EQ(f.tier.hot_step(s, &fetched, &missing), RAD_OK);
+    CHECK_EQ(fetched, int64_t{1});
+    CHECK(f.tier.row_map()[10] >= 0);
+    CHECK_EQ(f.tier.kind_of(10), kPinned);
+    CHECK_EQ(f.mismatch(10), int64_t{0});
+
+    /* THE POOLED HOT STEP (the served form): the same statements through hot_fill_pooled, and the
+     * pooled arm's lowering must be retried (a mutation that keeps a lowered id's mark leaves 5 and
+     * 6 without a row at step 3). */
+    HotFixture q;
+    REQUIRE_EQ(q.open(4, policy_cfg(/*prefetch=*/false, /*sink=*/0, /*local=*/0), "g3",
+                      /*read_threads=*/2), RAD_OK);
+    const int32_t four1[] = { 1, 2, 3, 4 };
+    KVNvmeTier::HotSet v;
+    v.sel = four1; v.n_sel = 4;
+    int64_t qmiss = -1, qfetched = -1;
+    REQUIRE_EQ(q.tier.hot_step(v, &qfetched, &qmiss), RAD_OK);
+    CHECK_EQ(qfetched, int64_t{4});
+    const int32_t four2[] = { 3, 4, 5, 6 };
+    v.sel = four2; v.n_sel = 4;
+    REQUIRE_EQ(q.tier.hot_step(v, &qfetched, &qmiss), RAD_OK);
+    CHECK_EQ(qmiss, int64_t{2});              /* the plane is full: 5 and 6 have no row this step */
+    REQUIRE_EQ(q.tier.hot_step(v, &qfetched, &qmiss), RAD_OK);
+    CHECK_EQ(qmiss, int64_t{0});              /* ...and both are acted on again */
+    CHECK(q.tier.row_map()[5] >= 0);
+    CHECK(q.tier.row_map()[6] >= 0);
+    CHECK_EQ(q.mismatch(5), int64_t{0});
+    CHECK_EQ(q.mismatch(6), int64_t{0});
+    CHECK_EQ(q.tier.hot_carried.load(), int64_t{6});   /* 3,4 carried at step 2 (they never left the
+                                                        * set) + all four at step 3 */
+
+    /* THE POOLED DEFER ARM (no free row and every row pinned) and the lowering after it: the ids
+     * the plane could not place are acted on again (a mutation that keeps a deferred or lowered id's
+     * mark leaves 5 and 6 without a row at step 4). */
+    HotFixture t2;
+    REQUIRE_EQ(t2.open(4, policy_cfg(/*prefetch=*/false, /*sink=*/0, /*local=*/0), "g5",
+                       /*read_threads=*/2), RAD_OK);
+    const int32_t all4[]  = { 1, 2, 3, 4 };
+    const int32_t plus2[] = { 1, 2, 3, 4, 5, 6 };
+    const int32_t drop2[] = { 1, 2, 5, 6 };
+    KVNvmeTier::HotSet z;
+    z.sel = all4;  z.n_sel = 4;
+    int64_t zf = -1, zm = -1;
+    REQUIRE_EQ(t2.tier.hot_step(z, &zf, &zm), RAD_OK);
+    CHECK_EQ(zf, int64_t{4});
+    z.sel = plus2; z.n_sel = 6;
+    REQUIRE_EQ(t2.tier.hot_step(z, &zf, &zm), RAD_OK);
+    CHECK_EQ(zm, int64_t{2});                 /* the plane is full and every row pinned: deferred */
+    z.sel = drop2; z.n_sel = 4;
+    REQUIRE_EQ(t2.tier.hot_step(z, &zf, &zm), RAD_OK);
+    CHECK_EQ(zm, int64_t{2});                 /* 3 and 4 leave; their rows are lowered, not reused */
+    REQUIRE_EQ(t2.tier.hot_step(z, &zf, &zm), RAD_OK);
+    CHECK_EQ(zm, int64_t{0});                 /* the freed rows are 5's and 6's now */
+    CHECK(t2.tier.row_map()[5] >= 0);
+    CHECK(t2.tier.row_map()[6] >= 0);
+    CHECK_EQ(t2.mismatch(5), int64_t{0});
+    CHECK_EQ(t2.mismatch(6), int64_t{0});
+
+    /* THE POOLED SKIP ARM, on a plane with room: a block whose bytes are not final yet gets no row,
+     * and it is acted on again once it is final (a mutation that keeps the skipped id's mark leaves
+     * it without a row for ever). */
+    HotFixture r;
+    REQUIRE_EQ(r.open(8, policy_cfg(/*prefetch=*/false, /*sink=*/0, /*local=*/0), "g4",
+                      /*read_threads=*/2), RAD_OK);
+    const int32_t two[] = { 1, 2 };
+    const int32_t three[] = { 1, 2, 3 };
+    KVNvmeTier::HotSet w;
+    w.sel = two; w.n_sel = 2;
+    int64_t sf = -1, sm = -1;
+    REQUIRE_EQ(r.tier.hot_step(w, &sf, &sm), RAD_OK);
+    CHECK_EQ(sf, int64_t{2});
+    REQUIRE_EQ(r.tier.forget_block(1), RAD_OK);   /* block 1's incarnation ends: not final, row freed */
+    w.sel = three; w.n_sel = 3;
+    REQUIRE_EQ(r.tier.hot_step(w, &sf, &sm), RAD_OK);
+    CHECK_EQ(sm, int64_t{1});                     /* not final: no row (the pooled ActSkip arm) */
+    CHECK_EQ(r.tier.row_map()[1], -1);
+    REQUIRE_EQ(r.tier.note_complete(two, 1), RAD_OK);   /* block 1 completes */
+    REQUIRE_EQ(r.tier.hot_step(w, &sf, &sm), RAD_OK);
+    CHECK_EQ(sm, int64_t{0});
+    CHECK(r.tier.row_map()[1] >= 0);
+    CHECK_EQ(r.tier.kind_of(1), kPinned);
+    CHECK_EQ(r.mismatch(1), int64_t{0});
+
+    /* THE SELECTION DIFF (14.12.2026): one mutable selection; a changed entry is the only id acted
+     * on, and the id it replaced is the only row unpinned. A mutation that leaves the previous copy
+     * stale re-enters the changed id and unpins the old one on EVERY call. */
+    HotFixture d;
+    REQUIRE_EQ(d.open(8, policy_cfg(/*prefetch=*/false, /*sink=*/0, /*local=*/0), "g6"), RAD_OK);
+    int32_t sel3[3] = { 1, 2, 3 };
+    KVNvmeTier::HotSet y;
+    y.sel = sel3; y.n_sel = 3;
+    int64_t df = -1, dm = -1;
+    REQUIRE_EQ(d.tier.hot_step(y, &df, &dm), RAD_OK);
+    CHECK_EQ(df, int64_t{3});
+    CHECK_EQ(d.tier.hot_pins.load(), int64_t{3});
+    CHECK_EQ(d.tier.hot_carried.load(), int64_t{0});
+    sel3[1] = 4;                              /* one entry changes: 2 -> 4 */
+    REQUIRE_EQ(d.tier.hot_step(y, &df, &dm), RAD_OK);
+    CHECK_EQ(df, int64_t{1});                 /* the diff fetched only the new id */
+    CHECK(d.tier.row_map()[4] >= 0);
+    CHECK_EQ(d.tier.kind_of(4), kPinned);
+    CHECK_EQ(d.tier.kind_of(2), kSelected);   /* the id whose last entry changed away: unpinned */
+    CHECK_EQ(d.tier.hot_unpins.load(), int64_t{1});
+    CHECK_EQ(d.tier.hot_pins.load(), int64_t{4});
+    CHECK_EQ(d.tier.hot_carried.load(), int64_t{2});   /* 1 and 3 carried */
+    /* the SAME array again: nothing is acted on, nothing is unpinned (the previous copy is current) */
+    REQUIRE_EQ(d.tier.hot_step(y, &df, &dm), RAD_OK);
+    CHECK_EQ(df, int64_t{0});
+    CHECK_EQ(d.tier.hot_unpins.load(), int64_t{1});
+    CHECK_EQ(d.tier.hot_pins.load(), int64_t{4});
+    CHECK_EQ(d.tier.hot_carried.load(), int64_t{5});   /* + 1,3,4 */
+    CHECK_EQ(d.mismatch(1) + d.mismatch(3) + d.mismatch(4), int64_t{0});
+    /* A NEW SELECTION LENGTH REBUILDS (the parent's walk): the old ids leave, the new ones enter. */
+    int32_t selp[2] = { 1, 3 };
+    y.sel = selp; y.n_sel = 2;
+    REQUIRE_EQ(d.tier.hot_step(y, &df, &dm), RAD_OK);
+    CHECK_EQ(df, int64_t{0});                 /* 1 and 3 re-entered and have their rows */
+    CHECK_EQ(d.tier.kind_of(4), kSelected);   /* 4 left the set */
+    /* A RETRY: an id that stays a member but whose row was taken back is acted on again even though
+     * the selection did not change. */
+    REQUIRE_EQ(d.tier.forget_block(1), RAD_OK);
+    REQUIRE_EQ(d.tier.note_complete(selp, 1), RAD_OK);
+    REQUIRE_EQ(d.tier.hot_step(y, &df, &dm), RAD_OK);
+    CHECK_EQ(df, int64_t{1});
+    CHECK(d.tier.row_map()[1] >= 0);
+    CHECK_EQ(d.tier.kind_of(1), kPinned);
+    CHECK_EQ(d.mismatch(1), int64_t{0});
+    /* A DIRTY ID THAT LEAVES AND RE-ENTERS is acted on ONCE: its retry is spent by the entry (a
+     * mutation that leaves it armed while it enters fetches it twice). The length never changes, so
+     * both calls take the diff path. */
+    REQUIRE_EQ(d.tier.forget_block(3), RAD_OK);
+    int32_t sel35[2] = { 1, 5 };
+    y.sel = sel35; y.n_sel = 2;
+    REQUIRE_EQ(d.tier.hot_step(y, &df, &dm), RAD_OK);   /* 3 departs while dirty, 5 enters */
+    CHECK_EQ(df, int64_t{1});
+    y.sel = selp; y.n_sel = 2;
+    const int64_t pinsb = d.tier.hot_pins.load();
+    REQUIRE_EQ(d.tier.hot_step(y, &df, &dm), RAD_OK);   /* 3 re-enters: its retry spent by the entry */
+    CHECK_EQ(df, int64_t{0});                 /* its parked row (THE GUARD's delay) is re-pinned */
+    CHECK(d.tier.hot_pins.load() - pinsb <= int64_t{1});   /* never once by each list */
+    CHECK_EQ(d.mismatch(1) + d.mismatch(3), int64_t{0});
+
+    /* THE PREFETCH ARMS NO CARRY-OVER: a prefetched row a read adopts must still be promoted in its
+     * step and an unused prediction must still be stamped before the selection. */
+    HotFixture g;
+    REQUIRE_EQ(g.open(8, policy_cfg(/*prefetch=*/true, /*sink=*/0, /*local=*/0), "g2"), RAD_OK);
+    const int32_t one[] = { 1 };
+    KVNvmeTier::HotSet u;
+    u.sel = one; u.n_sel = 1;
+    REQUIRE_EQ(g.tier.hot_step(u), RAD_OK);
+    REQUIRE_EQ(g.tier.hot_step(u), RAD_OK);
+    CHECK_EQ(g.tier.hot_carried.load(), int64_t{0});
+}
+
+/* ---------- (h) F8: a row THIS COMMIT retired is not handed to a fill inside the same commit */
+/* The engine's step makes two hot_step calls -- the step's issue (engine.cpp's issue_ahead) and its
+ * commit -- and hot_step used to release every parked row at its first call. A row a complete_blocks
+ * retired (the deferred free's apply, the commit's own reserve) was therefore free to be filled again
+ * in the same commit, while a launch that had read its old presence word could still be reading it.
+ * The commit's parks are held to the NEXT complete_blocks; this case drives exactly that window.
+ *
+ * DEPENDENCY: Cfg::row_cache is left at its default false (only nomirror is set), so row_cache_ is
+ * false and maintain_reserve() is a no-op -- the only parks here are the hot step's own lowering. If
+ * a later edit arms the cache, free_rows() == 2 / parked_rows() == 1 / park_held == 1 must be
+ * re-derived (the reserve adds parks of its own). */
+TEST(a_row_retired_by_this_commit_is_not_handed_to_a_fill_in_it) {
+    HotFixture f;
+    REQUIRE_EQ(f.open(4, policy_cfg(/*prefetch=*/false, /*sink=*/1, /*local=*/1), "r8",
+                      /*read_threads=*/0, /*nomirror=*/true), RAD_OK);
+
+    /* (a) Block 9 has an extent, so a hot fill of it is a real store read. This fixture binds a REAL
+     * mirror (Cfg::mirror_placeholder is false), which is why write_back works under NOMIRROR; a
+     * served NOMIRROR start refuses it. */
+    REQUIRE_EQ(f.tier.write_back(9), RAD_OK);
+    f.tier.flush();
+    REQUIRE(f.tier.store().resident(9));
+
+    /* (b) Four blocks' rows, all of the plane's four. They are ordinary rows: unpinned and Selected.
+     * The fixture's blocks are all final already (mark_all_final), and complete_blocks skips a final
+     * block -- so the commit that would unpin a completed row cannot do it here; unpin() is exactly
+     * the same state change. */
+    const int32_t four_blocks[4] = { 1, 2, 3, 4 };
+    int64_t reserved = -1;
+    REQUIRE_EQ(f.tier.reserve_rows(four_blocks, 4, &reserved), RAD_OK);
+    CHECK_EQ(reserved, int64_t{4});
+    CHECK_EQ(f.tier.free_rows(), int64_t{0});
+    for (int32_t b : { 1, 2, 3, 4 }) REQUIRE_EQ(f.tier.unpin(b), RAD_OK);
+    CHECK_EQ(f.tier.pinned_rows(), int64_t{0});
+
+    /* (c) The id's incarnation ends: NOMIRROR defers the free, so its row is still the id's. */
+    REQUIRE_EQ(f.tier.forget_block(3), RAD_OK);
+    CHECK_EQ(f.tier.deferred_frees(), int64_t{1});
+    CHECK(f.tier.row_of(3) >= 0);
+
+    /* (d) The first complete_blocks after the forget only swaps the ledger: the free is NOT applied
+     * on the first call (the step recorded then has run at the second). */
+    REQUIRE_EQ(f.tier.complete_blocks(nullptr, 0), RAD_OK);
+    CHECK_EQ(f.tier.deferred_frees(), int64_t{1});
+    CHECK(f.tier.row_of(3) >= 0);
+
+    /* (e) The second applies it: the row is RETIRED IN THIS COMMIT -- free only at the next one. */
+    REQUIRE_EQ(f.tier.complete_blocks(nullptr, 0), RAD_OK);
+    CHECK_EQ(f.tier.deferred_frees(), int64_t{0});
+    CHECK_EQ(f.tier.row_of(3), int32_t{-1});
+    CHECK_EQ(f.tier.forgotten.load(), int64_t{1});
+    CHECK_EQ(f.tier.free_rows(), int64_t{0});        /* retired, not free */
+    CHECK_EQ(f.tier.parked_rows(), int64_t{0});      /* retiring is not a park */
+    CHECK_EQ(f.tier.park_held.load(), int64_t{1});   /* the row a same-commit release would have freed */
+
+    /* (f) A hot step IN THAT SAME COMMIT (the engine's issue call). Block 9 has no row, so the plane
+     * is full from the step's point of view: the LRU's row is taken and parked for the NEXT step, and
+     * block 9 is served by S2's path this step. BEFORE THE FIX the retired row was free here and the
+     * fill rewrote it at once (row_map()[9] == block 3's row, fetched 1). */
+    const int32_t nine[1] = { 9 };
+    KVNvmeTier::HotSet s;
+    s.sel = nine; s.n_sel = 1;
+    int64_t fetched = -1, missing = -1;
+    REQUIRE_EQ(f.tier.hot_step(s, &fetched, &missing), RAD_OK);
+    CHECK_EQ(fetched, int64_t{0});
+    CHECK_EQ(missing, int64_t{1});
+    CHECK_EQ(f.tier.hot_missing.load(), int64_t{1});
+    CHECK_EQ(f.tier.hot_evictions.load(), int64_t{1});
+    CHECK_EQ(f.tier.row_map()[9], -1);
+    CHECK_EQ(f.tier.park_held.load(), int64_t{1});
+    CHECK_EQ(f.tier.parked_rows(), int64_t{1});      /* the step's victim, parked for the next step */
+
+    /* (g) The next commit releases both: the row this commit retired and the step's own victim. */
+    REQUIRE_EQ(f.tier.complete_blocks(nullptr, 0), RAD_OK);
+    CHECK_EQ(f.tier.free_rows(), int64_t{2});
+    CHECK_EQ(f.tier.parked_rows(), int64_t{0});
+
+    /* (h) The next step's hot set gets its row -- from the store's extent, so the bytes are block
+     * 9's own (the retired row, freed one commit later, is an ordinary free row again). */
+    fetched = -1; missing = -1;
+    REQUIRE_EQ(f.tier.hot_step(s, &fetched, &missing), RAD_OK);
+    CHECK(f.tier.row_map()[9] >= 0);
+    CHECK_EQ(fetched, int64_t{1});
+    CHECK_EQ(missing, int64_t{0});
+    CHECK_EQ(f.tier.from_store.load(), int64_t{1});
+    CHECK_EQ(f.mismatch(9), int64_t{0});
 }
 
 RAD_TEST_MAIN()

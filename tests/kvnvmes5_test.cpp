@@ -123,7 +123,8 @@ struct Fixture {
     FakeMirror mirror;
     std::string path;
 
-    int open(int64_t rows, bool nomirror, bool wac, const std::string& tag = "", bool verify = false) {
+    int open(int64_t rows, bool nomirror, bool wac, const std::string& tag = "", bool verify = false,
+             bool placeholder = false) {
         path = radtest::tmp_path("kvnvmes5" + tag + ".ring");
         KVNvmeTier::Cfg c;
         c.path                = path;
@@ -137,6 +138,7 @@ struct Fixture {
         c.nomirror            = nomirror;
         c.write_at_completion = wac;
         c.verify              = verify;
+        c.mirror_placeholder  = placeholder;
         const int rc = tier.open(c);
         if (rc != RAD_OK) return rc;
         tier.bind_mirror(mirror.bytes.data(), kLayerStride);
@@ -230,6 +232,22 @@ struct Rig {
         return RAD_OK;
     }
 };
+
+/* Rewrite `block`'s extent BEHIND the tier's back (case 10's move): a fresh claim bumps the store's
+ * incarnation and the payload is another block's bytes with a CRC of its own, so the store alone
+ * cannot tell whose extent it reads -- only the stamp the tier published can refuse it. */
+int32_t publish_foreign_extent(KVNvmeTier& tier, int32_t block, uint64_t tag) {
+    Aligned buf(kPitch);
+    if (!buf) return -1;
+    fill(buf.p, kBbytes * kLayers, tag);
+    uint64_t ev = KVNvmeStore::kNoneTag;
+    const int32_t ext = tier.store().claim(block, &ev);
+    if (ext < 0) return -1;
+    tier.store().write_async(ext, block, buf.p);
+    tier.store().flush();
+    (void)tier.store().done();   /* applied at the STORE: the tier's published stamp is now stale */
+    return ext;
+}
 
 }  /* namespace */
 
@@ -465,23 +483,31 @@ TEST(the_tail_is_written_at_every_commit_and_is_never_a_row) {
     CHECK_EQ(f.tier.not_final.load(), int64_t{1});
     CHECK_EQ(f.tier.absent.load(), int64_t{0});
 
-    /* Step 2: one more token, so the bytes change; the next write replaces the extent (force) and
-     * the store serves the new payload, byte-exact against the mirror. */
+    /* Step 2: S4-WALL3 (15.12.): A ROWLESS TAIL IS NOT REWRITTEN BY write_partials. Under NOMIRROR a
+     * tail's tokens are written into ITS ROW by the step's device pass, so a rowless tail is one no
+     * pass wrote since the store last took its bytes -- the store's current extent IS the block's
+     * bytes (resident + the id's incarnation), and the force rewrite is skipped. The host mirror's
+     * edit below is not a write: the store keeps the step-1 bytes until the block completes. */
     for (int64_t l = 0; l < kLayers; ++l)
         fill(f.mirror.bytes.data() + l * kLayerStride + 6 * kBbytes, kBbytes, uint64_t{7777});
     REQUIRE_EQ(f.tier.write_partials(tail, 1, &written), RAD_OK);
+    CHECK_EQ(written, int64_t{1});
     CHECK_EQ(f.tier.partials.load(), int64_t{2});
     std::unique_ptr<Aligned> buf(new Aligned(kPitch));
     REQUIRE(bool(*buf));
     int64_t bytes = kPitch;
     REQUIRE_EQ(f.tier.store().read(f.tier.store().extent_of(6), 6, buf->p, &bytes), RAD_OK);
     for (int64_t l = 0; l < kLayers; ++l)
-        CHECK_EQ(std::memcmp(buf->p + l * kBbytes, f.mirror.at(l, 6), (size_t)kBbytes), 0);
+        CHECK(std::memcmp(buf->p + l * kBbytes, f.mirror.at(l, 6), (size_t)kBbytes) != 0);
 
     /* The block then completes: it is marked final (and, with the switch on, re-written by the
-     * completion), so a fetch serves it from the store into a row. */
+     * completion from the mirror/row), so the final payload is the new bytes and a fetch serves it
+     * from the store into a row. */
     REQUIRE_EQ(f.tier.complete_blocks(tail, 1), RAD_OK);
     CHECK(f.tier.is_final(6));
+    REQUIRE_EQ(f.tier.store().read(f.tier.store().extent_of(6), 6, buf->p, &bytes), RAD_OK);
+    for (int64_t l = 0; l < kLayers; ++l)
+        CHECK_EQ(std::memcmp(buf->p + l * kBbytes, f.mirror.at(l, 6), (size_t)kBbytes), 0);
     fetched = 0;
     REQUIRE_EQ(f.tier.ensure(6, &fetched), RAD_OK);
     CHECK_EQ(fetched, int64_t{1});
@@ -818,6 +844,265 @@ TEST(the_completed_range_is_whole_blocks_of_the_committed_length) {
         if (c.k0 > 0) CHECK_EQ((c.k0 - 1) * bs + bs - 1 >= c.before && (c.k0 - 1) * bs + bs - 1 < c.after, false);
         CHECK_EQ(c.k1 * bs + bs - 1 >= c.before && c.k1 * bs + bs - 1 < c.after, false);
     }
+}
+
+/* ---------- (14) F7: a re-armed row is PINNED, so no taker can have it while its step runs */
+TEST(a_rearmed_row_is_pinned_so_no_taker_can_have_it) {
+    Fixture f;
+    REQUIRE_EQ(f.open(/*rows=*/4, /*nomirror=*/true, /*wac=*/false, "rearm"), RAD_OK);
+    const int32_t five[1] = { 5 };
+
+    /* The build (S6) takes the row for a block the step is about to write; the block then completes,
+     * so its row stops being a pinned tail and joins the ordinary rows. The reservation comes FIRST:
+     * a block that is already final is skipped by complete_blocks, so it could not unpin a row that
+     * was reserved after its completion. */
+    int64_t reserved = -1;
+    REQUIRE_EQ(f.tier.reserve_rows(five, 1, &reserved), RAD_OK);
+    CHECK_EQ(reserved, int64_t{1});
+    const int32_t r = f.tier.row_of(5);
+    REQUIRE(r >= 0);
+    CHECK_EQ(f.tier.kind_of(5), (uint8_t)KVRowKind::Reserved);
+    CHECK_EQ(f.tier.pinned_rows(), int64_t{1});
+    CHECK_EQ(f.tier.rows_reserved.load(), int64_t{1});
+    REQUIRE_EQ(f.tier.complete_blocks(five, 1), RAD_OK);   /* the block completes: unpinned, Selected */
+    CHECK_EQ(f.tier.kind_of(5), (uint8_t)KVRowKind::Selected);
+    CHECK_EQ(f.tier.pinned_rows(), int64_t{0});
+    CHECK_EQ(f.tier.row_of(5), r);                         /* the word is kept: the bytes are its own */
+
+    /* The id's incarnation ends. NOMIRROR defers the free one commit, so the rowed word stands and
+     * the row is still the id's -- present, and UNPINNED: the window finding 7 is about. */
+    REQUIRE_EQ(f.tier.forget_block(5), RAD_OK);
+    CHECK_EQ(f.tier.deferred_frees(), int64_t{1});
+    CHECK_EQ(f.tier.row_of(5), r);
+
+    /* THE RE-ARM: the same block is reserved again. It hands out no row and costs no new
+     * reservation, but the id's presence word is published again for a step that is about to write
+     * the row -- so the row is that step's until its device store has landed. */
+    reserved = -1;
+    REQUIRE_EQ(f.tier.reserve_rows(five, 1, &reserved), RAD_OK);
+    CHECK_EQ(reserved, int64_t{0});
+    CHECK_EQ(f.tier.rows_reserved.load(), int64_t{1});
+    CHECK_EQ(f.tier.row_of(5), r);
+    CHECK_EQ(f.tier.rearm_pinned.load(), int64_t{1});
+    CHECK_EQ(f.tier.rearm_stale.load(), int64_t{0});
+    /* THE CLAIM, as every taker reads it: Reserved and pinned... */
+    CHECK_EQ(f.tier.kind_of(5), (uint8_t)KVRowKind::Reserved);
+    CHECK_EQ(f.tier.pinned_rows(), int64_t{1});
+    /* ...so the policy has no victim (the re-armed row is not free to be taken) ... */
+    CHECK_EQ(f.tier.victim_row(), int32_t{-1});
+    /* ...and the caller cannot give the row back while the step it was re-armed for may read it. */
+    CHECK_EQ(f.tier.evict(5), RAD_E_STATE);
+    CHECK_EQ(f.tier.row_of(5), r);
+
+    /* The new incarnation completes: the row joins the ordinary rows, and the OLDER incarnation's
+     * deferred free is cancelled by the newer reservation's epoch (it would clear the wrong life). */
+    REQUIRE_EQ(f.tier.complete_blocks(five, 1), RAD_OK);
+    CHECK_EQ(f.tier.kind_of(5), (uint8_t)KVRowKind::Selected);
+    CHECK_EQ(f.tier.pinned_rows(), int64_t{0});
+    REQUIRE_EQ(f.tier.complete_blocks(nullptr, 0), RAD_OK);
+    CHECK_EQ(f.tier.deferred_frees(), int64_t{0});
+    CHECK_EQ(f.tier.forgotten.load(), int64_t{0});
+
+    /* Nothing pins it any more: the caller's statement frees the row, and the plane is whole. */
+    CHECK_EQ(f.tier.evict(5), RAD_OK);
+    CHECK_EQ(f.tier.row_of(5), int32_t{-1});
+    CHECK_EQ(f.tier.free_rows(), int64_t{4});
+}
+
+/* ---------------- (15) the refusal's CLASS reaches the engine: a stale read is named (verdict 3) */
+TEST(a_nomirror_stale_extent_refusal_is_named_class_3) {
+    /* The shape the engine actually runs under NOMIRROR: the mirror is the one-block carve-skip
+     * placeholder, so a stale extent has no fall-back and the step fails -- and until now the failure
+     * reached the engine as "neither a resident row nor a store extent", which is false (the extent is
+     * there, it is another incarnation's). block_verdict() names the third cause. */
+    Fixture f;
+    REQUIRE_EQ(f.open(/*rows=*/8, /*nomirror=*/true, /*wac=*/true, "ph", /*verify=*/false,
+                      /*placeholder=*/true), RAD_OK);
+    const int32_t one[1] = { 5 };
+
+    /* The build takes the row, the device writes it, the completion publishes the extent. */
+    int64_t reserved = -1;
+    REQUIRE_EQ(f.tier.reserve_rows(one, 1, &reserved), RAD_OK);
+    CHECK_EQ(reserved, int64_t{1});
+    const int32_t row5 = f.tier.row_of(5);
+    REQUIRE(row5 >= 0);
+    for (int64_t l = 0; l < kLayers; ++l)
+        fill(f.tier.plane_layer(l) + (int64_t)row5 * kBbytes, kBbytes, uint64_t{5105});
+    REQUIRE_EQ(f.tier.complete_blocks(one, 1), RAD_OK);
+    REQUIRE(f.tier.store().extent_of(5) >= 0);
+    REQUIRE_EQ(f.tier.evict(5), RAD_OK);
+
+    /* The extent becomes another incarnation's, behind the tier's back. */
+    REQUIRE(publish_foreign_extent(f.tier, 5, uint64_t{4242}) >= 0);
+
+    /* The read is refused (NOMIRROR: no mirror to fall through to) and the class is named. */
+    int64_t fetched = -1;
+    REQUIRE_EQ(f.tier.ensure(5, &fetched), RAD_E_STATE);
+    CHECK_EQ(fetched, int64_t{0});
+    CHECK_EQ(f.tier.row_of(5), int32_t{-1});
+    CHECK(f.tier.store().extent_of(5) >= 0);
+    CHECK_EQ(f.tier.stale_extent.load(), int64_t{1});
+    CHECK_EQ(f.tier.absent.load(), int64_t{0});
+    CHECK_EQ(f.tier.bad_blocks.load(), int64_t{0});
+    CHECK_EQ(f.tier.io_fail.load(), int64_t{0});
+    CHECK_EQ(f.tier.io_fail_write.load(), int64_t{0});
+    CHECK_EQ(f.tier.fills_failed.load(), int64_t{1});
+    CHECK_EQ(f.tier.store().crc_fail.load(), int64_t{0});
+    CHECK_EQ(f.tier.store().read_io_fail.load(), int64_t{0});
+    CHECK_EQ(f.tier.store().reads.load(), int64_t{1});
+    CHECK_EQ(f.tier.block_verdict(5), 3);
+    CHECK(f.tier.report().find("stale extent 1") != std::string::npos);
+}
+
+/* ------------- (16) the control: a stale read the tier RECOVERED from is no class at all */
+TEST(a_served_stale_refusal_reports_no_class) {
+    /* The same sequence with a real mirror bound: the stale read falls through to the mirror, the row
+     * is published and the block is served -- `stale_extent` counts it, but no refusal reached a step,
+     * so no class may survive it. */
+    Fixture f;
+    REQUIRE_EQ(f.open(/*rows=*/8, /*nomirror=*/false, /*wac=*/true, "ctl"), RAD_OK);
+    const int32_t one[1] = { 5 };
+    int64_t reserved = -1;
+    REQUIRE_EQ(f.tier.reserve_rows(one, 1, &reserved), RAD_OK);
+    CHECK_EQ(reserved, int64_t{1});
+    const int32_t row5 = f.tier.row_of(5);
+    REQUIRE(row5 >= 0);
+    for (int64_t l = 0; l < kLayers; ++l)
+        fill(f.tier.plane_layer(l) + (int64_t)row5 * kBbytes, kBbytes, uint64_t{5105});
+    REQUIRE_EQ(f.tier.complete_blocks(one, 1), RAD_OK);
+    REQUIRE_EQ(f.tier.evict(5), RAD_OK);
+    REQUIRE(publish_foreign_extent(f.tier, 5, uint64_t{4242}) >= 0);
+
+    int64_t fetched = -1;
+    REQUIRE_EQ(f.tier.ensure(5, &fetched), RAD_OK);
+    CHECK_EQ(fetched, int64_t{1});
+    CHECK(f.tier.row_of(5) >= 0);
+    CHECK_EQ(f.mismatch(5), int64_t{0});
+    CHECK_EQ(f.tier.stale_extent.load(), int64_t{1});
+    CHECK_EQ(f.tier.bad_blocks.load(), int64_t{0});
+    CHECK_EQ(f.tier.io_fail.load(), int64_t{0});
+    CHECK_EQ(f.tier.block_verdict(5), 0);
+}
+
+/* ------- (17) the clear holds: a later foreign extent cannot resurrect an old stale class */
+TEST(a_cleared_mark_never_reports_a_stale_class) {
+    /* The mark is written by every read attempt (cleared at its start), so a read that refused for
+     * ANOTHER reason cannot leave the previous refusal's class behind -- and the state alone would
+     * not tell them apart: after a released extent and a fresh foreign write, row < 0, ext >= 0,
+     * ext_inc_ != 0 and the incarnation differs, so the class-3 gate passes on the state. */
+    Fixture f;
+    REQUIRE_EQ(f.open(/*rows=*/8, /*nomirror=*/true, /*wac=*/true, "clr", /*verify=*/false,
+                      /*placeholder=*/true), RAD_OK);
+    const int32_t one[1] = { 5 };
+    int64_t reserved = -1;
+    REQUIRE_EQ(f.tier.reserve_rows(one, 1, &reserved), RAD_OK);
+    const int32_t row5 = f.tier.row_of(5);
+    REQUIRE(row5 >= 0);
+    for (int64_t l = 0; l < kLayers; ++l)
+        fill(f.tier.plane_layer(l) + (int64_t)row5 * kBbytes, kBbytes, uint64_t{5105});
+    REQUIRE_EQ(f.tier.complete_blocks(one, 1), RAD_OK);
+    REQUIRE_EQ(f.tier.evict(5), RAD_OK);
+    REQUIRE(publish_foreign_extent(f.tier, 5, uint64_t{4242}) >= 0);
+    int64_t fetched = -1;
+    REQUIRE_EQ(f.tier.ensure(5, &fetched), RAD_E_STATE);
+    REQUIRE_EQ(f.tier.block_verdict(5), 3);     /* the first refusal's class */
+    CHECK_EQ(f.tier.stale_extent.load(), int64_t{1});
+
+    /* The extent goes back: the next read is the NOMIRROR ABSENT arm, and that read must clear. */
+    const int32_t ext0 = f.tier.store().extent_of(5);
+    REQUIRE(ext0 >= 0);
+    f.tier.store().release(ext0, 5);
+    REQUIRE_EQ(f.tier.store().extent_of(5), int32_t{-1});
+    fetched = -1;
+    REQUIRE_EQ(f.tier.ensure(5, &fetched), RAD_E_STATE);
+    CHECK_EQ(f.tier.absent.load(), int64_t{1});
+    CHECK_EQ(f.tier.stale_extent.load(), int64_t{1});
+
+    /* A foreign extent lands again: the state is the class-3 gate's, the mark is not. */
+    REQUIRE(publish_foreign_extent(f.tier, 5, uint64_t{7777}) >= 0);
+    CHECK(f.tier.store().extent_of(5) >= 0);
+    CHECK_EQ(f.tier.block_verdict(5), 0);
+
+    /* A fresh read of the same block names it again. */
+    fetched = -1;
+    REQUIRE_EQ(f.tier.ensure(5, &fetched), RAD_E_STATE);
+    CHECK_EQ(f.tier.stale_extent.load(), int64_t{2});
+    CHECK_EQ(f.tier.block_verdict(5), 3);
+    CHECK_EQ(f.tier.bad_blocks.load(), int64_t{0});
+    CHECK_EQ(f.tier.io_fail.load(), int64_t{0});
+    CHECK_EQ(f.tier.io_fail_write.load(), int64_t{0});
+}
+
+/* ----------------------- (18) a driver read refusal is named (verdict 4) and counted apart */
+TEST(a_driver_read_refusal_is_named_class_4) {
+    /* THE ORDER IS LOAD-BEARING: both blocks' extents are resident before the ring file is truncated,
+     * so the read of block 6 is the one the driver refuses (a pwrite past the end of a truncated file
+     * re-extends it, which would take the absent/CRC arm instead). */
+    Fixture f;
+    REQUIRE_EQ(f.open(/*rows=*/8, /*nomirror=*/false, /*wac=*/true, "io"), RAD_OK);
+    const int32_t one[1] = { 5 };
+    REQUIRE_EQ(f.tier.complete_blocks(one, 1), RAD_OK);
+    int64_t fetched = 0;
+    REQUIRE_EQ(f.tier.ensure(5, &fetched), RAD_OK);   /* the one successful store read */
+    CHECK_EQ(fetched, int64_t{1});
+    CHECK_EQ(f.tier.store().reads.load(), int64_t{1});
+    REQUIRE_EQ(f.tier.evict(5), RAD_OK);
+
+    /* The ring file goes behind the store's back: a resident extent's transfer now fails. */
+    REQUIRE_EQ(::truncate(f.path.c_str(), 0), 0);
+    fetched = -1;
+    REQUIRE_EQ(f.tier.ensure(5, &fetched), RAD_E_IO);
+    CHECK_EQ(fetched, int64_t{0});
+    CHECK_EQ(f.tier.fills_failed.load(), int64_t{1});
+    CHECK_EQ(f.tier.absent.load(), int64_t{0});
+    CHECK_EQ(f.tier.bad_blocks.load(), int64_t{0});
+    CHECK_EQ(f.tier.io_fail.load(), int64_t{1});
+    CHECK_EQ(f.tier.io_fail_write.load(), int64_t{0});   /* the read's counter, not the write's */
+    CHECK_EQ(f.tier.store().read_io_fail.load(), int64_t{1});
+    CHECK_EQ(f.tier.store().reads.load(), int64_t{1});
+    CHECK_EQ(f.tier.block_verdict(5), 4);
+    const std::string report = f.tier.report();
+    CHECK(report.find("io_fail 1 (a read)") != std::string::npos);
+    CHECK(report.find("write io_fail 0") != std::string::npos);
+}
+
+/* ----------------------- (19) the engine's by-name text names the tier's verdict class */
+TEST(the_engine_refusal_text_names_the_tier_verdict_class) {
+    /* g5's engine hand-off (review fix, 17.12.): the tier states classes 3 and 4 (block_verdict,
+     * cases 17-18 above) and the engine's three refusal sites (the group fetch's stage run, rank 0's
+     * strict latch, a follower's) render them through rad::kvstream::block_verdict_text. Until this
+     * landed every site printed the class-2 sentence -- "it has neither a resident row nor a store
+     * extent" -- for a stale or driver-refused read, a false cause that sends the operator to the
+     * wrong fix (raise the row count, check adoption) instead of the incarnation/IO one.
+     *
+     * The strings are the spec's three mappings, exact: a site that swapped two of them, or that
+     * folded 3/4 back into the absence sentence, fails here. */
+    using rad::kvstream::block_verdict_text;
+    const std::string c1 = "its store extent was refused by the checksum (a condemned block)";
+    const std::string c3 = "its store extent belongs to an earlier incarnation of the id (the read was refused)";
+    const std::string c4 = "the driver refused the transfer of its store extent (a read error, retried)";
+    const std::string c2 = "it has neither a resident row nor a store extent";
+    CHECK_EQ(std::string(block_verdict_text(1)), c1);
+    /* CLASS 3 NAMES THE STALE READ, never the absence sentence. */
+    CHECK_EQ(std::string(block_verdict_text(3)), c3);
+    CHECK(std::string(block_verdict_text(3)).find("neither a resident row") == std::string::npos);
+    /* CLASS 4 NAMES THE DRIVER'S REFUSAL. */
+    CHECK_EQ(std::string(block_verdict_text(4)), c4);
+    CHECK(std::string(block_verdict_text(4)).find("neither a resident row") == std::string::npos);
+    /* Classes 0/2 keep the text they had, and the shim's -1 (no tier, or no verdict) too: the
+     * fallthrough can never claim a class it was not given. */
+    CHECK_EQ(std::string(block_verdict_text(0)), c2);
+    CHECK_EQ(std::string(block_verdict_text(2)), c2);
+    CHECK_EQ(std::string(block_verdict_text(-1)), c2);
+    /* The S6 strict site's note is added to the fallthrough ONLY (an adopted block has no row until
+     * the store backs it -- never true of a stale or IO refusal). */
+    CHECK_EQ(std::string(block_verdict_text(2, /*adoption_hint=*/false)), c2);
+    CHECK_EQ(std::string(block_verdict_text(2, /*adoption_hint=*/true)),
+             c2 + " (an adopted block has no row until the store backs it)");
+    CHECK_EQ(std::string(block_verdict_text(3, /*adoption_hint=*/true)), c3);
+    CHECK_EQ(std::string(block_verdict_text(4, /*adoption_hint=*/true)), c4);
+    /* Four classes, four different sentences: no two classes can be read as one cause. */
+    CHECK(c1 != c2 && c1 != c3 && c1 != c4 && c2 != c3 && c2 != c4 && c3 != c4);
 }
 
 RAD_TEST_MAIN()

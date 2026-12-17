@@ -700,6 +700,10 @@ struct MoeFP8 {
      * no quantiser for it. Set before declare. */
     bool   hr_in = false;
     rad_op op_gu = 0, op_dn = 0, op_gather = 0;
+    /* Digest 17.12. items 5 + 7: the gate_up GEMM with the gated quantiser's pass in its epilogue
+     * for the plain IQR code forms (moe_gemm_iqr_gq), issued in place of op_gu and gq_iqr.step
+     * over a run of at least 64 sorted rows; 0 = the pair, as before. */
+    rad_op op_gu_gq = 0;
     /* Config::exl3_dk_rows (lever P): the decode-band-bytes ops over 17 .. dk_rows tokens, 0 where not declared or not
      * served. dk_takes: a pass of `rows` tokens may be issued with them (pass's `dk`). */
     rad_op op_gu_dk = 0, op_dn_dk = 0;
@@ -1051,6 +1055,125 @@ struct MoeFP8 {
     void shared_up(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool gate_done = false) const;
 };
 
+/* ---- the IQR expert encodings (format 11; r4d_iqr.h) ----------------------------------------
+ *
+ * Three encodings declare format-11 experts: a container that already holds the GEMM's lane
+ * order ("stored": a lane table, a scale table and a form word), a natural computed trellis
+ * (codes, a trellis table, trellis.mad, and the kRowF32 scale pair), and a natural plain code
+ * form (affine codes with a scalar table, a 4-vector grid or a zero plane, a bf16 scale a
+ * (row, 128), /fwht128) -- R4D_IQR_PLAIN_FORMS, the forms moe_gemm_iqr_gq builds. Each view is
+ * declared by what its encoding holds: the codes with their table/grid/zero plane, and the
+ * scale plane(s) at their own extents (one plane) or at the weight's logical [rows, K] (several
+ * planes: scale with codes for stored, scale with scale.col for a trellis). */
+struct MoeIqrEnc {
+    int      kind = 0;             /* 0 not an IQR encoding, 1 stored, 2 natural trellis, 3 plain */
+    bool     plain = false;        /* a plain code form (table, grid, zero) moe_gemm_iqr_gq builds */
+    uint32_t codes_dtype = 0;      /* the weight view's dtype (the first selected plane's) */
+    const char* codes_planes = nullptr;
+    const char* scale_planes = nullptr;
+    uint32_t scale_dtype = 0;
+    bool     scale_logical = false;/* the scale view is declared at the weight's [rows, K]
+                                    * (several planes), not its own [rows, K/128] */
+};
+
+inline int moe_iqr_ubits(uint32_t dt) {
+    static const uint32_t kU[] = { RAD_U1, RAD_U2, RAD_U3, RAD_U4, RAD_U5, RAD_U6, RAD_U7, RAD_U8 };
+    for (int i = 0; i < 8; ++i)
+        if (dt == kU[i]) return i + 1;
+    return 0;
+}
+
+/* Whether a form word (r4d_iqr.h's layout) is one of R4D_IQR_PLAIN_FORMS: table u2..u5, grid
+ * u8/u9/u10/u12 at 4-vectors, zero u6, all at a bf16 scale a (row, 128), unrotated. */
+inline bool moe_iqr_plain_word(uint32_t w) {
+    w &= ~(15u << 22);                                    /* the run bits are a kernel argument */
+    const uint32_t kind = w & 15u, bits = (w >> 4) & 31u, lv = (w >> 9) & 7u;
+    if (((w >> 12) & 31u) || ((w >> 17) & 7u) || ((w >> 20) & 3u) || ((w >> 26) & 1u)) return false;
+    if (kind == 2u) return bits == 6u && lv == 0u;                              /* kZero */
+    if (kind == 3u) return bits >= 2u && bits <= 5u && lv == 0u;                /* kTable */
+    if (kind == 4u) return lv == 2u && (bits == 8u || bits == 9u || bits == 10u || bits == 12u);
+    return false;                                                               /* kGrid */
+}
+
+inline MoeIqrEnc moe_iqr_enc(const RadEncoding& e) {
+    MoeIqrEnc r;
+    if (e.n_planes <= 0) return r;
+    if (rad_enc_is(&e, "stored")) {
+        const RadEncPlane* lane = rad_enc_plane(&e, "lane");
+        const RadEncPlane* fp = rad_enc_plane(&e, "form");
+        const RadEncPlane* scs = rad_enc_plane(&e, "scale");
+        if (!lane || lane->kind != RAD_PLANE_TABLE || !fp || !scs) return r;
+        r.kind = 1;
+        r.plain = moe_iqr_plain_word((uint32_t)fp->block[0]);
+        r.codes_dtype = RAD_U8;
+        r.codes_planes = "lane,codes";
+        r.scale_planes = "scale,codes";
+        r.scale_dtype = RAD_U8;
+        r.scale_logical = true;
+        return r;
+    }
+    if (rad_enc_is(&e, "trellis")) {
+        const RadEncPlane* cp = rad_enc_plane(&e, "codes");
+        if (!cp || !rad_enc_plane(&e, "trellis.mad")) return r;
+        r.kind = 2;
+        r.codes_dtype = cp->dtype;
+        r.codes_planes = "codes,trellis,trellis.mad";
+        r.scale_planes = "scale,scale.col";
+        r.scale_dtype = RAD_F32;
+        r.scale_logical = true;
+        return r;
+    }
+    if (!rad_enc_is(&e, "affine") || e.n_planes != 3 ||
+        std::strcmp(e.transform, "fwht128") != 0)
+        return r;
+    const RadEncPlane* cp = &e.plane[0];
+    const RadEncPlane* sc = rad_enc_plane(&e, "scale");
+    if (std::strncmp(cp->role, "codes", RAD_ENC_STR) != 0 || cp->block[0] != 1) return r;
+    if (!sc || sc->kind != RAD_PLANE_TILED || sc->block[0] != 1 || sc->block[1] != 128 ||
+        sc->dtype != RAD_BF16)
+        return r;
+    const RadEncPlane* tp = rad_enc_plane(&e, "table");
+    const RadEncPlane* gp = rad_enc_plane(&e, "grid");
+    const RadEncPlane* zp = rad_enc_plane(&e, "zero");
+    if ((tp ? 1 : 0) + (gp ? 1 : 0) + (zp ? 1 : 0) != 1) return r;
+    int bits = 0, lv = 0;
+    const char* planes = nullptr;
+    if (tp) {                                              /* scalar codebook */
+        bits = moe_iqr_ubits(cp->dtype);
+        if (bits < 1 || bits > 7 || cp->block[1] != 1) return r;
+        if (tp->kind != RAD_PLANE_TABLE || tp->dtype != RAD_I8 || tp->extent[0] != 1 ||
+            tp->extent[1] < 2 || tp->extent[1] > ((int64_t)1 << bits))
+            return r;
+        planes = "codes,table";
+    } else if (gp) {                                       /* vector codebook, 4-vectors */
+        const int b = cp->dtype == RAD_U9 ? 9 : cp->dtype == RAD_U10 ? 10
+                    : cp->dtype == RAD_U11 ? 11 : cp->dtype == RAD_U12 ? 12 : moe_iqr_ubits(cp->dtype);
+        if (b < 8 || b > 12 || cp->block[1] != 4) return r;
+        if (gp->kind != RAD_PLANE_TABLE || gp->dtype != RAD_I8 || gp->extent[1] != 4 ||
+            gp->extent[0] < 1 || gp->extent[0] > ((int64_t)1 << b) ||
+            (((int64_t)1 << b) << 2) > 16384)
+            return r;
+        bits = b; lv = 2;
+        planes = "codes,grid";
+    } else {                                               /* unsigned codes under a zero */
+        if (zp->kind != RAD_PLANE_TILED || zp->block[0] != 1 || zp->block[1] != 128 ||
+            !moe_iqr_ubits(zp->dtype))
+            return r;
+        bits = moe_iqr_ubits(cp->dtype);
+        if (bits < 1 || bits > 8 || cp->block[1] != 1) return r;
+        planes = "codes,zero";
+    }
+    const uint32_t word = (uint32_t)(tp ? 3 : gp ? 4 : 2) | ((uint32_t)bits << 4) | ((uint32_t)lv << 9);
+    r.kind = 3;
+    r.plain = moe_iqr_plain_word(word);
+    r.codes_dtype = cp->dtype;
+    r.codes_planes = planes;
+    r.scale_planes = "scale";
+    r.scale_dtype = RAD_BF16;
+    r.scale_logical = false;
+    return r;
+}
+
 inline int MoeFP8::format_of(const RadEncoding& e) {
     if (rad_enc_is(&e, EXL3_SCHEME)) return 12;
     if (ggml_type_of(e)) return 10;
@@ -1081,6 +1204,14 @@ inline int MoeFP8::format_of(const RadEncoding& e) {
             return RAD_E_DTYPE;
         return 11;
     }
+    /* A plain IQR code form (r4d_iqr.h): affine codes with a table, a 4-vector grid or a zero
+     * plane, a bf16 scale a (row, 128), /fwht128. Its views and the fused gate_up are declared
+     * like the trellis's (moe_iqr_enc). Only a form libr4d actually builds (`plain`, one of
+     * R4D_IQR_PLAIN_FORMS) is served: a table u6, a grid u11 or a zero of another width is an
+     * affine IQR container no kernel reads, so it is refused here (a clean dtype error) rather
+     * than declared and then crashing on its first issue. */
+    const MoeIqrEnc qi = moe_iqr_enc(e);
+    if (qi.kind == 3) return qi.plain ? 11 : RAD_E_DTYPE;
     if (linear_is_mxfp4(e)) return 8;
     if (rad_enc_is(&e, "plain") && e.n_planes == 1 && e.plane[0].dtype == RAD_BF16) return 3;
     if (!rad_enc_is(&e, "affine")) return RAD_E_DTYPE;
@@ -1808,10 +1939,13 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                    {w.eff.x, w.sorted, w.eoff}, {w.edn});
         if (!op_gu || !op_dn) return RAD_E_INVAL;
     } else if (c.expert_iqr) {
-        /* ---- IQR trellis experts (format 11): one weight and scale table per projection in
-         * EXPERT order, read by `moe_gemm_iqr`. Phase 3a: experts whole on their rank (no width
-         * slicing; TP1 or expert parallel), IQ2R/IQ3R computed trellis with the kRowF32 scale pair.
-         * The codes view selects trellis and trellis.mad; the scale view scale and scale.col. */
+        /* ---- IQR experts (format 11): one weight and scale table per projection in EXPERT
+         * order, read by `moe_gemm_iqr`. Phase 3a: experts whole on their rank (no width
+         * slicing; TP1 or expert parallel). The encodings: a stored lane form; a computed trellis
+         * (codes, trellis, trellis.mad) with the kRowF32 scale pair; or a plain code form (table,
+         * grid or zero at a bf16 scale, /fwht128) -- the last also declares the fused gate_up and
+         * gated quantiser (moe_gemm_iqr_gq) where libr4d serves it. Each projection's views are
+         * declared from its own encoding (moe_iqr_enc). */
         const bool ep = c.n_expert != c.n_expert_all;
         if (split) {
             fprintf(stderr, "radiance: IQR experts sliced by width land in phase 3b (N aligned to "
@@ -1823,20 +1957,20 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             return RAD_E_UNSUPPORTED;
         }
         const long long g0 = (long long)c.expert_base;
-        auto codes_dtype = [&](bool down) -> uint32_t {
+        auto enc_at = [&](bool down) {
             RadEncoding e{};
             const char* nmv = down ? nm.f("blk.%d.ffn_down_exps.%lld.weight", l, g0)
                                    : nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l, g0);
-            if (!weight_enc(b, nmv, &e)) return 0;
-            if (rad_enc_is(&e, "stored")) return rad_enc_plane(&e, "lane") ? RAD_U8 : 0;
-            const RadEncPlane* cp = rad_enc_plane(&e, "codes");
-            if (!cp || !rad_enc_plane(&e, "trellis.mad")) return 0;
-            return cp->dtype;
+            MoeIqrEnc q;
+            if (weight_enc(b, nmv, &e)) q = moe_iqr_enc(e);
+            return q;
         };
-        const uint32_t dtq[2] = { codes_dtype(false), codes_dtype(true) };
+        const MoeIqrEnc qgu = enc_at(false), qdn = enc_at(true);
+        const uint32_t dtq[2] = { qgu.codes_dtype, qdn.codes_dtype };
         if (!dtq[0] || !dtq[1]) {
-            fprintf(stderr, "radiance: layer %d's IQR experts are not a computed trellis "
-                            "(trellis.mad) with a kRowF32 scale\n", l);
+            fprintf(stderr, "radiance: layer %d's IQR experts are not a stored IQR plane, a computed "
+                            "trellis (trellis.mad) or a plain code form (table, grid, zero) at a "
+                            "bf16 scale\n", l);
             return RAD_E_DTYPE;
         }
         /* The activation pair the gate_up GEMM reads: had_quant_act_i8g over the block input into
@@ -1860,14 +1994,10 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                          c.rows * c.top_k, true, false);
         const int lgg = gq_iqr.declare(b, ga, w.egu, iqr_d, c.n_ff_exp, "silu",
                                        c.rows * c.top_k, true, true);
-        const bool stored_ex = [&]() {
-            RadEncoding e{};
-            return weight_enc(b, nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l, g0), &e) &&
-                   rad_enc_is(&e, "stored");
-        }();
-        const char* const ecodes = stored_ex ? "lane,codes" : "codes,trellis,trellis.mad";
-        const char* const escale = stored_ex ? "scale,codes" : "scale,scale.col";
-        const uint32_t sdt = stored_ex ? RAD_U8 : RAD_F32;
+        /* The scale views: a single scale plane is declared at its own extents [rows, K/128]; a
+         * multi-plane view (stored, trellis) at the weight's logical [rows, K]. */
+        const int64_t gusr = qgu.scale_logical ? g.n_embd : g.n_embd / RAD_FP8_BLOCK;
+        const int64_t dnsr = qdn.scale_logical ? c.n_ff_exp : c.n_ff_exp / RAD_FP8_BLOCK;
         const int   sh = ep ? RAD_SHARD_NONE : RAD_SHARD_COL;
         const int   shg = ep ? RAD_SHARD_NONE : RAD_SHARD_ROW;
         /* Declared in separate loops, never grouped per expert: a table is a run of consecutive
@@ -1877,7 +2007,8 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         for (int64_t e = 0; e < ne; ++e) {
             const int64_t ge = (long long)(c.expert_base + e);
             w_gu[(size_t)e] = decl_view(b, nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l, ge),
-                                        nullptr, ecodes, dtq[0], {2 * c.n_ff_exp, g.n_embd},
+                                        nullptr, qgu.codes_planes, dtq[0],
+                                        {2 * c.n_ff_exp, g.n_embd},
                                         RAD_ACCESS_CONDITIONAL, shg, grp_expert_slot(l, (int)e, 0),
                                         nullptr, 0);
             if (!w_gu[(size_t)e]) { fprintf(stderr, "iqr decl l=%d e=%lld: gate_up weight view failed\n", l, (long long)e); return RAD_E_INVAL; }
@@ -1886,7 +2017,8 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             const int64_t ge = (long long)(c.expert_base + e);
             w_gus[(size_t)e] = decl_view(b, nm.f("blk.%d.ffn_gate_up_exps.%lld.scale", l, ge),
                                          nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l, ge),
-                                         escale, sdt, {2 * c.n_ff_exp, g.n_embd},
+                                         qgu.scale_planes, qgu.scale_dtype,
+                                         {2 * c.n_ff_exp, gusr},
                                          RAD_ACCESS_CONDITIONAL, shg, grp_expert_slot(l, (int)e, 0),
                                          nullptr, 0);
             if (!w_gus[(size_t)e]) { fprintf(stderr, "iqr decl l=%d e=%lld: gate_up scale view failed\n", l, (long long)e); return RAD_E_INVAL; }
@@ -1894,7 +2026,8 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         for (int64_t e = 0; e < ne; ++e) {
             const int64_t ge = (long long)(c.expert_base + e);
             w_dn[(size_t)e] = decl_view(b, nm.f("blk.%d.ffn_down_exps.%lld.weight", l, ge),
-                                        nullptr, ecodes, dtq[1], {g.n_embd, c.n_ff_exp},
+                                        nullptr, qdn.codes_planes, dtq[1],
+                                        {g.n_embd, c.n_ff_exp},
                                         RAD_ACCESS_CONDITIONAL, sh, grp_expert_slot(l, (int)e, 1),
                                         nullptr, 0);
             if (!w_dn[(size_t)e]) { fprintf(stderr, "iqr decl l=%d e=%lld: down weight view failed\n", l, (long long)e); return RAD_E_INVAL; }
@@ -1903,7 +2036,8 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             const int64_t ge = (long long)(c.expert_base + e);
             w_dns[(size_t)e] = decl_view(b, nm.f("blk.%d.ffn_down_exps.%lld.scale", l, ge),
                                          nm.f("blk.%d.ffn_down_exps.%lld.weight", l, ge),
-                                         escale, sdt, {g.n_embd, c.n_ff_exp},
+                                         qdn.scale_planes, qdn.scale_dtype,
+                                         {g.n_embd, dnsr},
                                          RAD_ACCESS_CONDITIONAL, sh, grp_expert_slot(l, (int)e, 1),
                                          nullptr, 0);
             if (!w_dns[(size_t)e]) { fprintf(stderr, "iqr decl l=%d e=%lld: down scale view failed\n", l, (long long)e); return RAD_E_INVAL; }
@@ -1927,6 +2061,33 @@ inline int MoeFP8::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                  tab_d.data(), (int)tab_d.size());
         op_gu = rw(b, hgu, {iqr_a.q8, iqr_a.s8, w.sorted, w.eoff}, {w.egu});
         op_dn = rw(b, hdn, {iqr_d.q8, iqr_d.s8, w.sorted, w.eoff}, {w.edn});
+        /* A container whose layout hook refuses the form (an IQR word outside R4D_IQR_FORMS, e.g.
+         * a stored table that names none) resolves neither op: refuse it here at declare with a
+         * dtype error, as the bf16 branch does, rather than at the first issue. */
+        if (!op_gu || !op_dn) return RAD_E_DTYPE;
+        /* Digest 17.12. items 5 + 7, one landing: where libr4d declares it, the gate_up GEMM and
+         * the gated quantiser run as ONE launch (moe_gemm_iqr_gq: both parts, the SwiGLU, the
+         * width-128 Hadamard and the int8 codes, the pair's bytes, with no bf16 gate_up plane).
+         * Declared for the PLAIN code forms only (qgu.plain: table, grid or zero, a natural
+         * encoding or a stored one): a computed trellis keeps the pair (the fused kernel does not
+         * carry its decoder, and a trellis container must still start), and not under the
+         * calibration tap, which sums the bf16 product plane the fused kernel does not write.
+         * `N` is the weight table's rows, the same N as the pair's gate_up op (twice the gated
+         * width), so both ops' layout hooks describe the one stored weight; the fused tile's K
+         * loop is whole 256-K chunks. Declared even though the engine keeps the pair for now (see
+         * the issue gate): its resolve is what proves the declare/layout path coherent. N (the
+         * table rows) must be whole 256 too, matching the kernel's 128-column groups. */
+        if (qgu.plain && !c.calib && g.n_embd % (2 * RAD_FP8_BLOCK) == 0 &&
+            c.n_ff_exp % RAD_FP8_BLOCK == 0 && rad_op_declared(b, "moe_gemm_iqr_gq"))
+            op_gu_gq = rw(b, rad_decl_op(b, "moe_gemm_iqr_gq",
+                                         RAD_PARAMS(RAD_RANGE("M", 1, c.rows),
+                                                    RAD_INT("N", 2 * c.n_ff_exp), RAD_INT("K", g.n_embd),
+                                                    RAD_INT("n_expert", ne), RAD_INT("top_k", c.top_k),
+                                                    RAD_INT("group", 128),
+                                                    RAD_STR("a_order", "token"),
+                                                    RAD_STR("dtype", "i8a8h")),
+                                         tab_g.data(), (int)tab_g.size()),
+                          {iqr_a.q8, iqr_a.s8, w.sorted, w.eoff}, {iqr_d.q8, iqr_d.s8});
     } else {
     /* Config::expert_mx_a8 (format 8) in a bf16 trunk: the block quantises the routed input itself, one f32 scale a 128 of
      * K (quant_act_fp8: E4M3, as the trunk's fp8 models' norm quantiser writes it), and the gate product's codes. */
@@ -3455,6 +3616,17 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
         RAD_ISSUE_N(c_, op_aq, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     brow_slice(iqr_a.q8, r0, rows, g.n_embd),
                     brow_slice(iqr_a.s8, r0, rows, g.n_embd / RAD_FP8_BLOCK));
+    /* Digest 17.12. items 5 + 7: the fused gate_up + gated quantiser (moe_gemm_iqr_gq) was to serve
+     * this pass's routed arm where it was declared and the run reaches the tile form (64 sorted
+     * rows), in place of the gate_up op and the gated quantiser below. It stays OFF for now: its
+     * block owns 16 sorted rows while the pair it replaces owns 64, so per sorted row it re-decodes
+     * each expert weight four times as often as the pair. The only timing measured (the card run
+     * that motivated the fix) came from the pre-fix kernel, whose dead grp>=1 waves read a quarter
+     * of those weights, so it was not a fair before/after. The engine keeps the pair until a card
+     * measurement at full work shows the fused total below the pair total; then set this true (and
+     * the structural 64-row tile the review names would remove the gap in the first place). */
+    constexpr bool kIqrGqFused = false;
+    const bool gq_fused = kIqrGqFused && c.expert_iqr && op_gu_gq && rows * k >= 64;
     /* fn4 E10: the decode band's fused chain, in place of the split gate_up here and down below */
     const bool x3gd = c.expert_exl3 && op_x3gd && rows >= EXL3_GD_MIN_ROWS &&
                       (rows <= x3gd_hi16 || (rows <= x3gd_hi && step_qmax <= 16)) &&
@@ -3467,12 +3639,20 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
         for (int rep = 0; rep < x3rep; ++rep)
             issue_exl3(c_, xdk ? op_gu_dk : op_gu, EXL3_GATE_UP, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                        brows(b_x3h, rows * k));
-    else if (c.expert_iqr)
+    else if (c.expert_iqr) {
+        if (gq_fused)
+            RAD_ISSUE_N(c_, op_gu_gq, rows, brow_slice(iqr_a.q8, r0, rows, g.n_embd),
+                        brow_slice(iqr_a.s8, r0, rows, g.n_embd / RAD_FP8_BLOCK),
+                        RAD_WTAB(w_gu[0], ne), RAD_WTAB(w_gus[0], ne),
+                        brows(w.sorted, rows * k), brows(w.eoff, ne + 1),
+                        brows(iqr_d.q8, rows * k), brows(iqr_d.s8, rows * k));
+        else
         RAD_ISSUE_N(c_, op_gu, rows, brow_slice(iqr_a.q8, r0, rows, g.n_embd),
                     brow_slice(iqr_a.s8, r0, rows, g.n_embd / RAD_FP8_BLOCK),
                     RAD_WTAB(w_gu[0], ne), RAD_WTAB(w_gus[0], ne),
                     brows(w.sorted, rows * k), brows(w.eoff, ne + 1),
                     brows(w.egu, rows * k));
+    }
     else if (act_bf16())
         RAD_ISSUE_N(c_, op_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     RAD_WTAB(w_gu[0], ne), brows(w.sorted, rows * k), brows(w.eoff, ne + 1),
@@ -3526,7 +3706,9 @@ inline void MoeFP8::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool o
                     brows(w.egu, rows * k));
     if (shared && !lane1 && !saf) shared_up(c_, T, r0, rows, gate_done);
     if (beside && beside->fn && r0 == 0) beside->fn(c_, beside->arg);
-    if (c.expert_iqr)
+    if (gq_fused) {
+        /* The gated quantiser ran inside the gate_up launch (moe_gemm_iqr_gq wrote iqr_d's pair). */
+    } else if (c.expert_iqr)
         gq_iqr.step(c_, w.egu, rows * k, 0, rows * k);
     else if (!c.expert_exl3 && !mxf)   /* EXL3: inside gate_up; MXF: inside its gate_up */
         gq_exp.step(c_, w.egu, rows * k, 0, rows * k);

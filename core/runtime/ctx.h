@@ -419,8 +419,10 @@ public:
     int  xp_step(int layer);
     /* Drain, do not sample. `next_histogram` returns the oldest bank holding a landed histogram
      * for a step in (`after_step`, `before_step`), or -1. A caller loops on it with the step it
-     * last credited, so it sees every histogram in order. The readers below take that bank; they
-     * return null / -1 / 0 for a layer that never reported.
+     * last credited, so it sees every histogram in order -- and it is never handed a newer bank
+     * while an older one in range is still in flight: that -1 means "come back", so the older
+     * histogram is not passed over. The readers below take that bank; they return null / -1 / 0
+     * for a layer that never reported.
      *
      * `before_step` is the step about to be issued; its bank is unfinished, because a drafting
      * step runs several passes into one bank and the drain runs before each.

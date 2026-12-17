@@ -644,6 +644,89 @@ TEST(event_on_one_stream_orders_work_on_another) {
     }
 }
 
+/* The placement audit #9's verdict rests on, as a device contract: the resolve latches ctl[3], the
+ * engine copies the control block and THEN clears ctl[3] on the same stream, so the copy carries
+ * this step's latch and the clear lands before the next step's copy. A clear enqueued before the
+ * copy would read 0 here (the bug the verdict proved). A regression guard, not a reproducer: no
+ * host run raises a streamed group, so no host case fails on the unfixed engine (open_risks). */
+TEST(kv_probe_clear_after_the_copy_keeps_the_copy_its_own_step) {
+    const int64_t nb = 16 * (int64_t)sizeof(int32_t);   /* the control block: 16 i32 */
+    const int     rounds = 64;                          /* the race, run more than once */
+
+    Stream a;
+    CHECK(a.s);
+    DevBuf<int32_t> ctl(nb, RAD_MEM_DEVICE), h0(nb, RAD_MEM_HOST_PINNED), h1(nb, RAD_MEM_HOST_PINNED),
+        seed(nb, RAD_MEM_HOST_PINNED);
+    CHECK(ctl && h0 && h1 && seed);
+    if (!a.s || !ctl || !h0 || !h1 || !seed) return;
+
+    std::memset(seed.p, 0, (size_t)nb);
+    seed.p[3]  = 1;    /* the overflow latch */
+    seed.p[13] = 1;    /* the strict latch, which the clear must not touch */
+
+    int64_t wrong_latch = 0, wrong_clear = 0, wrong_strict = 0;
+    for (int round = 0; round < rounds; ++round) {
+        CHECK_OK(rad_memcpy_async(ctl, seed, nb, a.s));          /* the resolve, latch included */
+        CHECK_OK(rad_memcpy_async(h0, ctl, nb, a.s));            /* the step's probe copy */
+        CHECK_OK(rad_memset_async(ctl + 3, 0, 4, a.s));          /* the clear the engine enqueues */
+        CHECK_OK(rad_memcpy_async(h1, ctl, nb, a.s));            /* what the NEXT step's copy reads */
+        CHECK_OK(rad_stream_sync(a.s));
+
+        if (h0.p[3] != 1) ++wrong_latch;        /* the copy kept this step's latch */
+        if (h1.p[3] != 0) ++wrong_clear;        /* the clear precedes the next copy */
+        if (h0.p[13] != 1 || h1.p[13] != 1) ++wrong_strict;   /* exactly ctl[3] was cleared */
+    }
+    CHECK_EQ(wrong_latch, (int64_t)0);
+    CHECK_EQ(wrong_clear, (int64_t)0);
+    CHECK_EQ(wrong_strict, (int64_t)0);
+}
+
+/* The follower read's wait: a copy enqueued on a rank's own stream, then an event recorded behind
+ * it on that stream, then the host's sync on the event -- what wac_end_[r] gives stream_probe_take
+ * (mark_step_end records it after the copies). The queue is loaded first, so a host read that
+ * jumped the event would see the previous round's word. */
+TEST(kv_probe_rank_event_covers_its_copy) {
+    const int64_t nb = 16 * (int64_t)sizeof(int32_t);
+    const int64_t big = 1 << 20;
+    const int     rounds = 8;
+
+    Stream a;
+    Event  e;
+    CHECK(a.s && e.e);
+    DevBuf<int32_t> ctl(nb, RAD_MEM_DEVICE), h(nb, RAD_MEM_HOST_PINNED), seed(nb, RAD_MEM_HOST_PINNED);
+    DevBuf<uint8_t> blob(big, RAD_MEM_DEVICE), src(big, RAD_MEM_HOST_PINNED);
+    CHECK(ctl && h && seed && blob && src);
+    if (!a.s || !e.e || !ctl || !h || !seed || !blob || !src) return;
+
+    std::memset(seed.p, 0, (size_t)nb);
+    seed.p[3] = 1;
+    std::memset((uint8_t*)src, 0x3C, (size_t)big);
+
+    int64_t wrong = 0, early = 0;
+    for (int round = 0; round < rounds; ++round) {
+        /* A long queue in front of the probe's copy: the step's own work, stood in for. */
+        for (int i = 0; i < 32; ++i) CHECK_OK(rad_memcpy_async(blob, src, big, a.s));
+        CHECK_OK(rad_memcpy_async(ctl, seed, nb, a.s));
+        CHECK_OK(rad_memcpy_async(h, ctl, nb, a.s));
+        CHECK_OK(rad_event_record(e.e, a.s));
+        /* The value read BEFORE the event: the host worker may have finished early, so it is 0 or
+         * 1 -- and only those (the spec's check: a third value would be a copy that produced
+         * garbage, which the post-event value alone would not expose if the word happened to be
+         * written before the event was reached). Only the post-event value is the ordering
+         * contract; the pre-event one is summarized below, once, instead of a line a round. */
+        const int32_t before = h.p[3];
+        CHECK(before == 0 || before == 1);
+        early += before == 1 ? 1 : 0;
+        CHECK_OK(rad_event_sync(e.e));
+        if (h.p[3] != 1) ++wrong;
+        CHECK_EQ(rad_event_query(e.e), 1);
+    }
+    std::fprintf(stderr, "    ctl[3] before the event: %lld of %d rounds already 1 (every round 0 or 1); "
+                         "after it: 1 in %d of %d\n",
+                 (long long)early, rounds, rounds - (int)wrong, rounds);
+    CHECK_EQ(wrong, (int64_t)0);
+}
+
 /* Two streams joining each other hundreds of times, the host far ahead and one stream lagging, as
  * a model's two compute lanes meet every layer. A backend that reuses an event's completion object
  * before a wait on its previous record is reached turns that wait into one on a later record,

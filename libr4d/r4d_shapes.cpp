@@ -1759,6 +1759,33 @@ extern "C" int r4d_shape_moe_gemm_q(const RadParam* p, int n_p, int operand, Rad
     R4D_PICK(l);
 }
 
+/* The fused gate_up + gated quantiser over IQR experts (digest 17.12. items 5 + 7): the plain
+ * op's operands, then the int8 codes of the gated width and their scale a (row, 128), in place of
+ * the bf16 gate_up plane. `N` is the weight table's rows, the gate and up halves (twice the gated
+ * width, N/2); the weight and scale tables hold N rows and the codes [T, N/2]. */
+extern "C" int r4d_shape_moe_gemm_iqr_gq(const RadParam* p, int n_p, int operand,
+                                         RadOpdDesc* out) {
+    const int64_t M  = pi(p, n_p, "M");
+    const int64_t N  = pi(p, n_p, "N"), K = pi(p, n_p, "K");
+    const int64_t ne = pi(p, n_p, "n_expert");
+    const int64_t k  = pi(p, n_p, "top_k");
+    int64_t g = pi(p, n_p, "group");
+    if (ne <= 0 || k <= 0 || N <= 0 || K <= 0 || N % 256) return RAD_E_UNSUPPORTED;
+    if (g <= 0) g = 128;
+    const int64_t ng = N / 2;
+    const RadOpdDesc l[] = {
+        opd((uint32_t)RAD_I8, M, K),                      /* a -- the rotated int8 codes */
+        opd((uint32_t)RAD_F32, M, (K + g - 1) / g),       /* a_scale */
+        opd((uint32_t)RAD_I8, ne, N, K),                  /* w -- the gate_up table, one an expert */
+        opd((uint32_t)RAD_F32, ne, N, (K + g - 1) / g),   /* w_scale */
+        opd_idx(M * k, 0, M * k, -1),                     /* sorted_tok */
+        opd_idx(ne + 1, 0, M * k + 1, -1),                /* expert_offset */
+        opd((uint32_t)RAD_I8, M * k, ng),                 /* q, in sorted order */
+        opd((uint32_t)RAD_F32, M * k, ng / g),            /* scale, a (row, 128) */
+    };
+    R4D_PICK(l);
+}
+
 /* The four-class form: class q holds the experts e with e % 4 == q at [N_q, K_q], defaulting to
  * class 0's, ceil((n - q) / 4) of them; `y` follows the last class. */
 extern "C" int r4d_shape_moe_gemm_q_mod4(const RadParam* p, int n_p, int operand,

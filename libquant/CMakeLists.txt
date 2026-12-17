@@ -46,7 +46,13 @@ endif()
 
 # GPTQ's Hessian factorisations through LAPACK where OpenBLAS is installed (lq_gptq.cpp): the
 # built-in loops are single-threaded and take hours on a 21504-wide down projection.
-find_library(LQ_OPENBLAS openblas)
+find_library(LQ_OPENBLAS NAMES openblas openblaso openblasp)
+if(NOT LQ_OPENBLAS)
+  # Fedora's -devel-free layout ships only the versioned soname (OpenBLAS's OpenMP build is
+  # libopenblaso.so.0); link that one so the plugin records a name the loader resolves.
+  find_file(LQ_OPENBLAS NAMES libopenblaso.so.0 libopenblasp.so.0 libopenblas.so.0
+            PATHS /usr/lib64 /usr/lib /lib64 /lib)
+endif()
 if(LQ_OPENBLAS)
   target_compile_definitions(libquant PRIVATE RAD_LQ_LAPACK=1)
   target_link_libraries(libquant PRIVATE ${LQ_OPENBLAS})

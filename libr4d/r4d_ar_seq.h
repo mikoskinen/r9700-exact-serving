@@ -40,7 +40,9 @@
 //
 // The barrier fences LDS only, since it publishes just the two LDS words. A full __syncthreads
 // would wait for the outstanding parity atomics and invalidate the vector caches, putting that
-// traffic on the path to the first push.
+// traffic on the path to the first push. The explicit s_wait_dscnt drains the two LDS stores
+// before the barrier signal (the gfx12 wait the release fence is meant to lower to; see
+// lds_barrier() in r4d_common.h); it does not wait for the global atomics.
 __device__ __forceinline__ void r4d_ar_seq_take(unsigned int* __restrict__ ctrs, unsigned int nbw,
                                                 unsigned int& s_seq, unsigned int& s_slot,
                                                 unsigned int steps = 1u) {
@@ -51,6 +53,9 @@ __device__ __forceinline__ void r4d_ar_seq_take(unsigned int* __restrict__ ctrs,
   if (tid == pt) s_slot = (atomicAdd(&par[b], 1u) + 1u) & 1u;
   for (unsigned int j = b + (tid + 1u) * nb; j < nbw; j += nt * nb) atomicAdd(&par[j], 1u);
   __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+#ifndef R4D_EMU_HOST
+  asm volatile("s_wait_dscnt 0x0" ::: "memory");
+#endif
   __builtin_amdgcn_s_barrier();
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }

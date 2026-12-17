@@ -62,6 +62,25 @@ bool nvmetier_nomirror();
  * False whenever the tier is off; off by default. */
 bool nvmetier_write_at_completion();
 
+/* S4-PFX (14.12.2026) -- THE STORE-BACKED PREFIX TIER. Under NOMIRROR an adopted prefix block is
+ * readable exactly when the store holds its extent for the id's current incarnation (every rank's
+ * own store: the KV heads are sharded). A hit is now taken up to the first block the store does not
+ * back, and the rest of its tokens are recomputed -- the design's S4 ("the prefix cache's host tier
+ * becomes store-backed") in the form this line needs, since a streamed group's entries keep their
+ * block ids and their bytes are the store's. Nothing is written here: the completion (S5,
+ * write-at-completion) is what makes a block final AND resident, and the cache keeps the id's
+ * reference alive so its extent is never released under it.
+ *
+ *   nvmetier_prefix_tier()        RADIANCE_KV_NVME_PREFIX_TIER, default ON: 0 restores PREFIX-NM
+ *                                 (every hit refused under NOMIRROR, byte for byte). Only a NOMIRROR
+ *                                 start is affected; false whenever the tier is off.
+ *   nvmetier_prefix_unbacked()    the LEADING count of `blocks` every open NOMIRROR tier backs
+ *                                 (n = all of them; the tier's prefix_backed_run states the rule).
+ *                                 Called at admission, before adopt(): a read-only walk of the
+ *                                 finality map and the store's index -- no row, no clock, no byte. */
+bool    nvmetier_prefix_tier();
+int64_t nvmetier_prefix_unbacked(const int32_t* blocks, int64_t n);
+
 /* One layer's view of a group's tier: the i32 row map over the id space (what the resolve's copy
  * step indexes) and the layer's row plane ([rows][block_bytes]). Empty (null) when the tier is off
  * or could not open. */
@@ -79,13 +98,16 @@ NVMeTierView nvmetier_view(const RadKVStream* st, int64_t layer);
 bool         nvmetier_ready(const RadKVStream* st);
 
 /* THE RANK A STEP VIEW BELONGS TO (the engine states it where it builds each rank's view, batch.cpp /
- * batch_wire.cpp: kvstream_step_view). Under NOMIRROR every rank's tier keeps its own STORE file --
- * `RADIANCE_KV_NVME_PATH` with `.r<rank>` for rank > 0: each rank's block bytes are its own (the KV
- * heads are sharded; two head-mates hold the same span but each rank's rows are its own allocation),
- * one writer, one ring, no cross-rank lock (design §2 "Block format"). A view nobody stated is rank 0
- * (a host test, or a single-view caller: one store, the path as given). The rank must be stated
- * BEFORE the view's first call -- the batch build does it before the resolve is issued -- or the tier
- * opens against the wrong file. */
+ * batch_wire.cpp: kvstream_step_view). A rank's tier keeps the STORE file of its own rank, in BOTH
+ * forms -- `RADIANCE_KV_NVME_PATH` for rank 0, `<path>.r<rank>` above it: one writer, one ring, no
+ * cross-rank lock (design §2 "Block format"). Under NOMIRROR each rank's block bytes are its own (the
+ * KV heads are sharded; two head-mates hold the same span but each rank's rows are its own
+ * allocation) and every rank's tier writes and reads its own file; with the mirror the store is one
+ * cache beside rank 0 (its old role), so only rank 0's tier writes or reads an extent and a peer's
+ * per-commit call is bookkeeping alone (the 04:35 defect: all four ranks on one file, overwriting
+ * each other's extents). A view nobody stated is rank 0 (a host test, or a single-view caller: one
+ * store, the path as given). The rank must be stated BEFORE the view's first call -- the batch build
+ * does it before the resolve is issued -- or the tier opens against the wrong file. */
 void nvmetier_view_rank(const RadKVStream* st, int rank);
 
 /* The fetch driver (S2's read path; S3's hot step when the policy is on): make every block the ring
@@ -107,6 +129,16 @@ struct NVMeTierFeed {
 int nvmetier_fetch(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t* fetched = nullptr,
                    int64_t* missing = nullptr, const NVMeTierFeed* feed = nullptr,
                    std::vector<int32_t>* filled = nullptr);
+
+/* S4-LRUO4 (15.12.): THE SELECTION TABLE'S CALL -- the same driver, but the non-hot path takes the
+ * tier's incremental TABLE walk (ensure_ids_table): the table is diffed against the previous call
+ * and only the changed ids are walked, while the blocks the table names are kept in the held LRU
+ * list by a refcount. Only the engine's stream_probe_take (the ring's whole slot->block table) may
+ * call this: every other caller (nvmetier_fetch, nvmetier_fetch_group's stage-run lists) keeps
+ * the plain dedupe + ensure_ids path so a small list never replaces the table's state. */
+int nvmetier_fetch_table(const RadKVStream* st, const int32_t* ids, int64_t n, int64_t* fetched = nullptr,
+                         int64_t* missing = nullptr, const NVMeTierFeed* feed = nullptr,
+                         std::vector<int32_t>* filled = nullptr);
 
 /* S3's PEER PREFETCH: fetch `ids` on one rank's tier -- the list rank 0's fetch driver moved bytes
  * for -- so every rank's plane is a cache of the same selection. A rank's own misses the list does
@@ -134,6 +166,11 @@ int nvmetier_fetch_group(const RadKVStream* const* sv, int n_ranks, const int32_
  *                               stage (kvstream_enter): the tier re-adopts the rows the policy parked
  *                               (no byte moved) and stops lowering rows to keep the reserve until the
  *                               commit, so the pass's staged set is not evicted out from under it.
+ *   nvmetier_stage_pass(st, 2)  the same for a STAGED RIDING pass (lever RIDE: the prefill ranges
+ *                               stage, the decode rows resolve on the ring). Its window stays SHUT --
+ *                               no live row may be lowered under a resolve on the card -- and the
+ *                               fill is served from the parked reserve's own share instead
+ *                               (core/mem/kvnvmetier.h, "THE RIDING FILL'S SHARE").
  *   nvmetier_stage_pass(st, 0)  the pass is over / this pass does not stage.
  *   nvmetier_stage_return(st)   the fill states that the blocks whose copies have LANDED (or, with an
  *                               empty list, that no list is in flight) may have their rows taken back
@@ -148,6 +185,11 @@ int nvmetier_fetch_group(const RadKVStream* const* sv, int n_ranks, const int32_
  * point stage_return() is called at (core/kvstream/stage.cpp). */
 bool    nvmetier_stage_return_on();
 void    nvmetier_stage_pass(const RadKVStream* st, int on);
+/* 13.12.: a pass that ended WITHOUT its commit (its fill failed by name, the step was refused) left
+ * the window open and the reserve un-parked; the next pass's enter settles it (closes the window and
+ * runs maintain_reserve(), the commit's own reserve restore) so ONE failed fill cannot cascade into
+ * every later build's "block(s) this step writes have no row". A pass that committed is a no-op. */
+void    nvmetier_stage_settle(const RadKVStream* st);
 int64_t nvmetier_stage_return(const RadKVStream* st, const int32_t* blocks, int64_t n);
 int64_t nvmetier_stage_return_any(const RadKVStream* st, int64_t n);
 
@@ -158,7 +200,9 @@ int64_t nvmetier_stage_return_any(const RadKVStream* st, int64_t n);
  * before returning (the presence fence before anything may name them; the bytes are the mirror's and
  * the store CRC-32C checks them). It also re-hands the rows parked since the previous call. A no-op
  * when the tier is off; `blocks` may be null / `n` 0 (a step that completed nothing still parks
- * nothing and drains). RAD_E_STATE when a write could not be published: the step must fail. */
+ * nothing and drains). RAD_E_STATE when a write could not be published: the step must fail. A rank
+ * whose tier does not own the group's store (the mirror form's peers, nvmetier_view_rank) marks and
+ * unpins only: no extent is written. */
 int nvmetier_complete(const RadKVStream* st, const int32_t* blocks, int64_t n,
                       int64_t* queued = nullptr, int64_t* failed = nullptr);
 
@@ -167,7 +211,8 @@ int nvmetier_complete(const RadKVStream* st, const int32_t* blocks, int64_t n,
  * the fetch driver runs in the same commit. They are never marked final and get no row (a row would
  * be a snapshot of a block still being written); the resolve's copy for a tail reads the current
  * bytes, which this stage takes from the mirror. A no-op when the tier is off or not writing at
- * completion; `blocks` may be null / `n` 0. */
+ * completion; `blocks` may be null / `n` 0. A peer of the mirror form's store owner writes nothing
+ * (its tail has no store copy; only the owner's extents are ever read). */
 int nvmetier_write_partials(const RadKVStream* st, const int32_t* blocks, int64_t n,
                             int64_t* written = nullptr);
 
@@ -181,9 +226,9 @@ int nvmetier_write_partials(const RadKVStream* st, const int32_t* blocks, int64_
  * `*reserved` is the rows this call handed out. No-op when the tier is off. */
 int nvmetier_reserve_rows(const RadKVStream* st, const int32_t* blocks, int64_t n,
                           int64_t* reserved = nullptr);
-/* The same per-commit bookkeeping for a rank that does not own the group's store (S6): mark the
- * completed blocks final and unpin their rows in THAT rank's tier, no store work. The engine calls
- * it for every rank but the one that writes the extents. */
+/* The same per-commit bookkeeping for a rank that does not own the group's store (S6, and the
+ * mirror form's peers): mark the completed blocks final and unpin their rows in THAT rank's tier, no
+ * store work. nvmetier_complete takes this path for a tier whose store_owner is false. */
 int nvmetier_note_complete(const RadKVStream* st, const int32_t* blocks, int64_t n);
 
 /* What the KV manager calls when a block id's incarnation ends (its refcount reached 0): the tier's
@@ -252,6 +297,33 @@ std::string nvmetier_fit_report(const KVManager& kv);
 /* One line a group, and every group's counters, for the engine's report. */
 std::string nvmetier_report();
 
+namespace kvstream {
+
+/* THE CAUSE a by-name refusal prints, from the tier's verdict class (KVNvmeTier::block_verdict,
+ * core/mem/kvnvmetier.h, reached through the rad_kv_nvme_block_verdict shim below). The engine's
+ * three refusal sites (the group fetch's stage run, rank 0's strict latch, a follower's) each read
+ * it here, so no site can print a class it did not ask for: before this, all three rendered classes
+ * 3 and 4 as the class-2 sentence -- a stale refusal or a driver read error was reported as "no row
+ * and no extent", which is false and sends the operator to the wrong fix. Classes 0/1/2 keep the
+ * text they had (the class-1 sentence is the checksum; the fallthrough is everything else,
+ * including the shim's -1 with the tier off). `adoption_hint` is the S6 strict site's note: a block
+ * the prefix cache adopted has no row until the store backs it (never true of a stale or IO
+ * refusal, so it is added only to the fallthrough). */
+inline const char* block_verdict_text(int verdict, bool adoption_hint = false) {
+    return verdict == 1
+               ? "its store extent was refused by the checksum (a condemned block)"
+           : verdict == 3
+               ? "its store extent belongs to an earlier incarnation of the id (the read was refused)"
+           : verdict == 4
+               ? "the driver refused the transfer of its store extent (a read error, retried)"
+           : adoption_hint
+               ? "it has neither a resident row nor a store extent (an adopted block has no row until "
+                 "the store backs it)"
+               : "it has neither a resident row nor a store extent";
+}
+
+}  /* namespace kvstream */
+
 }  /* namespace rad */
 
 /* The architecture's hooks (arch/common/rad_arch.h, weak there). */
@@ -268,6 +340,24 @@ extern "C" int         rad_kv_nvme_fetch(const void* st, const int32_t* ids, lon
 extern "C" int         rad_kv_nvme_is_final(const void* st, long long block);
 /* BLKDBG: dump one block's row-map history (the strict refusal calls it; weak in the engine). */
 extern "C" void        rad_kv_nvme_dump_block(const void* st, long long block);
+extern "C" void        rad_kv_nvme_bell_dump(const void* st);
+extern "C" int         rad_kv_nvme_block_verdict(const void* st, int32_t block);
+/* AUDIT #1: the staged fill's hold -- the rows a built-but-uncopied piece names are not lowered.
+ * THE EXCLUSION LIST (17.12.): the hold is the piece set's lifetime, and stage_protect names the rows
+ * one plane descriptor reads (the fill's walk calls it before the descriptor is pushed). A release
+ * (on = 0) clears the whole set -- the same host proofs the scalar hold had (core/kvstream/stage.cpp).
+ * Neither changes a served byte: every OTHER row stays available to the floor and to the step's build. */
+extern "C" void        rad_kv_nvme_stage_hold(const void* st, int on);
+extern "C" int         rad_kv_nvme_stage_hold_live(const void* st);   /* 1 while the tier's set is live */
+/* THE PIECE'S DESCRIPTOR, REGISTERED BY BLOCK (17.12.). `first_block` is the block whose row is
+ * `first_row`; the descriptor reads `n_rows` consecutive rows and, by the walk's merge rule, the
+ * consecutive blocks before them. The tier verifies row_map_[first_block + k] == first_row + k for
+ * every k under its own lock and names the rows only when they all hold: the fill's rowmap read and
+ * this call are not one critical section, and a row re-scattered between them would be a descriptor
+ * that copies another block's bytes. Returns the rows newly named, or -1 when a row is no longer its
+ * block's (the fill then fails by name; counted `prot stale`, which must stay 0). */
+extern "C" long long   rad_kv_nvme_stage_protect_run(const void* st, int32_t first_block,
+                                                     int32_t first_row, long long n_rows);
 /* The block the tier's strict resolve last refused (the doorbell header's word 1; the kernel does not
  * write it into ctl[14], which is kvs_flat's claim counter). -1 when the tier has no doorbell. */
 extern "C" int32_t     rad_kv_nvme_refused_block(const void* st);

@@ -295,4 +295,98 @@ TEST(the_sage_dflash2_recipes_decide_the_trunk_and_the_drafter) {
     }
 }
 
+/* The 4-bit MXF2-GPTQ form's damping arm (digest 17.12. item 10): the base recipe with one rule added, the
+ * routed experts' down projection under a Hessian damping of 0.2 where the quantiser's default is 0.01. A
+ * container's whole quality decision rides on which rule each name reaches, and a conversion takes hours: a
+ * down pattern that also caught gate_up, or a down weight that fell through to the base's line, would be found
+ * only in the arm's KL. The names are the builder's (blk.<layer>.ffn_down_exps.<expert>.weight, the MTP head's
+ * experts at layer 40). */
+TEST(the_damping_arm_splits_only_the_routed_experts_down_projection) {
+    std::string dir = __FILE__;
+    dir = dir.substr(0, dir.find_last_of('/')) + "/../data/recipes";
+    /* Both recipes name $CALIB; the Gram directory need not exist to match names. */
+    const char* old = std::getenv("CALIB");
+    const std::string saved = old ? old : "";
+    ::setenv("CALIB", "/data/calib/q4-damp", 1);
+    auto load = [&](const char* file, Recipe* r) {
+        std::ifstream in(dir + "/" + file);
+        REQUIRE(in.good());
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        std::string why;
+        REQUIRE_EQ(r->add_text(text, file, &why), RAD_OK);
+    };
+    Recipe base, arm;
+    load("qwen4moe-mxf2nl4-i8-hc8m.recipe", &base);
+    load("qwen4moe-mxf2nl4damp20-i8-hc8m.recipe", &arm);
+
+    /* The arm is the base's rule list with one rule inserted above the experts' line, and every other rule
+     * byte for byte the base's, in the same order. */
+    REQUIRE_EQ(arm.rules().size(), base.rules().size() + 1);
+    size_t at = 0;
+    while (at < base.rules().size() && base.rules()[at].pattern != "blk.*.ffn_*_exps.*.weight") ++at;
+    REQUIRE(at < base.rules().size());
+    for (size_t i = 0; i < at; ++i) {
+        CHECK_EQ(arm.rules()[i].pattern, base.rules()[i].pattern);
+        CHECK(arm.rules()[i].options == base.rules()[i].options);
+    }
+    CHECK_EQ(arm.rules()[at].pattern, std::string("blk.*.ffn_down_exps.*.weight"));
+    CHECK_EQ(arm.rules()[at].quantizer, std::string("gptq"));
+    CHECK(has_opt(&arm.rules()[at], "damp", "0.2"));
+    for (size_t i = at + 1; i < arm.rules().size(); ++i) {
+        CHECK_EQ(arm.rules()[i].pattern, base.rules()[i - 1].pattern);
+        CHECK_EQ(arm.rules()[i].quantizer, base.rules()[i - 1].quantizer);
+        CHECK(arm.rules()[i].options == base.rules()[i - 1].options);
+    }
+    /* The down rule is the base's experts rule with damp=0.2 added and nothing else altered (options_text is
+     * canonical, sorted by key). */
+    std::string down_text = arm.rules()[at].options_text();
+    const size_t damp_at = down_text.find(",damp=0.2");
+    REQUIRE(damp_at != std::string::npos);
+    down_text.erase(damp_at, std::string(",damp=0.2").size());
+    CHECK_EQ(down_text, base.rules()[at].options_text());
+
+    auto has_key = [](const RecipeRule* r, const char* k) {
+        for (const auto& kv : r->options)
+            if (kv.first == k) return true;
+        return false;
+    };
+    /* The routed experts' down projection, trunk and MTP head: the arm's rule, on the base's grid. */
+    const char* down[] = { "blk.0.ffn_down_exps.0.weight", "blk.19.ffn_down_exps.255.weight",
+                           "blk.40.ffn_down_exps.3.weight" };
+    for (const char* n : down) {
+        const RecipeRule* m = arm.match(n);
+        REQUIRE(m != nullptr);
+        CHECK_EQ(m->pattern, std::string("blk.*.ffn_down_exps.*.weight"));
+        CHECK(has_opt(m, "damp", "0.2"));
+        CHECK(has_opt(m, "table", "w4nl"));
+        CHECK(has_opt(m, "scale", "e8m0"));
+        CHECK(has_opt(m, "transform", "fwht128"));
+    }
+    /* Every other weight is the base's decision, the gate_up projection and the shared expert included: no
+     * damping option at all, so the quantiser's default 0.01 is what runs, and a weight the recipe keeps
+     * (the router gates) is kept in both. */
+    const char* unchanged[] = { "blk.0.ffn_gate_up_exps.0.weight", "blk.19.ffn_gate_up_exps.255.weight",
+                                "blk.40.ffn_gate_up_exps.3.weight", "blk.3.ffn_down_shexp.weight",
+                                "blk.3.ffn_gate_up_shexp.weight", "blk.3.attn_qg.weight",
+                                "blk.3.attn_k.weight", "blk.3.attn_v.weight",
+                                "blk.3.attn_output.weight", "blk.3.ssm_inz.weight", "blk.3.ssm_out.weight",
+                                "blk.3.ffn_gate_inp.weight", "output.weight", "mtp.draft_head.weight",
+                                "mtp.fc_hidden.weight", "mtp.fc_embedding.weight",
+                                "blk.2.ple_ngram.weight" };
+    for (const char* n : unchanged) {
+        const RecipeRule* a = arm.match(n);
+        const RecipeRule* b = base.match(n);
+        CHECK_EQ(a == nullptr, b == nullptr);
+        CHECK(a == nullptr || a->pattern == b->pattern);
+        CHECK(a == nullptr || a->options == b->options);
+        CHECK(a == nullptr || !has_key(a, "damp"));
+    }
+    /* The shared expert's down projection is not the routed experts' rule: it is int8, as the base has it, and
+     * the router gate the recipe keeps is kept by the arm too. */
+    CHECK(has_opt(arm.match("blk.3.ffn_down_shexp.weight"), "codes", "i8"));
+    CHECK(arm.match("blk.3.ffn_gate_inp.weight") == nullptr);
+
+    if (old) ::setenv("CALIB", saved.c_str(), 1); else ::unsetenv("CALIB");
+}
+
 RAD_TEST_MAIN()

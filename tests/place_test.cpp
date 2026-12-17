@@ -3568,6 +3568,110 @@ TEST(the_stager_stages_ahead_and_releases_each_layer_when_the_next_starts) {
     rad_stream_destroy(compute);
 }
 
+/* A layer is entered at its first ISSUED op, not only at its declared first op. A fused op takes
+ * the place of a layer's declared op and is issued under another handle (the plan's first use is
+ * the declared op, which the pass never issues). The layer's copies are published when they are
+ * issued, so an op that reads them before the stager enters the layer reads bytes still in flight:
+ * the wait must come at op 3, the first op the pass issues at or past the layer's declared first op
+ * (2). The layer's declared LAST op is skipped the same way; the copies must still be published
+ * away (the pool addresses restored) once an issued op is past the layer's whole span, without
+ * waiting for the pass's end. */
+TEST(the_stager_enters_a_layer_at_its_first_issued_op_not_only_its_declared_one) {
+    Fixture f;
+    const rad_weight emb = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed", {emb}, false);
+    std::vector<rad_weight> l0, l1;
+    for (int l = 0; l < 2; ++l)
+        for (int e = 0; e < 8; ++e) {
+            const rad_weight w = f.weight("blk." + std::to_string(l) + ".ffn_gate_exps." +
+                                          std::to_string(e) + ".weight", 1 * MiB,
+                                          RAD_ACCESS_CONDITIONAL, l, e);
+            (l ? l1 : l0).push_back(w);
+        }
+    f.op("attn0", {}, false);
+    f.op("moe0_declared", l0, false);   /* op 2: layer 0's declared first (and last) op */
+    f.op("moe0_fused", l0, false);      /* op 3: the fused op that takes its place */
+    f.op("attn1", {}, false);
+    f.op("moe1", l1, false);            /* op 5: layer 1 */
+    Config cfg = base_config();
+    cfg.placement = "expert_tiered";
+    cfg.vram_weights_mib = 12;
+    cfg.host_pool_mib = 64;
+    Plan plan;
+    PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+    CHECK_OK(Planner(in).plan(&plan));
+    REQUIRE(plan.dynamic);
+
+    Mover m;
+    MoverConfig mc;
+    CHECK_OK(m.init(f.prog, plan, mc));
+    RadStream compute = nullptr;
+    CHECK_OK(rad_stream_create(&compute, 0));
+    CHECK_OK(m.bind_compute_stream(compute));
+
+    auto pooled_of = [&](const std::vector<rad_weight>& ws) {
+        std::vector<rad_weight> p;
+        for (rad_weight w : ws)
+            if (plan.weight[w].tier == Tier::HostPinned) p.push_back(w);
+        return p;
+    };
+    const std::vector<rad_weight> p0 = pooled_of(l0), p1 = pooled_of(l1);
+    REQUIRE(!p0.empty() && !p1.empty());
+    std::vector<void*> home(f.prog.weights.size(), nullptr);
+    for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w)
+        home[w] = m.residency()->lookup(w)->ptr;
+
+    const int64_t each = align_up(1 * MiB, RAD_ALIGN_UNIT);
+    const int64_t half = each * 8;
+    std::vector<char> region((size_t)(4 * half));
+    char* const low = region.data() + 2 * half;
+    auto in_ring = [&](const std::vector<rad_weight>& ws) {
+        for (rad_weight w : ws) {
+            const char* p = (const char*)m.residency()->lookup(w)->ptr;
+            if (p < region.data() || p >= region.data() + 2 * half) return false;
+        }
+        return true;
+    };
+    auto at_home = [&](const std::vector<rad_weight>& ws) {
+        for (rad_weight w : ws) if (m.residency()->lookup(w)->ptr != home[w]) return false;
+        return true;
+    };
+
+    PrefillStager st;
+    CHECK_OK(st.init(f.prog, plan, &m, region.data(), low, 2 * half, 64));
+    REQUIRE(st.enabled());
+    REQUIRE(st.n_layers() == 2);
+    /* Layer 0's span is its two declared uses, [2, 3]. */
+    RadBatch b{};
+    b.n_tok = 128;
+    st.set_ring(st.ring_full());
+    CHECK(st.begin_pass(&b));
+
+    bool resync = false;
+    const int64_t w0 = st.waits();
+    CHECK_OK(st.before_op(0, compute, &resync));      /* embed: both layers go out */
+    CHECK(resync);
+    CHECK(in_ring(p0));
+    CHECK(in_ring(p1));
+    CHECK_OK(st.after_op(0, compute));
+    CHECK_OK(st.before_op(1, compute, &resync));      /* attn0: no entry, no wait */
+    CHECK_EQ(st.waits(), w0);
+    CHECK_OK(st.before_op(3, compute, &resync));      /* the fused op: layer 0 is entered here */
+    CHECK_EQ(st.waits(), w0 + 1);                     /* its copies were waited on */
+    CHECK(in_ring(p0));
+    CHECK(in_ring(p1));
+    CHECK_OK(st.before_op(4, compute, &resync));      /* attn1: still layer 0's span behind it */
+    CHECK(in_ring(p0));
+    CHECK_OK(st.before_op(5, compute, &resync));      /* moe1: layer 0's units go home */
+    CHECK(in_ring(p1));
+    CHECK(at_home(p0));
+    CHECK_OK(st.after_op(5, compute));
+    CHECK_OK(st.end_pass(compute));
+    CHECK(at_home(p1));
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    rad_stream_destroy(compute);
+}
+
 /* The ring over many layers and passes: room for 3.5 layers, six layers per pass, three passes,
  * so placements lap the region and wrap. At every op, layers published at copies do not overlap;
  * at a layer's first op all its pooled units are at copies holding the pool bytes and earlier

@@ -696,6 +696,10 @@ int64_t r4d_rad_gemm_iqr_tiled_scratch(const RadArgs*);
  * moe_gemm_q's grouping over r4d_iqr.h's forms. */
 int     r4d_rad_moe_gemm_iqr(const RadArgs*, RadStream);
 int64_t r4d_rad_moe_gemm_iqr_scratch(const RadArgs*);
+/* The fused form (digest 17.12. items 5 + 7): the gate_up GEMM with the gated quantiser in its
+ * epilogue, one launch, for the plain code forms. */
+int     r4d_rad_moe_gemm_iqr_gq(const RadArgs*, RadStream);
+int64_t r4d_rad_moe_gemm_iqr_gq_scratch(const RadArgs*);
 int r4d_rad_quant_act_i8g(const RadArgs*, RadStream);
 int r4d_rad_quant_act_fp8_ue8m0(const RadArgs*, RadStream);   /* tp8 loop P30o */
 int r4d_rad_had_quant_act_i8g(const RadArgs*, RadStream);
@@ -1089,6 +1093,7 @@ int r4d_shape_router_gemm_topk_scatter(const RadParam*, int, int, RadOpdDesc*);
 int r4d_shape_router_gemm_topk_scatter_inv(const RadParam*, int, int, RadOpdDesc*);   /* fn4 */
 int r4d_shape_moe_scatter    (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_moe_gemm_q     (const RadParam*, int, int operand, RadOpdDesc*);
+int r4d_shape_moe_gemm_iqr_gq(const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_moe_gemm_q_mod4(const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_moe_gather     (const RadParam*, int, int operand, RadOpdDesc*);
 int r4d_shape_scale_rows     (const RadParam*, int, int operand, RadOpdDesc*);

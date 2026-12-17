@@ -572,6 +572,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--num-speculative-tokens", { "2" } }, { "--spec-ngram", { "4" } },
         { "--spec-ngram-min", { "1" } }, { "--spec-ngram-max", { "6" } },
         { "--draft-window", { "fixed" } }, { "--draft-short-from", { "4" } },
+        { "--draft-ctx-borders", { "8192,32768" } }, { "--draft-ctx-depths", { "0,4,3" } },
         { "--draft-coupling", { "on" } },
         { "--host", { "127.0.0.1" } }, { "--port", { "8001" } }, { "--api-key", { "k" } },
         { "--api-key-env", { "RAD_KEY_ENV_INVENTORY" } },
@@ -1054,6 +1055,30 @@ TEST(the_draft_window_is_fixed_or_adaptive) {
     CHECK_EQ(parse({ "--draft-window" }, &c), RAD_E_INVAL);
     CHECK_EQ(std::string(draft_window_name(DraftWindow::Adaptive)), std::string("adaptive"));
     CHECK_EQ(std::string(draft_window_name(DraftWindow::Fixed)), std::string("fixed"));
+}
+
+/* --draft-ctx-borders / --draft-ctx-depths (lever DDC): two increasing token counts and three
+ * depths; a list of the wrong length, a border that does not increase, a zero border or a depth
+ * past the 64-row verify band is refused by name, not rounded into a bucket table. */
+TEST(the_draft_context_buckets_take_two_borders_and_three_depths) {
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK(d.draft_ctx_borders.empty());
+    CHECK(d.draft_ctx_depths.empty());
+    Config c;
+    CHECK_EQ(parse({ "--draft-ctx-borders", "8192,32768" }, &c), RAD_OK);
+    CHECK_EQ(c.draft_ctx_borders, std::string("8192,32768"));
+    CHECK_EQ(parse({ "--draft-ctx-depths", "0,4,3" }, &c), RAD_OK);
+    CHECK_EQ(c.draft_ctx_depths, std::string("0,4,3"));
+    CHECK_EQ(parse({ "--draft-ctx-borders", "8192,32768", "--draft-ctx-depths", "4,4,3" }, &c), RAD_OK);
+    CHECK_EQ(parse({ "--draft-ctx-borders", "8192, 32768", "--draft-ctx-depths", "4, 4, 3" }, &c), RAD_OK);
+    for (const char* bad : { "8192", "8192,32768,65536", "32768,8192", "0,8192", "8192,8192",
+                             "8192,x", ",8192", "8192,", "" })
+        CHECK_EQ(parse_fresh({ "--draft-ctx-borders", bad }), RAD_E_INVAL);
+    for (const char* bad : { "0,4", "0,4,3,2", "0,4,65", "-1,4,3", "0,,3", "" })
+        CHECK_EQ(parse_fresh({ "--draft-ctx-depths", bad }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--draft-ctx-borders" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--draft-ctx-depths" }), RAD_E_INVAL);
 }
 
 /* --draft-coupling is off unless asked for, and only off and on parse: a misspelt value must not

@@ -19,12 +19,8 @@ namespace rad {
 namespace {
 /* The layer staged most recently on this rank thread; reset at every pass. */
 thread_local int g_last_layer = -1;
-/* S3-P: has this pass's fill waited for the compute stream yet? The FIRST row a staged pass takes
- * back must not race a resolve an EARLIER pass of the same step issued: the ranks are synchronized
- * per pass, the device streams are not, so one host wait is taken before the first take (a riding or
- * ring pass before us resolves its decode rows on the card). Once a pass, and only when the fill
- * actually runs out of rows. */
-thread_local bool g_stage_synced = false;
+/* S3-P: the fill's row take / piece copy is taken only after the rank stream has been waited (one
+ * host wait a FILL, in stage_src: see the comment there). */
 /* What the pass staged, reported at the next pass's start. */
 struct PassStage {
     uint64_t layers = 0, bytes = 0, batches = 0, descs = 0;
@@ -36,6 +32,8 @@ struct PassStage {
 thread_local PassStage g_pass;
 /* Waits out a stage list still in flight (defined beside g_pipe). */
 static void stage_pipe_drain(Ctx* c);
+/* Enqueues that list's wait in stream order, without touching the pipe (defined beside g_pipe). */
+static void stage_pipe_prove(Ctx* c);
 
 bool trace_stage() {
     static const bool on = std::getenv("RADIANCE_KV_STAGE_TRACE") != nullptr;
@@ -64,7 +62,6 @@ void report_pass() {
 static void kvstage_begin_pass() {
     report_pass();
     g_last_layer = -1;
-    g_stage_synced = false;
     g_pass = PassStage();
 }
 
@@ -131,9 +128,25 @@ void kvstream_run_ids(const std::vector<KVStageRun>& runs, int64_t block_bytes,
  * selection stays block ids), so its rows' only readers are the host-built stage lists, and the fill
  * may take a row back once the list that read it has landed. A riding pass resolves its decode rows on
  * the card, so every row stays until the commit there and the window stays shut. */
-static void stage_window(const RadKVStream* st, const KVPoolBinding* kb) {
+static void stage_window(const RadKVStream* st, const KVPoolBinding* kb, bool new_step, bool hold_step) {
     if (!st) return;
-    nvmetier_stage_pass(st, kb && kb->depth == 1 && !kb->ride ? 1 : 0);
+    /* AUDIT #1 (16.12.): at a NEW step this group's hold was just proven landed (kvstream_enter's
+     * enqueued wait + rad_stream_sync) -- release it here, in the tier, which counts the transition.
+     * A release with nothing set is ignored and not counted. */
+    if (hold_step) rad_kv_nvme_stage_hold((const void*)st, 0);
+    /* 13.12.: a STEP that ended WITHOUT a commit (its fill failed by name, the step was refused)
+     * left the window open and the reserve un-parked; the next STEP's enter settles it here, before
+     * this step's window, so one failed fill does not cascade into every later build's "block(s)
+     * this step writes have no row" (kvnvmetier.h, stage_settle). A pass that follows another pass
+     * of the SAME step (the drafter's / the head's own) is normal -- its window stays open as
+     * before, which is why the marker is the step, not the pass. A step whose predecessor
+     * committed finds the window shut and is a no-op. */
+    if (new_step) nvmetier_stage_settle(st);
+    /* 13.12., the gate cell's AgentX window (step 20269): a staged RIDING pass used to state 0, so its
+     * fill could neither take a row (stage_return_any: !stage_pass_) nor return one -- the first block
+     * of a lowered prefill context failed the fill by name. The ride now states its own mode (2): the
+     * window stays shut, the fill is served from the parked reserve's share. */
+    nvmetier_stage_pass(st, !(kb && kb->depth == 1) ? 0 : (kb->ride ? 2 : 1));
 }
 
 void kvstream_enter(Ctx* c, const RadBatch* b) {
@@ -142,6 +155,24 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
     g_pass.tokens = b->n_tok;
     g_pass.ctx    = b->max_ctx_len;
     g_pass.phase  = b->phase;
+    /* 13.12.: the STEP marker the staged pass's window settle keys on (stage_window). Every pass of
+     * one step carries the step's number; a pass of the same step is normal and keeps the window. */
+    static thread_local int64_t last_step = -1;
+    const bool new_step = b->step >= 0 && b->step != last_step;
+    last_step = b->step;
+    /* AUDIT #1: A STEP BOUNDARY IS THE ONE HOST PROOF THE STAGE TAKES FOR FREE. A hold may outlive its
+     * pass (the caller's tail is waited only on the stream), so at a NEW step: enqueue that wait, sync
+     * the stream, then release the groups' holds. Never before the sync -- the descriptors may still be
+     * in flight. A release with nothing set is ignored by the tier and not counted. */
+    bool hold_step = false;
+    if (new_step) {
+        for (int i = 0; i < b->n_kv_groups && !hold_step; ++i)
+            if (b->kv[i].stream) hold_step = rad_kv_nvme_stage_hold_live((const void*)b->kv[i].stream) != 0;
+        if (hold_step) {
+            stage_pipe_prove(c);
+            if (rad_stream_sync(c->stream()) < 0) hold_step = false;   /* a faulted stream: keep it */
+        }
+    }
     for (int i = 0; i < b->n_kv_groups; ++i) {
         if (!b->kv[i].stream) continue;
         KVPoolBinding* kb = c->kv_binding(b->kv[i].group);
@@ -154,7 +185,7 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
             kb->slot_on = true;
             kb->ride = false;
             kv_binding_enter_slots(*kb);
-            stage_window(b->kv[i].stream, kb);
+            stage_window(b->kv[i].stream, kb, new_step, hold_step);
             continue;
         }
         kb->slot_on = false;
@@ -186,7 +217,7 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
                                      "its build's translation");
                     continue;
                 }
-                stage_window(b->kv[i].stream, kb);
+                stage_window(b->kv[i].stream, kb, new_step, hold_step);
                 if (kb->stage.bytes > 0 && b->kv[i].stream->block_bytes > 0) {
                     const int64_t reach = b->max_ctx_len + b->max_q_len;
                     const int64_t live_blocks = (reach + b->kv[i].block_size - 1) / std::max<int64_t>(1, b->kv[i].block_size);
@@ -210,7 +241,7 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
             kb->ride = kb->depth == 1 && kb->stage_apart && kvstream_ride_step(b);
             kb->stage_runs = kb->ride ? kb->stage_runs_ride : kb->stage_runs_full;
         }
-        stage_window(b->kv[i].stream, kb);
+        stage_window(b->kv[i].stream, kb, new_step, hold_step);
         /* Back on the ring after a staged pass, the residency maps describe bytes the stage has
          * overwritten. A staged pass copies whole layers to the pool at block-id identity (block b
          * at base + b * block_bytes), which overlaps the ring's slots of other layers, and the
@@ -462,12 +493,22 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
     int32_t rowless_blk = -1;
     const int64_t bb = st->block_bytes;
     const int64_t id_blocks = st->host_layer_stride / bb;
-    const bool pieces = nvmetier_stage_return_on() && !b->ride && dma_stage(ctx);
+    const bool pieces = stage_pieces_on(nvmetier_stage_return_on(), dma_stage(ctx));
+    /* AUDIT #13: a riding pass stages only its prefill ranges, but its fill is the SAME fill: its
+     * make-room path is the tier's riding share (the fill's margin, then the parked reserve above
+     * build_floor_), unreachable while `!b->ride` was here -- the 13.12 AgentX stop. */
+    /* S3-P: the rows one make-room take returns -- the ceiling of the piece the walk then builds
+     * (a block is one token; 4,096 rows = 8 MiB a layer). At a full plane (the AgentX c32 cell:
+     * 282,624 rows against ~700k staged blocks) a one-row take made one host-waited list a block. */
+    constexpr int64_t kStageTake = 4096;
     /* The layer's source spans, in walk order. A CST build's runs are translated (validated as the
      * mirror branch validates them -- never clipped: a run past either end is a translation bug);
      * every other range is identity, and a group with no ranges copies the whole row. */
     thread_local std::vector<KVStageRun> spans;
     thread_local std::vector<int32_t> piece_ids;
+    /* The piece's next misses, handed to the fetch driver as one batch (the walk's own fetches are
+     * then hits): the read pool's batch when armed, else ensure_ids' one drain a batch. */
+    thread_local std::vector<int32_t> piece_fetch;
     spans.clear();
     if (b->cst_on) {
         for (const KVStageRun& r : b->stage_runs) {
@@ -489,6 +530,59 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
      * the next walk retries the same block after the caller has made room. */
     size_t  si = 0;
     int64_t so = 0;
+    /* THE PIECE'S ROW BUDGET (17.12., the exclusion list's bound). The rows one piece names are the
+     * set no taker may lower or re-scatter until its copy lands; one warm layer (every row resident,
+     * no miss) would otherwise name the whole plane and the step's build would find nothing to
+     * reserve -- the 17.12. gate's own stall. The walk stops at stage_piece_row_cap(); the piece it
+     * has built is copied, its rows returned, and the walk resumes from this cursor, so the rows
+     * beyond the cap are named by the NEXT piece and never left unprotected. `piece_rows` counts the
+     * rows the current piece actually names (a repeat is not a new row but still one its DMA reads). */
+    int64_t piece_rows = 0;
+    const int64_t piece_cap = pieces ? stage_piece_row_cap(plane_rows) : 0;
+    /* SET BY THE WALK when a descriptor's row is no longer its block's (a re-scatter between the
+     * rowmap read above and the registration): the fill fails by name rather than copying a stale
+     * descriptor (below). */
+    int32_t stale_block = -1;
+    /* S4-STAGEBATCH (16.12.): THE WALK'S STORE READS ARE A BATCH TOO. On the 16.12. cells a big
+     * prefill step read its staged set from the store ONE BLOCK A CALL through
+     * `rad_kv_nvme_fetch(st, &miss_blk, 1)` (the sequential ensure() path, ~0.135 ms O_DIRECT a
+     * block: 1.08M reads = 147 s in the 187 s step 34248, 1.37M = 189 s in the 238 s step 36708 --
+     * 78-79 % of the step's ranks time) whenever the plane had room for the whole layer, because the
+     * walk only stopped on a miss when the plane was full. The next kStageTake ids from the cursor
+     * go to the same fetch driver as ONE call (collect_next below is the helper prefetch_next uses
+     * too): ensure_ids() takes its read-pool batch when it has the readers -- the same rows, the
+     * same CRC-32C and incarnation checks, the same store bytes, timing only. A cursor already
+     * batched (prefetch_next() or a failed batch) is not re-batched until the walk moves past it. */
+    thread_local std::vector<int32_t> walk_fetch;
+    size_t  last_fetch_si = (size_t)-1;
+    int64_t last_fetch_so = -1;
+    auto collect_next = [&](size_t s0, int64_t o0, std::vector<int32_t>* out) {
+        out->clear();
+        if ((int64_t)out->capacity() < kStageTake) out->reserve((size_t)kStageTake);
+        for (size_t fj = s0; fj < spans.size() && (int64_t)out->size() < kStageTake; ++fj) {
+            const KVStageRun& rr = spans[fj];
+            const int64_t st0 = fj == s0 ? o0 : 0;
+            for (int64_t o2 = st0; o2 < rr.bytes && (int64_t)out->size() < kStageTake;) {
+                const int64_t blk = (rr.off + o2) / bb;
+                if (blk >= id_blocks) break;                  /* past the id space: nothing to fetch */
+                out->push_back((int32_t)blk);
+                const int64_t in_blk = rr.off + o2 - blk * bb;
+                o2 += std::min(rr.bytes - o2, bb - in_blk);
+            }
+        }
+    };
+    auto batch_fetch_at = [&](void) {
+        collect_next(si, so, &walk_fetch);
+        last_fetch_si = si;
+        last_fetch_so = so;
+        /* AUDIT #1 (16.12.): the piece's hold is set at its FIRST descriptor (the walk, below) and
+         * released only where a landing is host-proven (this fill's rad_stream_sync with nothing
+         * built, a host-waited piece copy, the next fill's sync of an armed tail, or a new STEP's
+         * boundary). The fetch sets nothing: keying protection on the fetch left a piece built
+         * entirely of hits unprotected. */
+        if (!walk_fetch.empty())
+            (void)rad_kv_nvme_fetch((const void*)st, walk_fetch.data(), (int64_t)walk_fetch.size());
+    };
     auto walk = [&](StageSrc* p) -> bool {   /* true = the walk finished */
         for (; si < spans.size(); ++si, so = 0) {
             const KVStageRun& r = spans[si];
@@ -518,14 +612,26 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
                      * read the resolve's doorbell runs) and reads the row the fetch published:
                      * `rowmap` is the tier's own pinned array, so the re-read sees it. A block the
                      * store cannot serve is still the alarm below. */
-                    const int32_t miss_blk = (int32_t)blk;
-                    if (rad_kv_nvme_fetch && rad_kv_nvme_fetch((const void*)st, &miss_blk, 1) == RAD_OK &&
-                        rowmap[blk] >= 0 && (int64_t)rowmap[blk] < plane_rows)
-                        continue;   /* the row exists now: the loop re-reads it */
+                    if (rad_kv_nvme_fetch) {
+                        /* S4-STAGEBATCH (16.12.): the miss reads its BATCH, once a cursor position
+                         * (above). The block's row is then there -- the batch's ensures publish the
+                         * rows into the tier's own pinned rowmap -- and the loop re-reads it. A
+                         * block still rowless after the batch (no room, or a payload the store
+                         * refuses) is the piece's stop: the caller makes room or names the block. */
+                        if (last_fetch_si != si || last_fetch_so != so) batch_fetch_at();
+                        if (rowmap[blk] >= 0 && (int64_t)rowmap[blk] < plane_rows)
+                            continue;   /* the row exists now: the loop re-reads it */
+                    }
                     return false;   /* stopped at this block: the piece's caller makes room */
                 }
                 int64_t c = std::min({ r.bytes - so, bb - in_blk, (int64_t)b->bytes - dsto });
                 if (c <= 0) { so = r.bytes; break; }
+                /* THE PIECE IS FULL: stop BEFORE this descriptor, so the piece's exclusion set can
+                 * never name the plane (stage.h, stage_piece_row_cap). The caller copies the piece it
+                 * has and the walk resumes right here. `piece_rows > 0` implies a descriptor is
+                 * already in hand, so this is never a stop with an empty piece. */
+                if (pieces && piece_rows >= piece_cap) return false;
+                const int64_t piece_room = pieces ? piece_cap - piece_rows : (int64_t)1 << 62;
                 /* MERGE: consecutive blocks whose rows are consecutive are one contiguous readable
                  * span (plane + r*bb), so they go out as ONE descriptor. A 1M-token pass would
                  * otherwise hand the DMA ring a descriptor a block -- tens of thousands a list, and
@@ -540,8 +646,52 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
                         if (nr < 0 || (int64_t)nr >= plane_rows) break;
                         if ((int64_t)nr != (int64_t)rw + (cur / bb)) break;
                         if ((int64_t)b->bytes - (dsto + cur) < bb) break;
-                        cur += std::min(r.bytes - (so + cur), bb);
+                        /* THE MERGE IS BOUNDED BY THE PIECE'S REMAINING ROOM TOO (17.12.): a warm
+                         * run of consecutive rows would otherwise be ONE descriptor naming the whole
+                         * plane, which the piece's cap could not see. The descriptor's rows are
+                         * ceil((in_blk + cur) / bb); the next step must keep that within `room`. */
+                        const int64_t inc = std::min(r.bytes - (so + cur), bb);
+                        if ((in_blk + cur + inc + bb - 1) / bb > piece_room) break;
+                        cur += inc;
                     }
+                }
+                /* THE EXCLUSION LIST, ONE DESCRIPTOR AT A TIME (17.12.). The rows this descriptor
+                 * reads are named in the tier BEFORE it is pushed: from here no path may lower or
+                 * re-scatter one of them (the piece's DMA reads straight out of them), while every
+                 * row it does NOT name stays available -- to the fill's own make-room take, to the
+                 * floor, and to the step's build reservation, which the coarse hold used to starve
+                 * (the 17.12. card gate: 196,640 rows, "the live take empty", a rank-barrier
+                 * timeout). The run is the descriptor's own: `rw` is its first row and the merge above
+                 * only joins rows that are consecutive, so the last row it touches is the one holding
+                 * the run's last byte. One call a descriptor, O(rows) bit sets -- the same order as
+                 * the per-block loop below that collects the piece's ids.
+                 *
+                 * REGISTERED WHENEVER THE DESCRIPTOR EXISTS -- NOT GATED ON `pieces` (17.12., the
+                 * review's finding 11). `pieces` is the MAKE-ROOM/row-return mode (stage_pieces_on:
+                 * the lever and the DMA queue); with it off stage_window STILL opens the pass's
+                 * window (stage_window, below) while this walk still builds these descriptors, so a
+                 * set gated on `pieces` would leave that armed list unprotected against the pass's
+                 * floor and the commit's reserve -- the pre-existing hole, and no longer needed: a
+                 * descriptor that reads plane rows must not have them moved, whatever the mode. The
+                 * CAP above stays gated on `pieces` because only the piece loop can split a piece;
+                 * the lever-off path keeps its one-list rule (and, if such a list would name the
+                 * plane, its build fails by name rather than a byte being copied wrong). The hold
+                 * flag is set by the registration itself (the tier's stage_protect_run), so the
+                 * scalar setter is not called here. */
+                const int64_t prot_n = (in_blk + cur + bb - 1) / bb;
+                {
+                    /* THE DESCRIPTOR IS REGISTERED BY ITS BLOCK, NOT BY ITS ROW INDEX ALONE (17.12.,
+                     * the adversarial review's finding 2). The rowmap read above is this thread's;
+                     * this fill holds no lock between it and this call, and the step's build (the
+                     * scheduler's own thread) can lower and re-scatter a row in that window. A
+                     * row-index-only set would then name the ROW and miss that it now holds another
+                     * block's bytes: the descriptor would copy the wrong bytes, silently. The tier
+                     * verifies row_map_[first_block + k] == first_row + k for every k (the merge above
+                     * only joins consecutive blocks to consecutive rows) and answers a negative count
+                     * when one is off -- the fill then FAILS BY NAME, never copies a stale descriptor. */
+                    const int64_t named = rad_kv_nvme_stage_protect_run((const void*)st, (int32_t)blk, rw, prot_n);
+                    if (named < 0) { stale_block = (int32_t)blk; return false; }
+                    piece_rows += prot_n;
                 }
                 p->src.push_back((uint64_t)(uintptr_t)(plane + (int64_t)rw * bb + in_blk));
                 p->dst.push_back((uint64_t)(uintptr_t)((uint8_t*)b->base + dsto));
@@ -562,41 +712,105 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
      * give its rows back; with nothing built yet, no list is in flight at all, so any unpinned row
      * may go). Without the lever the first missed block is the alarm, exactly as before. */
     int64_t stalled = 0;
+    bool synced = false;   /* this FILL: one host wait before its first take or piece copy (below) */
+    /* THE PIECE'S MISSES ARE ONE POOLED BATCH, AT EVERY RETRY (14.12., the 14.12. AX warm-up's 170 s
+     * step). The 13.12. batch below ran only when the walk stopped with an EMPTY list (`o->src.empty()`
+     * -- the plane refused the first block). After a piece's rows came back the walk's misses went
+     * through `rad_kv_nvme_fetch` ONE ID AT A TIME -- the sequential path, one synchronous O_DIRECT
+     * read on the step thread, ~600 us a block (the tier's counters: `read pool 8 threads, 80
+     * batches, 218,730 reads` against `from store 1,202,515` -- 984k serial reads). At a plane smaller
+     * than the pass's set (32 sessions' contexts, 680k blocks against 282,624 rows) that was the
+     * fill's whole cost. Here the same call is made after every piece as well: the same ids, the same
+     * reads through the same fetch driver (its read pool when armed), the same CRC-32C + incarnation
+     * checks and the same rows -- timing only (the tier's own words, kvnvmpool_test), never a byte. */
+    auto prefetch_next = [&]() {
+        collect_next(si, so, &piece_fetch);
+        last_fetch_si = si;
+        last_fetch_so = so;
+        if (!piece_fetch.empty())
+            (void)rad_kv_nvme_fetch((const void*)st, piece_fetch.data(), (int64_t)piece_fetch.size());
+    };
     for (;;) {
         piece_ids.clear();
+        piece_rows = 0;   /* a new piece: the row budget is per piece (17.12.) */
         if (walk(o)) break;
+        if (stale_block >= 0) {
+            /* A descriptor's row was re-scattered between the walk's rowmap read and its
+             * registration: the piece MUST NOT be copied (its bytes would be another block's). Named
+             * failure -- the step is refused on the block, never served stale bytes. */
+            RAD_ERR("kv streaming: a prefill stage block %d was re-scattered under the fill's own walk "
+                    "(its row no longer holds it): the piece cannot be copied; the step fails by name",
+                    stale_block);
+            return false;
+        }
         if (!pieces) { rowless = true; rowless_blk = (int32_t)((spans[si].off + so) / bb); break; }
-        if (!g_stage_synced) {
-            /* THE FIRST TAKE of this pass: no launch of an EARLIER pass may still be reading a row
-             * (a riding/ring pass resolves on the card; the per-pass rank barrier orders the host,
-             * not the streams). One host wait, and only on the path that needs the rows. */
-            g_stage_synced = true;
+        if (!synced) {
+            /* THE FILL'S OWN HOST WAIT (13.12., the AgentX c32 cell's 20 s piece timeouts). Every
+             * layer aliases offset 0 of the stage, and stage.h's rule 4 ("the copy of L+1 starts
+             * after L's attention reads") holds for the PIPELINED tail list by its ride. A
+             * HOST-WAITED piece has no ride: its only ordering is queue order behind the previous
+             * layer's tail -- and that tail landed BEFORE layer L's attention started. So a piece
+             * could overwrite the stage under an attention still reading it, and its host wait fell
+             * on whatever the compute stream still held. One host wait here (layer L's attention,
+             * its store and every earlier launch have completed) makes the pieces exact by the same
+             * rule as the tail AND takes the copy off the stream's critical path: it is issued
+             * into an empty queue and lands in ms. Only on the path that needs rows or a piece --
+             * a layer whose blocks are all resident still runs the pipelined path untouched. This
+             * also supersedes the old once-a-pass sync (it is taken per fill, which is strictly
+             * stronger: it orders against an earlier pass's resolve as well). */
+            synced = true;
             if (rad_stream_sync(ctx->stream()) < 0) {
                 rowless = true;
                 rowless_blk = (int32_t)((spans[si].off + so) / bb);
                 break;
             }
+            /* AUDIT #1 (16.12.): this sync is past every event wait the caller enqueued for an
+             * earlier list (kvstage_run's two rad_event_wait calls), so everything armed before this
+             * fill has landed. Release ONLY when this fill holds nothing of its own: a built piece is
+             * still pending and its copy below is the proof that releases it. */
+            if (o->src.empty()) rad_kv_nvme_stage_hold((const void*)st, 0);
         }
         if (o->src.empty()) {
             /* nothing built yet: no list names a row, so any unpinned row may go (the fill's
-             * statement). A fetch that fails for another reason (a payload the store refuses) would
-             * otherwise drain the plane a row at a time: bound the retries and name the block. */
-            if (nvmetier_stage_return_any(st, 1) <= 0 || ++stalled > 8) {
+             * statement). THE TAKE IS A BATCH (13.12., the AgentX c32 cell at a full plane): one
+             * row a take made the piece ONE BLOCK -- a host-waited DMA list, a store read and a
+             * plane scan a block, ~600 us a block on the served form; kStageTake rows make the
+             * piece the batch (8 MiB a layer), so the fill copies a batch a list. A fetch that
+             * fails for another reason (a payload the store refuses) still drains the plane
+             * slowly: bound the retries and name the block. */
+            if (nvmetier_stage_return_any(st, kStageTake) <= 0 || ++stalled > 8) {
+                /* synced (the block above) and o->src is empty: the earlier lists landed, nothing of
+                 * this fill is pending -- the only failure return that may release the hold. */
+                rad_kv_nvme_stage_hold((const void*)st, 0);
                 rowless = true;
                 rowless_blk = (int32_t)((spans[si].off + so) / bb);
                 break;
             }
+            /* AND ITS STORE READS ARE A BATCH (13.12.): the walk below finds its misses one block
+             * at a time -- a synchronous store read each -- which at a full plane is the fill's
+             * whole cost (the AgentX c32 cell: ~38k misses a 4096-token prefill chunk, 10-25 s).
+             * The piece's next kStageTake block ids go through the fetch driver ONCE: the same
+             * reads, the same CRC-32C + incarnation checks and the same rows (one drain a batch
+             * instead of one an id; the read pool's readers when RADIANCE_KV_NVME_READ_POOL is
+             * armed), and the walk's own fetch is then a hit. (14.12.: the lambda above; it runs
+             * after every piece too, so a walk that keeps finding resident rows never falls back
+             * to one read a block.) */
+            prefetch_next();
             continue;   /* the same block is retried */
         }
         /* The piece's bytes must be in the stage before its rows may be reused -- and before the
          * layer's store writes this step's tokens into them. A copy that cannot be issued or does not
          * land in 20 s fails the fill by name (the caller's wait would read a half-filled stage). */
+        /* AUDIT #1: a piece's descriptors are dead only when its bytes have landed; stage_copy_now is
+         * a host wait on the list's own completion word, so the release belongs after it. A copy that
+         * fails keeps the hold: its re-issued list may still land and reads these same plane rows. */
         if (!stage_copy_now(ctx, *o)) {
             RAD_ERR("kv streaming: a staged pass's piece (layer %d, %lld segment(s), %lld B) could not "
                     "be copied into the stage; the fill fails by name", layer,
                     (long long)o->len.size(), (long long)o->bytes);
             return false;
         }
+        rad_kv_nvme_stage_hold((const void*)st, 0);
         g_pass.bytes += (uint64_t)o->bytes;
         const int64_t took = nvmetier_stage_return(st, piece_ids.data(), (int64_t)piece_ids.size());
         o->src.clear(); o->dst.clear(); o->len.clear(); o->bytes = 0;
@@ -606,7 +820,24 @@ bool stage_src(Ctx* ctx, int group, const RadKVGroupBatch* kvb, int layer, Stage
             break;
         }
         if (took > 0) stalled = 0;
+        /* THE ROWS THE PIECE GAVE BACK ARE THE NEXT PIECE'S (14.12.): fetch the misses the walk will
+         * meet next as ONE batch now, so the walk does not read them one a block. */
+        prefetch_next();
     }
+    /* AUDIT #1 (16.12.), THE HOLD'S EXIT RULE: release at the exit ONLY when this fill leaves no
+     * built piece (`o->src` empty). A walk that SUCCEEDS still leaves its LAST piece in `*o` for the
+     * caller's own arm (above), and that arm is not a host proof -- so the hold is KEPT here and the
+     * next host proof releases it: the next fill's rad_stream_sync (above, past the waits the caller
+     * enqueued for the armed list), a host-waited piece copy, a take refused after that sync, or the
+     * new STEP's boundary (kvstream_enter's prove + sync). A failed copy returns above and keeps it by
+     * construction; a failed sync keeps it too while a piece is in hand (g1 decision [8]), and the
+     * next step's boundary is the net either way. Releasing unconditionally here instead dropped the
+     * hold before the caller armed the tail, so the next fill's first-miss floor could lower -- and
+     * its next batch re-scatter -- the rows that tail's descriptors name (finding 1, across fills).
+     * With `pieces` off a list this fill built is still named (the registration is not gated on the
+     * mode, above), so the exit rule is the same: `o->src` empty means nothing of this fill's is
+     * pending and the release is a host proof. */
+    if (o->src.empty() && rad_kv_nvme_stage_hold) rad_kv_nvme_stage_hold((const void*)st, 0);
     if (rowless) {
         /* BLKDBG: the refused block's whole row-map history (reserve/fill/forget/evict with the
          * actor and the epoch), so a rowless stage range names its own cause. */
@@ -640,29 +871,52 @@ bool stage_copy_now(Ctx* c, const StageSrc& s) {
     if (!word) return false;
     const int cf = fn4::core_form();
     const bool kvx = (cf & 64) != 0;
-    const bool kvt = (cf & 32) != 0;
-    const unsigned flags = RAD_XP_NO_YIELD | (kvx ? RAD_XP_ENGINE0 : 0u) | (kvt ? RAD_XP_GATE_AR : 0u);
+    /* lever KVX-T is NOT taken here (13.12., the AgentX c32 cell): THIS list is waited for on the
+     * host inside the step -- the caller takes its rows back only after the bytes landed -- so a
+     * gate on the card's SDMA-AR busy word would put a collective's whole duration into the fill,
+     * and the 20 s bound failed the step by name four times on that wait (layers 40, 39, 35).
+     * The PIPELINED lists keep the gate (arm_and_submit): they share the engine while the
+     * compute stream runs ahead, which is the lever's case. Same bytes, same order; only the cut
+     * differs (an ungated section's pieces are kXpMaxCopy, not kXpGatePiece). */
+    const unsigned flags = RAD_XP_NO_YIELD | (kvx ? RAD_XP_ENGINE0 : 0u);
     const int64_t ring = rad_xp_depth(c->device());
     const int64_t n = (int64_t)s.len.size();
     /* A range whose own packets exceed the ring's room can never be issued: fail the fill by name
      * (the caller refuses the step) rather than block inside the queue's room check. */
     if (ring > 0)
         for (int64_t k = 0; k < n; ++k)
-            if (kvx::xp_range_dwords(s.len[(size_t)k], kvt) > ring - kvx::kXpListSlack) return false;
+            if (kvx::xp_range_dwords(s.len[(size_t)k], false) > ring - kvx::kXpListSlack) return false;
     int64_t done = 0;
     while (done < n) {
         int64_t take = n - done;
-        if (ring > 0) take = kvx::xp_batch_segments(n - done, s.len.data() + done, kvt, ring);
+        if (ring > 0) take = kvx::xp_batch_segments(n - done, s.len.data() + done, false, ring);
         if (take <= 0) return false;
         *word = 1u;   /* host store before the submit; the list writes 0 at its end */
         if (rad_xp_list(c->device(), nullptr, (int)take, s.src.data() + done, s.dst.data() + done,
                         s.len.data() + done, word, 0, flags) != RAD_OK)
             return false;
-        const auto t0 = std::chrono::steady_clock::now();
-        while (*(volatile uint32_t*)word != 0u &&
-               std::chrono::steady_clock::now() - t0 < std::chrono::seconds(20))
-            std::this_thread::yield();
-        if (*(volatile uint32_t*)word != 0u) return false;
+        /* ONE RE-ISSUE ON A TIMEOUT (13.12.): a list whose word has not been written in 20 s is the
+         * engine not having run it (the fill's own host wait is a sync of the stream before it, so
+         * this is the device's own progress, not a ride). The same descriptors write the same bytes
+         * to the same stage offsets, so a second list is exact; the first may still land and writes
+         * the same bytes again. One re-issue, then the fill fails by name. */
+        for (int tries = 0;; ++tries) {
+            const auto t0 = std::chrono::steady_clock::now();
+            while (*(volatile uint32_t*)word != 0u &&
+                   std::chrono::steady_clock::now() - t0 < std::chrono::seconds(20))
+                std::this_thread::yield();
+            if (*(volatile uint32_t*)word == 0u) break;
+            if (tries >= 1) return false;
+            uint64_t nb = 0;
+            for (int64_t k = done; k < done + take; ++k) nb += s.len[(size_t)k];
+            RAD_INFO("rank %d: kv streaming: a stage piece's list (%lld segment(s), %lld B) has not "
+                     "landed in 20 s (behind %lld list(s)); re-issued once", c->rank(),
+                     (long long)take, (long long)nb, (long long)rad_xp_behind(c->device()));
+            *word = 1u;
+            if (rad_xp_list(c->device(), nullptr, (int)take, s.src.data() + done, s.dst.data() + done,
+                            s.len.data() + done, word, 0, flags) != RAD_OK)
+                return false;
+        }
         done += take;
     }
     ++g_pass.batches;
@@ -697,6 +951,14 @@ static void stage_pipe_drain(Ctx* c) {
     g_pipe.mark = nullptr;
 }
 
+/* AUDIT #1 (16.12.), the STEP BOUNDARY's proof: enqueue the outstanding list's wait in stream order
+ * so the caller's rad_stream_sync covers it. rad_event_wait is "stream waits; no host sync", so the
+ * sync alone would prove nothing. It does not touch g_pipe's fields: kvstage_run's own wait for the
+ * same event is idempotent. */
+static void stage_pipe_prove(Ctx* c) {
+    if (g_pipe.inflight >= 0 && g_pipe.done) (void)rad_event_wait(c->stream(), g_pipe.done);
+}
+
 /* Arm the completion word in stream order and hand the list over. The arm (a 1 written by the
  * weight table's patch dispatch, runtime/wtab.h) is also what completes the list's ride, so the
  * list cannot write its 0 before the 1 the wait looks for. */
@@ -716,16 +978,19 @@ bool arm_and_submit(Ctx* c, int group, int layer, const StageSrc& s, void* mark)
      * only. Each rank thread says when its lists change engine (the kit's engagement line). */
     const int cf = fn4::core_form();
     const bool kvx = (cf & 64) != 0;
-    /* lever KVX-T (core_form bit 32): every 1-MiB piece of the list waits for the card's SDMA-AR busy word to read 0 (time
-     * separation; libr4d marks its launches while rad_kvx_gate_on() says so). The same bytes in the same order; no deadlock: the
-     * word is 1 only between an SDMA-AR launch's first poll and its done, and that span never waits on a DMA list. */
-    const bool kvt = (cf & 32) != 0;
+    /* lever KVX-T (core_form bit 32) is NOT taken by the STAGE path (13.12., the AgentX c32 cell):
+     * a gated list's POLL waits for the card's SDMA-AR busy word, and under the S3 staged fill's
+     * churn the engine was found wedged behind it -- "a full DMA ring has seen no queue advance for
+     * 5 s" with a hung aql_wait_signal / k_sdma_waitq kernel named on every card, twelve times in
+     * one cell, after which the fill failed by name at its 20 s bounds (piece copies of 2 KiB and of
+     * 8 MiB alike). The lever's measured share (6.33 ms of a 4,096-row pass, 03.12.) is not worth a
+     * wedged device. The packets are the pre-KVX-T ones: the same bytes in the same order. */
+    const bool kvt = false;
     thread_local int kvx_last = -1;
     if ((kvx ? 1 : 0) + (kvt ? 2 : 0) != kvx_last) {
         RAD_INFO("rank %d: kv streaming: lever KVX (core_form bit 64): the stage lists now go to DMA engine %d (%s); lever KVX-T "
-                 "(core_form bit 32): %s", c->rank(), kvx ? 0 : 1,
-                 kvx ? "a queue of their own; the SDMA-AR copies keep engine 1" : "the prefetch queue, beside the SDMA-AR copies",
-                 kvt ? "gated on the SDMA-AR busy word a 1-MiB piece" : "not gated");
+                 "(core_form bit 32) is not taken by the stage path (the same ungated packets)", c->rank(), kvx ? 0 : 1,
+                 kvx ? "a queue of their own; the SDMA-AR copies keep engine 1" : "the prefetch queue, beside the SDMA-AR copies");
         kvx_last = (kvx ? 1 : 0) + (kvt ? 2 : 0);
     }
     /* BOUNDED BATTLES (07.12 gate C, the 1M DMA jam): a list longer than the ring's room would

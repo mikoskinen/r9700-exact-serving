@@ -848,6 +848,14 @@ numbers from the two forms do not compare.
 agreement to `FILE.rows` (`[positions, 4]` f32, reference row order), so two candidates can be
 compared position by position.
 
+The report also cuts every row by the position it scores (`by_position`), in bands edged at 1,024,
+2,048, 4,096, 8,192, 16,384, 32,768, 65,536, 131,072, 262,144 and 1,048,576 tokens, the last band
+open: the same statistics, the band's lower edge in `from` and its upper edge in `to` (`to` 0 = no
+upper edge), and the same lines printed. A corpus' first page and its long-range tail are different
+measurements — a lossy attention leg costs more the longer the history it reads, and one mean over
+the whole document hides that — and the bands are the cut by position where `by_source` is the cut
+by text.
+
 A runtime LoRA adapter (GUIDE.md §4.9.1) is scored the same way: `--lora NAME=DIR --kld-lora NAME`
 runs every document through the adapter, against a reference recorded from the merged checkpoint
 (or from PEFT itself). `--kld-lora-sources PREFIX` runs only the documents whose `source` starts

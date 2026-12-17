@@ -167,7 +167,11 @@ passed. ctest sets, for each unit test:
   passes and kept, with its path printed, when it fails.
 - `RAD_TEST_CPU_BUDGET=10`: a binary that spends more CPU seconds than this fails, so a slow case or
   a spinning thread pool is caught when it lands. `tests/CMakeLists.txt` lists the few binaries
-  allowed more. Sanitised and Debug builds have no budget.
+  allowed more. Sanitised and Debug builds have no budget. `RAD_TEST_CPU_BUDGET_SCALE` (unset by
+  default) multiplies every budget: the budgets are CPU seconds measured on the host they were set
+  on, and a host slower per thread spends more of them for the same work, so a build tree on such a
+  host sets `-DRAD_TEST_CPU_BUDGET_SCALE=<factor>` rather than raising one budget (the image's
+  `docker/build.sh -B <factor>` is the same knob).
 
 The sanitised tiers are host-only. `./build.sh --asan` builds `build-asan/` with AddressSanitizer
 and UBSan and runs the fast tier there; `--tsan` does the same with ThreadSanitizer in
@@ -1448,6 +1452,16 @@ the head's window. At temperature 0 the text
 is that of a fixed depth wherever fixed depths agree; above 0 it is distribution-exact.
 `radiance:draft_depth_adaptive` and `radiance:draft_verify_depth_total` (§6.3) show the windows.
 
+**Context buckets.** A step's cost is not flat in context: the same window pays less as the
+attention and the KV reads grow, and a drafter accepts fewer drafts on a long session than on a
+short one, so a price measured at 2k can mislead the choice at 64k. `--draft-ctx-borders B1,B2`
+splits the step's deepest context into three buckets and the adaptive window keeps its measured step
+prices per bucket; the depth chosen in a bucket is the one that pays in that bucket. The fixed
+window has no price to weigh, so its depth per bucket is calibrated instead
+(`--draft-ctx-depths D0,D1,D2`, 0 for a bucket that keeps the configured depth; a row hold still rules where it applies). The borders are
+the deployment's own measured curve's; unset, one bucket, as before. The change is exact: it moves
+only which depth a step verifies.
+
 **Chained launches.** Where the model's plugin measured its speculative step faster with them (the
 Gemma 4 31B and 26B-A4B with a DFlash or DFlash2 drafter) and that drafter decodes, the AQL backend
 lets a kernel that depends on the one before it on its queue wait in its own prologue instead of
@@ -2166,6 +2180,8 @@ by 0.002-0.003 nats.
 | `--spec-ngram-min N`, `--spec-ngram-max N` | 2, 4 | the pattern lengths prompt lookup tries, longest first (at most 15), wherever it drafts |
 | `--draft-window MODE` | fixed | `fixed` drafts N every step; `adaptive` follows each sequence's acceptance and the measured step cost, for a serial draft head or prompt lookup alone (§4.6) |
 | `--draft-short-from N` | auto | a block drafter that declares a shorter block runs it from N decoding sequences on, its own block again two below or at one sequence; 0 never; auto never for a chain and 2 for a tree drafter, which then verifies the short block's nodes (§4.6) |
+| `--draft-ctx-borders B1,B2` | off | the draft depth's context buckets: the borders in tokens of the step's deepest context (under B1, B1 .. B2-1, B2 and up). The adaptive window keeps its measured step prices per bucket, so a price measured at 2k does not decide the depth at 64k; the fixed window's depth can be calibrated per bucket with `--draft-ctx-depths` (§4.6) |
+| `--draft-ctx-depths D0,D1,D2` | off | the fixed window's held draft depth in each context bucket of `--draft-ctx-borders` (0 = no calibration there: the depth rule by decode rows). Set from the measured depth-vs-context curve; needs the borders |
 | `--draft-coupling MODE` | off | `on`: a linear MTP drafter with a 2-bit candidate head (Qwen3.8-Flash-Next) samples each proposal from its reranked top-8 and the sampler maximally couples the target's draw to it. The output distribution is unchanged and a fixed seed yields other tokens than `off`. The head's law is taken at temperature 1, so it pays at high request temperatures and costs at low ones: on Flash-Next TP2 at 2x R9700, tokens per decode step +18% at temperature 1.0 and c1, +11% at 0.7 and c4, -4% at 0.3. Greedy rows are unchanged. A DFlash2 drafter (Qwen3.5/3.8) couples its candidate walk instead: each position is sampled from the softmax of the walk's own scores over its best eight candidates, at temperature `RADIANCE_DFLASH_Q_TEMP` (default 0.6, where acceptance peaked); on Qwen3.8-27B MXFP4 TP2 at 2x R9700 and request temperature 1, tokens per verify step +8% on held-out prompts at c4 (3.53 to 3.82) and decode +2..8% per stream at c1/c4. Any other drafter is refused at startup |
 | `--draft-model PATH` | | not implemented: merge the drafter at convert time |
 

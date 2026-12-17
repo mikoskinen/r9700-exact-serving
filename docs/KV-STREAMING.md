@@ -130,8 +130,11 @@ scanning `blocks`, so a launch costs its selection, not the cache.
 **Overflow.** The ring must hold the call's selection union. When it cannot, the unplaced claims
 revert to `-1`, `ctl[3]` latches and their entries become slot 0, a defined address (a block id
 there would be read past the ring). The engine copies each group's `ctl` behind the step's last
-resolve and reads it at the commit, so the step path never waits; a newly latched overflow fails
-every request prefilling in that step, naming the ring and the union, and clears the latch.
+resolve and reads it at the commit, so the step path never waits; the copy is read only on a step
+that produced a row, so the `ctl[3]` clear rides with a copy only when that step's own read runs (a
+prefill chunk that produces no row leaves the word latched for the next step's read). A latched
+overflow fails every request prefilling at the step that reads it, naming the ring and the union,
+and that step's issue clears the latch.
 
 **State and recording.** The epoch, hand, heat and counters live between calls, so two launches
 must never overlap (the row is not in `rad_kernel_concurrent`). The op is recordable: its addresses

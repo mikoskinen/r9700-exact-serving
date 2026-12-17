@@ -137,6 +137,32 @@ public:
      * RAD_OK: the tier compares it with the one it published for the id, so an extent rewritten
      * under it (a reused id's previous block, a torn re-write) is refused rather than served. */
     int     read(int32_t ext, uint64_t tag, void* dst, int64_t* bytes, uint64_t* incarnation = nullptr);
+    /* ITEM 9 (17.12.): THE ADJACENT-BLOCK MERGE. Read n CONSECUTIVE extents (ext0 .. ext0+n-1) as ONE
+     * pread of n*pitch bytes -- a cold step's blocks were written in id order, so their extents are
+     * consecutive and the ring's per-22-KiB-block reads are one read of many blocks (vLLM #74129's
+     * merge: 9,240 -> 70 transfers on its selection). `tags[i]` is the block id extent ext0+i is
+     * expected to hold; `dst` holds n rows `pitch()` bytes apart (contiguous, 4 KiB-aligned), i.e. the
+     * rows need not be the plane's.
+     *
+     * EXACTNESS is per BLOCK, exactly read()'s: every (extent, tag) pair is validated against the index
+     * (generation, resident, the entry's own extent) under the lock, then each present block's payload
+     * is CRC-32C checked against its entry after the transfer. A block that was evicted, is foreign or
+     * is torn is ABSENT for that block (rc RAD_E_STATE), never served; its neighbours in the run are
+     * unaffected. One transfer instead of n changes no byte a reader can see -- the same reads, the
+     * same validation, the same counters.
+     *
+     * `rc[i]` / `bytes[i]` / `incarnation[i]` receive block i's result exactly as read() reports it
+     * (RAD_OK with bytes == block_bytes(); RAD_E_STATE absent; RAD_E_IO the driver refused;
+     * RAD_E_INVAL a tag outside the id space). The RETURN VALUE is the CALL's: RAD_OK when the
+     * arguments were well-formed (the per-block answers are in rc[] even when some are absent),
+     * RAD_E_IO when the transfer failed (every present block is rc RAD_E_IO), RAD_E_STATE when the
+     * store is closed, RAD_E_INVAL for a bad argument (null pointers, n <= 0, ext0 < 0 or the span
+     * running past the ring, a misaligned dst). A CALL refused that way (RAD_E_INVAL or a closed
+     * store) leaves rc[] untouched and moves no counter.
+     * The span is read whole even when some of its blocks are absent: the bytes of a non-present
+     * extent are in the ring and are discarded, never served. */
+    int     read_run(int32_t ext0, int64_t n, const uint64_t* tags, void* dst, int* rc, int64_t* bytes,
+                     uint64_t* incarnation = nullptr);
     /* An extent no block names any more (its block retired): back to the free list. */
     void    release(int32_t ext, uint64_t tag);
     /* The extent naming `tag`, or -1 (absent / writing). */
@@ -160,10 +186,13 @@ public:
     std::atomic<int64_t> crc_fail{0};      /* the payload's CRC did not match the index */
     std::atomic<int64_t> generation_fail{0}; /* the entry belongs to another generation */
     std::atomic<int64_t> evicted{0};       /* resident extents overwritten by claim */
+    std::atomic<int64_t> claim_scan{0};    /* S4-FIX: evictions found by the ring scan (the log's entries had run out) */
     std::atomic<int64_t> released{0};      /* extents returned by release() */
     std::atomic<int64_t> transfers{0};     /* DirectFile transfers the store issued */
     std::atomic<int64_t> unaligned{0};     /* ...refused because one was not 4 KiB-aligned (0, always) */
     std::atomic<int64_t> bounced{0};       /* reads through the staging buffer (unaligned dst) */
+    std::atomic<int64_t> merged_reads{0};  /* item 9: read_run() transfers issued (one per pread) */
+    std::atomic<int64_t> merged_blocks{0}; /* ...and the blocks those transfers served */
 
 private:
     struct Ext {

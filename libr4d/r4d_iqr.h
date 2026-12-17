@@ -193,6 +193,16 @@ R4D_IQR_HD constexpr int64_t tile_major(int64_t r, int64_t kb, int64_t nkb) {
     X(kTrellisMad, 6, 0, 16, 0, kRowF32) X(kTrellisMad, 7, 0, 16, 0, kRowF32)                     \
     X(kTrellisMad, 2, 0, 15, 0, kRowF32)
 
+/* The plain code forms of R4D_IQR_FORMS: the ones whose every value is one code's, with no
+ * computed trellis. moe_gemm_iqr_gq (the fused gate_up + gated quantiser) is built for these
+ * alone, so a trellis container starts on the pair (and its instances would not fit LDS). */
+#define R4D_IQR_PLAIN_FORMS(X)                                                                    \
+    X(kTable, 2, 0, 0, 0, kBf16) X(kTable, 3, 0, 0, 0, kBf16) X(kTable, 4, 0, 0, 0, kBf16)        \
+    X(kTable, 5, 0, 0, 0, kBf16)                                                                  \
+    X(kGrid, 8, 2, 0, 0, kBf16) X(kGrid, 9, 2, 0, 0, kBf16) X(kGrid, 10, 2, 0, 0, kBf16)          \
+    X(kGrid, 12, 2, 0, 0, kBf16)                                                                  \
+    X(kZero, 6, 0, 0, 0, kBf16)
+
 /* The form word without its run, which the kernels take as an argument. */
 R4D_IQR_HD constexpr uint32_t kernel_word(uint32_t w) {
     return word(Form{ form(w).kind, form(w).bits, form(w).lv, form(w).L, form(w).lrb,

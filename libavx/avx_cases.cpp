@@ -1365,7 +1365,8 @@ std::vector<Case> build_cases() {
 
     /* The row-form names: every case of the base op again under the name. */
     {
-        const char* const forms[][2] = { { "rmsnorm", "rmsnorm_rows" }, { "rope", "rope_rows" },
+        const char* const forms[][2] = { { "rmsnorm", "rmsnorm_rows" }, { "rope", "rope_row" },
+                                         { "ds41_rope_rows", "rope_rows" },
                                          { "gemm_nt_q", "gemm_nt_q_short" },
                                          { "gemm_nt_q_gated", "gemm_nt_q_gated_wide" } };
         const size_t n = c.size();

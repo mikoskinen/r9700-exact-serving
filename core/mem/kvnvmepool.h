@@ -33,6 +33,26 @@
  * <= 0 does nothing and with n == 1 still goes through a reader, so the pool is only ever a BATCH
  * accelerator by policy: the tier's single-block ensure() never calls it, and ensure_ids() takes the
  * pooled path only for a selection of more than one id.
+ *
+ * ITEM 9 (17.12.): THE ADJACENT-BLOCK MERGE. A ring's blocks were written in id order, so a step's
+ * selection names blocks whose extents are CONSECUTIVE, and the store read one pread a block: the cold
+ * fetch's 22 KiB reads one after another (vLLM #74129 merged 9,240 transfers into 70). The pool now
+ * groups a batch's jobs by extent, ascending, and reads each run of consecutive extents as ONE
+ * KVNvmeStore::read_run() -- up to `merge_rows` rows (kMaxMergeRows, 64) a transfer -- then scatters
+ * each block of the run into its row on the store's per-block verdict. Two counters say what the
+ * batch offered before anything changes: `adjacent` (the pairs a merge saves) and `runs` / `run_max`
+ * (the groups and the longest one); they are filled with merging OFF too, so the counter is the
+ * measurement and the merge is the change. Merging is an ENV SWITCH read at open()
+ * (RADIANCE_KV_NVME_MERGE = the longest run in rows, 0 / < 2 / unset = off) unless the caller passes
+ * `merge_rows`; the tier passes none, so the served form takes the deployment's switch.
+ *
+ * EXACTNESS of a merged run (rule A bytes, rule B batch invariance): the grouping only reorders the
+ * reads, the bytes are the store's own read_run() (same index validation, same per-block CRC-32C, the
+ * same absent-not-wrong verdict for a torn or foreign extent), and the scatter still happens once per
+ * successful block into a row the caller reserved; publication stays the caller's, in job order. A
+ * batch is therefore the same state with merging on as with it off: same rc[], same bytes[], same
+ * incarnations, same rows. The one new risk the check owns -- a bad block in the MIDDLE of a run must
+ * not poison its neighbours -- is a case in kvnvmemerge_test.
  */
 #pragma once
 #include "mem/kvnvme.h"
@@ -74,8 +94,18 @@ public:
      * extent stride: KVNvmeStore::pitch). `payload` is the expected byte count of a successful read
      * (block_bytes * n_layers). RAD_E_INVAL for a null store, a non-positive pitch / payload or a
      * thread count outside [1, 64]; RAD_E_NOMEM when a buffer or the pool cannot be made (the caller
-     * then keeps the sequential path). */
-    int  open(KVNvmeStore* store, int threads, int64_t pitch, int64_t payload);
+     * then keeps the sequential path).
+     *
+     * `merge_rows`: the longest run of consecutive extents one read may cover (item 9). 0 = merging
+     * off (the batch is read one job a read, byte for byte the pre-item-9 pool). -1 (the default)
+     * reads RADIANCE_KV_NVME_MERGE at open() -- the longest run in rows, clamped to [0, kMaxMergeRows]
+     * and anything below 2 meaning off -- so a tier that passes no argument (kvnvmetier.cpp) takes the
+     * deployment's switch and every existing four-argument call keeps its meaning. A merge_rows above
+     * kMaxMergeRows is clamped. The counter `adjacent` is filled either way. */
+    static constexpr int32_t kMaxMergeRows = 64;
+    int  open(KVNvmeStore* store, int threads, int64_t pitch, int64_t payload, int merge_rows = -1);
+    /* The longest run this pool merges (0 when merging is off). */
+    int  merge_rows() const { return merge_rows_; }
     void close();
     bool enabled() const { return open_.load(std::memory_order_acquire); }
     int  threads() const { return threads_; }
@@ -95,21 +125,44 @@ public:
     std::atomic<int64_t> batches{0};     /* run() calls that dispatched >= 1 read */
     std::atomic<int64_t> reads{0};       /* jobs whose store read was attempted */
     std::atomic<int64_t> read_fail{0};   /* jobs whose store read returned an error */
+    /* Item 9's adjacency counter: what the batches' consecutive extents offered, merging ON or OFF. */
+    std::atomic<int64_t> adjacent{0};     /* job pairs a merge saves (cap applied): jobs - transfers */
+    std::atomic<int64_t> runs{0};         /* the consecutive groups of >= 2 jobs seen */
+    std::atomic<int64_t> run_max{0};      /* the longest such group */
+    /* ...and what merging actually did (0 while it is off). */
+    std::atomic<int64_t> merged{0};       /* read_run() transfers issued (one a group a reader) */
+    std::atomic<int64_t> merged_reads{0}; /* jobs read inside those transfers */
 
 private:
     void worker(int index);
 
+    /* One unit of work: `count` jobs of the batch, read together when count > 1 (their extents are
+     * consecutive and ext0 is the first). `first` indexes task_job_idx_. */
+    struct Task {
+        int64_t first = 0;
+        int32_t count = 0;
+        int32_t ext0  = -1;
+    };
+
     KVNvmeStore* store_ = nullptr;
     int          threads_ = 0;
+    int          merge_rows_ = 0;
     int64_t      pitch_ = 0, payload_ = 0;
     std::atomic<bool> open_{false};
 
-    /* One staging buffer a reader (4 KiB-aligned, `pitch` bytes). */
+    /* The caller's per-batch scratch (one thread at a time in run(), read by the workers only while
+     * it holds the lock): the batch's extents sorted, the tasks, and the job index of every task's
+     * jobs in task order. */
+    std::vector<int64_t> order_;
+    std::vector<Task>    tasks_;
+    std::vector<int32_t> task_job_idx_;
+
+    /* One staging buffer a reader (4 KiB-aligned; `pitch * capacity`, capacity = merge_rows_ or 1). */
     std::vector<uint8_t*> bufs_;
 
-    /* One batch at a time. The caller fills `jobs_`/`scatter_`/`rc_`/`bytes_`, queues the job indices,
-     * sets in_flight_ and wakes the readers; each reader pops an index, processes it, and decrements
-     * in_flight_; the caller waits for 0. */
+    /* One batch at a time. The caller fills `jobs_`/`scatter_`/`rc_`/`bytes_`, queues the task
+     * indices, sets in_flight_ and wakes the readers; each reader pops an index, processes its task,
+     * and decrements in_flight_; the caller waits for 0. */
     std::mutex              mu_;
     std::condition_variable cv_, cv_done_;
     const Job*              jobs_ = nullptr;

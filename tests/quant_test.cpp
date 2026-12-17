@@ -549,6 +549,22 @@ TEST(gptq_chooses_the_codes_of_textbook_gptq) {
     });
     CHECK(stronger > 0);
 
+    /* The damping a recipe can write (the 4-bit MXF2-GPTQ form's down-projection arm, digest 17.12. item 10):
+     * damp=0.2 must be the factor the textbook builds for 0.2, so the option reaches the loop -- a quantiser that
+     * dropped it, or a factor cache keyed without it, would leave codes nearest under another damping (the
+     * control above). The arm's codes are not the default's, and the same rule twice is the same bytes. */
+    Opts d;
+    d.s("codes", "i4").i("group", 32).s("scale", "f32").s("calib", td.path.c_str()).f("damp", 0.2);
+    const Quantised gd = quantise(quantizer("gptq"), d, name, N, K, w);
+    REQUIRE_EQ(gd.status, RAD_OK);
+    const std::vector<double> u20 = ref_gptq_u(h, K, 0.2);
+    REQUIRE(!u20.empty());
+    CHECK_EQ(ref_gptq_mismatches(w, codes_of(gd, nullptr), scale_of(gd), u20, N, K), 0);
+    CHECK(codes_of(gd, nullptr) != codes_of(g, nullptr));
+    const Quantised gd2 = quantise(quantizer("gptq"), d, name, N, K, w);
+    REQUIRE_EQ(gd2.status, RAD_OK);
+    for (int i = 0; i < gd.enc.n_planes; ++i) CHECK(gd.planes[(size_t)i] == gd2.planes[(size_t)i]);
+
     /* Act order: columns by descending input energy, ties in column order (the dead column last),
      * stored in that order with the permutation as t.perm; the same textbook loop on the permuted
      * weight and Hessian. */

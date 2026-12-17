@@ -239,3 +239,19 @@ forms are instantiations. Verified in `r4d_selftest` against the int8 dot at M=2
 M=64/N=256/K=256, M=40 ragged, M=32/K=512 reload (tile). The architecture wiring (`arch/common/
 rad_block_moe_fp8.h`, `arch/deepseek41`) is phase 3: the table must be declared in expert order
 (one run, not parity classes), with the `i8a8` dtype param, and the kernel takes seven operands.
+
+### `moe_gemm_iqr_gq` (fused gate_up + gated quantiser)
+
+`moe_gemm_iqr_gq` runs `moe_gemm_iqr`'s gate_up GEMM and `gated_had_quant_i8g`'s pass in one
+launch: the SwiGLU, the width-128 Hadamard and the int8 codes and scales, with no bf16 gate_up
+plane in between. `N` is the weight table's rows (the gate then the up half, 2 x the gated
+width, the same `N` as the pair's gate_up op); `T = rows * top_k` must be at least 64 (below it,
+and above the tile's ceiling, the split pair serves). It takes eight operands -- the rotated int8
+activation and its f32 scale, the weight and scale tables, `sorted_tok` and `expert_offset`, and
+the int8 codes and f32 scales it writes. It is built for the PLAIN code forms only (table, grid,
+zero at a bf16 scale, /fwht128): a computed trellis keeps the pair, and under the calibration tap
+the pair runs too (the tap sums the bf16 product plane the fused kernel does not write). Byte
+identity with the pair is the contract, checked per geometry and form in `r4d_selftest`. The
+engine declares it but keeps the pair for now: its 16-sorted-row tile re-decodes each expert
+weight four times as often as the pair's 64-row tile, so it is adopted only after a card
+measurement at full work shows the fused total below the pair's.

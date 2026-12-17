@@ -233,6 +233,9 @@ struct BiTr {
     struct Card { uint32_t serial = 0; bool follow = false; int64_t ctx = -1, end = -1; };
     std::map<int32_t, Card> card;
     uint32_t serials = 0;
+    /* digest 17.12. item 1: how many "not traced" notes this start has said (a bounded handful, on the head rank), so a
+     * trace that carries nothing says so instead of reading as an identical one */
+    int      notes = 0;
     uint64_t names_key = 0;
     FILE* f = nullptr;
     FILE* fn = nullptr;
@@ -940,6 +943,76 @@ static void bt_begin(RadCtx* c, Model& m, int64_t T) {
         if (kv.second.clear)
             if (void* p = rad_buf_ptr(c, kv.first)) rad_memset_async(p, 0, T * kv.second.pitch * kv.second.esz, st);
 }
+/* A request the trace will not carry, and why (bt_plan's `notes`; bt_flush says the first handful on the head rank). */
+struct BiTrNote {
+    int64_t seq = 0, ctx = 0, ql = 0, pos = 0;
+    int     why = 0;   /* 1: its first row is not where its context puts it; 2: its query is wider than PLEN;
+                        * 3: followed, but no row at positions [PMIN, PMAX) */
+};
+/* The step's plan, the tracer's request rule in one place (digest 17.12. item 1: the 1-vs-2/4/8 short-prompt census).
+ * Pure arithmetic over the batch's host copies (the arrays bt_flush has just copied), so a host test pins the rule with no
+ * device, no file and no start.
+ *
+ * ONE RULE FOR A REQUEST ALONE AND FOR ANY NUMBER OF THEM -- what a 1-vs-2/4/8 census rests on: a request is told apart
+ * by the StepSlot its sequence runs on (RadBatch::seq_ids, reused by the next request on the slot) and by its context (a
+ * slot's first sighting, a context that shrank, or a prefill whose context does not continue the slot's last step is a NEW
+ * request and takes the next serial), and is followed when its FIRST step starts at the position its context puts it at
+ * (0 for a cold request, the hit for a prefix-cache sibling with PMIN) and its query is at most PLEN rows. A followed
+ * sequence's rows at positions [PMIN, PMAX) are traced whatever the step's other sequences are, so a request alone and
+ * the same request beside one, three or seven others are traced the same way.
+ *
+ * `notes` says, for a request first seen this step, why the trace will not carry it: an empty trace must not be read as an
+ * identical one (a prompt a few hundred tokens long is wider than PLEN 128 and is refused whole). */
+struct BiTrPlan {
+    std::vector<uint8_t> fol;        /* a sequence's rows are traced */
+    std::vector<int32_t> sel, selq;  /* the traced rows, and their sequences */
+    std::vector<BiTrNote> notes;     /* requests first seen this step that the trace will not carry */
+};
+static void bt_plan(BiTr& t, int64_t T, int64_t S, int64_t seqdec, const int32_t* cu, std::vector<int32_t>& sid,
+                    const int32_t* pos, const int32_t* ql, const int32_t* cl, BiTrPlan& p) {
+    p.fol.assign((size_t)S, 0);
+    p.sel.clear();
+    p.selq.clear();
+    p.notes.clear();
+    std::vector<uint8_t> fresh((size_t)S, 0);
+    for (int64_t s = 0; s < S; ++s) {
+        const auto it = t.card.find(sid[(size_t)s]);
+        BiTr::Card& k = t.card[sid[(size_t)s]];
+        const int64_t cx = cl[(size_t)s];
+        const bool prefill = s >= seqdec;
+        if (it == t.card.end() || cx < k.ctx || (prefill && (cx == 0 || cx != k.end))) {
+            const int32_t r = cu[(size_t)s];
+            k.serial = ++t.serials;
+            fresh[(size_t)s] = 1;
+            /* Qwen loop F25 (21.11.2026): with RADIANCE_FN4_BITRACE_PMIN set, a request whose first step starts at a prefix hit
+             * (0 < context <= PMIN, its first row at that context) is followed too, so a hit sibling's rows at PMIN.. are traced
+             * beside its cold twin's; PMIN unset (0) = the cold-only rule as before */
+            const bool cold0 = cx == 0 && r >= 0 && r < T && pos[(size_t)r] == 0;
+            const bool hit = t.pmin > 0 && cx > 0 && cx <= t.pmin && r >= 0 && r < T && pos[(size_t)r] == cx;
+            k.follow = (cold0 || hit) && ql[(size_t)s] <= t.plen;
+            if (!k.follow)
+                p.notes.push_back(BiTrNote{ s, cx, ql[(size_t)s], r >= 0 && r < T ? pos[(size_t)r] : -1,
+                                            ql[(size_t)s] > t.plen ? 2 : 1 });
+        }
+        k.ctx = cx;
+        k.end = cx + ql[(size_t)s];
+        p.fol[(size_t)s] = k.follow;
+        sid[(size_t)s] = (int32_t)k.serial;
+    }
+    std::vector<int64_t> nrow((size_t)S, 0);
+    for (int64_t r = 0, sq = 0; r < T; ++r) {
+        while (sq + 1 < S && cu[(size_t)sq + 1] <= r) ++sq;
+        if (p.fol[(size_t)sq] && pos[(size_t)r] >= t.pmin && pos[(size_t)r] < t.pmax) {
+            p.sel.push_back((int32_t)r);
+            p.selq.push_back((int32_t)sq);
+            ++nrow[(size_t)sq];
+        }
+    }
+    for (int64_t s = 0; s < S; ++s)
+        if (fresh[(size_t)s] && p.fol[(size_t)s] && nrow[(size_t)s] == 0)
+            p.notes.push_back(BiTrNote{ s, cl[(size_t)s], ql[(size_t)s], -1, 3 });
+}
+
 /* The step's end: the plane's rows and the batch's fields to the host (one synchronisation), the selected rows to the file. */
 static void bt_flush(RadCtx* c, Model& m, const RadBatch* batch) {
     auto& t = m.bt;
@@ -988,36 +1061,30 @@ static void bt_flush(RadCtx* c, Model& m, const RadBatch* batch) {
     }
     int64_t seqdec = 0, tokdec = 0;
     batch_split(batch, &seqdec, &tokdec);
-    /* the requests followed: decided at a request's first step (its first row at position 0, a short query); each
-     * sequence's slot id replaced by its request's serial */
-    std::vector<uint8_t> fol((size_t)S, 0);
-    for (int64_t s = 0; s < S; ++s) {
-        const auto it = t.card.find(sid[(size_t)s]);
-        BiTr::Card& k = t.card[sid[(size_t)s]];
-        const int64_t cx = cl[(size_t)s];
-        const bool prefill = s >= seqdec;
-        if (it == t.card.end() || cx < k.ctx || (prefill && (cx == 0 || cx != k.end))) {
-            const int32_t r = cu[(size_t)s];
-            k.serial = ++t.serials;
-            /* Qwen loop F25 (21.11.2026): with RADIANCE_FN4_BITRACE_PMIN set, a request whose first step starts at a prefix hit
-             * (0 < context <= PMIN, its first row at that context) is followed too, so a hit sibling's rows at PMIN.. are traced
-             * beside its cold twin's; PMIN unset (0) = the cold-only rule as before */
-            const bool cold0 = cx == 0 && r >= 0 && r < T && pos[(size_t)r] == 0;
-            const bool hit = t.pmin > 0 && cx > 0 && cx <= t.pmin && r >= 0 && r < T && pos[(size_t)r] == cx;
-            k.follow = (cold0 || hit) && ql[(size_t)s] <= t.plen;
-        }
-        k.ctx = cx;
-        k.end = cx + ql[(size_t)s];
-        fol[(size_t)s] = k.follow;
-        sid[(size_t)s] = (int32_t)k.serial;
-    }
-    std::vector<int32_t> sel, selq;
-    for (int64_t r = 0, sq = 0; r < T; ++r) {
-        while (sq + 1 < S && cu[(size_t)sq + 1] <= r) ++sq;
-        if (fol[(size_t)sq] && pos[(size_t)r] >= t.pmin && pos[(size_t)r] < t.pmax) {
-            sel.push_back((int32_t)r);
-            selq.push_back((int32_t)sq);
-        }
+    /* the requests followed: decided at a request's first step (its first row where its context puts it, a short query,
+     * bt_plan); each sequence's slot id replaced by its request's serial */
+    BiTrPlan plan;
+    bt_plan(t, T, S, seqdec, cu.data(), sid, pos.data(), ql.data(), cl.data(), plan);
+    const std::vector<int32_t>& sel = plan.sel;
+    const std::vector<int32_t>& selq = plan.selq;
+    /* a request this start cannot carry is said once (a bounded handful, head rank): an empty trace read as identity is
+     * the failure this census cannot afford */
+    for (const BiTrNote& nt : plan.notes) {
+        if (rank != 0 || t.notes >= 8) break;
+        ++t.notes;
+        if (nt.why == 2)
+            fprintf(stderr, "radiance: qwen4exp: fn4 BI's tracer: a request at context %lld with a query of %lld rows is not "
+                            "traced (RADIANCE_FN4_BITRACE_PLEN %lld: a wider query is a long prefill, not a probe)\n",
+                    (long long)nt.ctx, (long long)nt.ql, (long long)t.plen);
+        else if (nt.why == 1)
+            fprintf(stderr, "radiance: qwen4exp: fn4 BI's tracer: a request first seen at position %lld (context %lld, %lld "
+                            "query rows) is not traced (a request is traced from its first row at the position its context "
+                            "puts it: 0, or an offset at or below RADIANCE_FN4_BITRACE_PMIN %lld)\n",
+                    (long long)nt.pos, (long long)nt.ctx, (long long)nt.ql, (long long)t.pmin);
+        else
+            fprintf(stderr, "radiance: qwen4exp: fn4 BI's tracer: a request at context %lld is traced but has no row at "
+                            "positions [%lld, %lld) (RADIANCE_FN4_BITRACE_PMIN / _PMAX): the trace will not carry it\n",
+                    (long long)nt.ctx, (long long)t.pmin, (long long)t.pmax);
     }
     if (sel.empty()) return;
     struct {
@@ -2860,6 +2927,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                RAD_MTP_COUPLE_STATE_WORDS},
                                               RAD_BUF_PERSIST);
                 if (!m.b_mtp_couple_draws || !m.b_mtp_couple_state) return RAD_E_INVAL;
+                /* The propose op is declared without the optional q_temp, so this line's Q is the
+                 * head's FP64 softmax at temperature 1 -- what a Claude Code request at T = 1 needs,
+                 * and exact at any temperature (the maximal coupling keeps the target's law whatever
+                 * Q is, only the acceptance follows it). draft_sample's 2 .. 200 therefore change
+                 * nothing here: this line declares no per-row `mtp_couple_qtemp` column (deepseek41's
+                 * walk does) and the op's q_temp is one scalar for the whole pass. */
                 rad_note(b, "MTP coupled: the head samples x~Q from its reranked top8 each round "
                             "(FP64), and the sampler couples the target's own draw to it; %lld "
                             "round(s), fixed-seed tokens are NOT preserved",

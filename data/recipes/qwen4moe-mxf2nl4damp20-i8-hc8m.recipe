@@ -1,0 +1,96 @@
+# qwen4moe-mxf2nl4damp20-i8-hc8m.recipe (17.12.2026, digest 17.12. item 10) -- the damping arm of the Qwen line's
+# 4-bit MXF2-GPTQ form, qwen4moe-mxf2nl4-i8-hc8m.recipe (03.12.-14.12., md5 dd498f111c6bc39a007433a898f93714).
+#
+# ONE difference, a rule added above the routed experts' line: the experts' DOWN projection is quantised under a
+# Hessian damping of 0.2 (a fraction of its mean diagonal) where every other GPTQ rule keeps the quantiser's default
+# 0.01. Nothing else changes: the grid (w4nl at E8M0 a 32, rule=pow2 span=8), the fwht128 rotation, $CALIB, the E4M3
+# n-gram table, the int8 trunk and the hc shapes are the base recipe's, and its header follows below for them. The
+# base file is unedited and stays the adopted 4-bit form until this arm's own KL is read.
+#
+# Why (BobClawblaw/Qwen4-35B-A3B-EXL3-4bpw-v2, taken in the 17.12. digest): the publisher reports a stronger damping
+# (0.20) on the expert down weights taking its 4 bpw form from KL 0.0330 to 0.0296 against bf16; its release also
+# moved the n-gram table to bf16 in the same step, and this arm moves the damping only, so a gain read here is the
+# damping's. Ours has measured no damping but the default: the 4-bit MXF2-GPTQ form reads KL 0.0547 (49k positions,
+# gpu03, 04.12.).
+#
+# Run it as the base (its header has the conversion line), with this recipe's path:
+#   RADIANCE_FN4_MXF=1 CALIB=calib/<grams> rad-convert <Qwen4 checkpoint> \
+#       --recipe data/recipes/qwen4moe-mxf2nl4damp20-i8-hc8m.recipe --set vision_config.patch_size=0 \
+#       -o qwen4-35b-a3b-mxf2nl4damp20.rad
+# The encoding is the base's (same grid, scale and rotation, so the same kernels serve it); only the codes differ, and
+# the arm needs the same MoE GPTQ Grams the base does.
+#
+# qwen4moe-mxf2nl4-i8-hc8m.recipe (qwen4-prelim, 03.12.2026) -- Qwen 4 MoE (Qwen4MoeForCausalLM /
+# Qwen4MoeForConditionalGeneration, model_type qwen4_moe; e.g. Qwen4-35B-A3B) from its bf16 checkpoint, in the
+# Qwen line's own MXFP4 form: route a'0 (qwen-port/AMD-MXFP4-SURVEY.md, LOG.md 30.11.) = the served Flash-Next
+# container qwen3.8-flash-next-ap0-nl.rad's recipe with Flash-Next's own lines taken out.
+#
+# The routed experts (trunk and MTP layer alike; the MTP head's experts are declared at layer
+# num_hidden_layers, blk.40 on a 40-layer model) as libquant's w4nl codebook under MXF2's own E8M0 scale a 32
+# (rule=pow2 span=8, the block input rotated by a 128-wide Hadamard), codes by GPTQ against the bf16 model's
+# Grams ($CALIB, recorded by the engine's calibration tap, RADIANCE_CALIB_DIR, as for Flash-Next's noprot2):
+# 4.25 bits a weight, served by libr4d's MXF2 ops (dtype mxf2nl4). On Flash-Next this form read KL 0.06862 vs
+# EXL3 4.05's 0.05459 (LOG.md 30.11. 12:47) and is the served line's experts.
+#
+# Converted with RADIANCE_FN4_MXF=1 in the converter's declare (the plugin takes the w4nl codebook at E8M0 a 32
+# only on the MXF path; amd-mxfp4/xeon/run-convert-ap.sh's form):
+#
+#   RADIANCE_FN4_MXF=1 CALIB=calib/<grams> rad-convert <Qwen4 checkpoint> \
+#       --recipe data/recipes/qwen4moe-mxf2nl4-i8-hc8m.recipe --set vision_config.patch_size=0 \
+#       -o qwen4-35b-a3b-mxf2nl4.rad
+#
+# A first container before any Grams exist: qwen4moe-mxf2nl4rtn-i8-hc8m.recipe (the same grid, round to nearest).
+#
+# What differs from Flash-Next's a'0 recipe:
+#   - no protected bf16 experts yet. Flash-Next's ten came from a 1M-token recording of its bf16 model (an expert
+#     whose share of its layer's down-input energy is >= 3 % and >= 3x its routing share, an even count on each
+#     rank's half); Qwen 4's list needs the same recording. Until then every expert is quantised.
+#   - the n-gram (PLE) table: Qwen4-35B-A3B's release (04.12.2026: ple_layer_ids [2], ple_embed_dim 2048 over 16
+#     heads = 128-wide rows, 160,003,584 rows in 128 shards = 20.5B parameters) at E4M3 with ONE fixed scale, as
+#     Flash-Next's: 0.005126953125 = bf16 0x3ba8, the value Qwen4-35B-A3B-FP8 ships in its own
+#     `ngram_embedding.weight_scale` (read from that release's model-00001 header by HTTP range, 04.12.) -- 26x
+#     Flash-Next's 1.99e-4: this table's values are larger. Host RAM at serve time (--ngram-placement ram).
+#   - the hc mixing matrices are [lowrank, hc * n] / [hc * n, lowrank] at hc * n = 4 x 2048 and lowrank 256 (the
+#     release's hc_lowrank; Flash-Next 320): down group 128, up group 64 = a quarter of the 256-wide row (the E4M3
+#     hc_read's scale group; Flash-Next's 80 = 320 / 4).
+#   - the vision tower is not converted: rad-convert ... --set vision_config.patch_size=0 (text only).
+#
+# Everything not named here is served as the checkpoint holds it; the first rule that matches a weight decides it.
+
+# The routed experts' down projection alone, under the stronger damping of this arm (0.2; the quantiser's
+# default is 0.01). The first rule that matches a weight decides, so this line takes the down projection and
+# leaves gate_up on the line below, whose options are the base recipe's untouched.
+blk.*.ffn_down_exps.*.weight         gptq table=w4nl group=32 scale=e8m0 rule=pow2 span=8 transform=fwht128 damp=0.2 calib=$CALIB
+
+blk.*.ffn_*_exps.*.weight            gptq table=w4nl group=32 scale=e8m0 rule=pow2 span=8 transform=fwht128 calib=$CALIB
+
+# Every connection's two mixing matrices -- two a trunk layer, the final mixer and the MTP head's -- as E4M3
+# rows with an f32 scale a group of each row (a 128x128 block cannot cover lowrank 320).
+*_hc_down.weight                     rtn  codes=fp8_e4m3 group=128 scale=f32
+*_hc_up.weight                       rtn  codes=fp8_e4m3 group=64 scale=f32
+
+# The MTP head's fc_hidden and fc_embedding, the same rows. They only ever change the drafts.
+mtp.fc_hidden.weight                 rtn  codes=fp8_e4m3 group=128 scale=f32
+mtp.fc_embedding.weight              rtn  codes=fp8_e4m3 group=128 scale=f32
+
+# The trunk's block linears as int8, a scale per 128 columns of a row searched for least error (served W8A8;
+# the line's QG1 activation form is a start word, not a container property). The QSA indexer's projection stays
+# as the checkpoint holds it: its top-k is a hard choice between blocks.
+blk.*.attn_qg.weight                 rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+blk.*.attn_k.weight                  rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+blk.*.attn_v.weight                  rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+blk.*.attn_output.weight             rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+blk.*.ssm_inz.weight                 rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+blk.*.ssm_out.weight                 rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+blk.*.ffn_gate_up_shexp.weight       rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+blk.*.ffn_down_shexp.weight          rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+
+# The lm_head, int8 with a bf16 scale a row per 128 columns (logits_gemm_i8).
+output.weight                        rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
+
+# The MTP head's 2-bit draft head.
+mtp.draft_head.weight                rtn  codes=u2 zero=u8 group=128 scale=f16
+
+# The n-gram table at E4M3 with one fixed scale: the value the release's FP8 form ships (see the header above;
+# Flash-Next's line used 1.99317932128906e-4, its own release's).
+blk.*.ple_ngram.weight               rtn  codes=fp8_e4m3 block=*x* scale=bf16 rule=fixed scale_value=0.005126953125

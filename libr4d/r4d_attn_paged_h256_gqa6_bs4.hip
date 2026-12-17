@@ -27,3 +27,6 @@
 // Lever P-2's bench form (Qwen loop round 11, QUEUE Q8): the q-tiled union walk over this unit's fp8 sparse prefill
 // geometry, reached only through r4d_attn_walk_gq6_bench (r4d_selftest --perfatwalk); no row, no engine path.
 #include "r4d_attn_walk.h"
+// The walk's load list built on the card (digest 17.12. item 12): a group of R rows' pages sorted and deduped in LDS,
+// their places read back out of the sorted buffer (r4d_attn_walk_union_build, the same bench's --perfatwalk arm).
+#include "r4d_attn_walk_union.h"

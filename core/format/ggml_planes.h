@@ -131,6 +131,20 @@ inline void split_q6_K(const uint8_t* blocks, int64_t nb, size_t bb, uint8_t* co
     c.flush();
 }
 
+/* block_mxfp4: e u8 (an e8m0 exponent) @0, qs u8[16] @1. Element k of 32 is the low nibble of
+ * qs[k] for k < 16 and the high nibble of qs[k - 16] for k >= 16; the codes plane is the OCP
+ * form's packing (element 2k in the low nibble), so the nibbles are interleaved into place. */
+inline void split_mxfp4(const uint8_t* blocks, int64_t nb, size_t bb, uint8_t* const* row) {
+    Bits c(row[0]);
+    for (int64_t i = 0; i < nb; ++i) {
+        const uint8_t* b = blocks + bb * i;
+        for (int k = 0; k < 32; ++k)
+            c.put(k < 16 ? (uint32_t)(b[1 + k] & 15u) : (uint32_t)(b[1 + k - 16] >> 4), 4);
+        row[1][i] = b[0];
+    }
+    c.flush();
+}
+
 /* A plane as lq_ggml's encoding_of lists it: one row high, `block` values wide. */
 struct Plane {
     const char* role;
@@ -154,6 +168,7 @@ inline constexpr Type kTypes[] = {
       split_q4_K },
     { 14, { { "codes", RAD_I6, 1 }, { "scale", RAD_I8, 16 }, { "scale.1", RAD_F16, 256 } },
       split_q6_K },
+    { 39, { { "codes", RAD_FP4E2M1, 1 }, { "scale", RAD_E8M0, 32 } }, split_mxfp4 },
 };
 
 inline const Type* type_of(uint32_t ggml_type) {

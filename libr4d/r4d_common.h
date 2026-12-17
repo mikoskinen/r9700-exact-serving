@@ -257,8 +257,21 @@ __device__ __forceinline__ void sched_barrier() { __builtin_amdgcn_sched_barrier
 // it emits `global_inv scope:SCOPE_SE` on both sides, discarding the L0/L1 lines the next tile's
 // KV loads would hit. These barriers only order LDS traffic, so the fence is scoped to the local
 // address space and the invalidate disappears.
+//
+// gfx12 does not wait for LDS data stores at the barrier itself: the release fence is what
+// lowers to `s_wait_dscnt 0x0`, and the compiler's waitcnt pass leaves that wait out on some
+// paths when the LDS writes before the fence reach it across a branch or a loop back-edge.
+// The confirming case in 16.12 libr4d is hc_lds_barrier() in hc_up_mix_tiled_p64 (both
+// instantiations): LDS stores in a predecessor block (two ds_store_b128, tail s_wait_loadcnt
+// 0x0, then s_cbranch_scc1) reach the next s_barrier_signal with no drain when the barrier is
+// entered across that branch. Emit the drain explicitly after the fence and before the signal, so no wave
+// passes the barrier while this wave's LDS stores are still in flight. `s_wait_dscnt` waits for
+// LDS traffic only; global loads and atomics stay in flight.
 __device__ __forceinline__ void lds_barrier() {
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+#ifndef R4D_EMU_HOST
+    asm volatile("s_wait_dscnt 0x0" ::: "memory");
+#endif
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }

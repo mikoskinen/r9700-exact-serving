@@ -231,6 +231,18 @@ static const Flag g_flags[] = {
     { "--spec-ngram-max",     "N",      "longest pattern prompt lookup matches, tried first\n"
                                         "(default 4, at most 15)" },
     { "--draft-window",       "MODE",   g_draft_window_help.c_str() },
+    { "--draft-ctx-borders",  "BORDERS", "the draft depth's context buckets (lever DDC): the borders\n"
+    "                                    in tokens of the step's deepest context -- under B1, B1 ..\n"
+    "                                    B2 - 1, B2 and up. The adaptive window keeps its measured\n"
+    "                                    step prices per bucket, so a price measured at 2k does not\n"
+    "                                    decide the depth at 64k; the fixed window's depth can be\n"
+    "                                    calibrated per bucket with --draft-ctx-depths. Unset: off,\n"
+    "                                    one bucket (the depth's price keyed by the row class alone)" },
+    { "--draft-ctx-depths",   "DEPTHS",  "the fixed window's held draft depth in each context\n"
+    "                                    bucket of --draft-ctx-borders (0 = no calibration there:\n"
+    "                                    the configured depth; a row hold still rules where it\n"
+    "                                    applies). The calibrated selector, set from the\n"
+    "                                    measured depth-vs-context curve; needs the borders" },
     { "--draft-short-from",   "N",      "a block drafter that also serves a shorter block runs it\n"
                                         "from N decoding sequences on (0 never): the long block pays\n"
                                         "at one sequence, the short one at many. auto (the default):\n"
@@ -472,9 +484,42 @@ static bool parse_int(const char* flag, const char* v, int64_t lo, int64_t hi, i
     return true;
 }
 
+/* Exactly `n` whole numbers separated by commas (no spaces does not matter), each in [lo, hi]:
+ * --draft-ctx-borders / --draft-ctx-depths. */
+static bool parse_int_list(const char* flag, const char* v, int n, int64_t lo, int64_t hi,
+                           int64_t* out) {
+    const std::string all = v;
+    if (all.empty()) {
+        RAD_ERR("%s takes %d whole numbers separated by commas, not an empty list", flag, n);
+        return false;
+    }
+    size_t at = 0;
+    for (int k = 0; k < n; ++k) {
+        const size_t end = std::min(all.find(',', at), all.size());
+        std::string item = all.substr(at, end - at);
+        const size_t b = item.find_first_not_of(' ');
+        const size_t e = item.find_last_not_of(' ');
+        if (b == std::string::npos) {
+            RAD_ERR("%s takes %d whole numbers separated by commas, not '%s'", flag, n, v);
+            return false;
+        }
+        item = item.substr(b, e - b + 1);
+        if (!parse_int(flag, item.c_str(), lo, hi, &out[k])) return false;
+        if (k + 1 < n && end == all.size()) {
+            RAD_ERR("%s takes %d whole numbers separated by commas, not '%s'", flag, n, v);
+            return false;
+        }
+        at = end + 1;
+    }
+    if (at < all.size()) {
+        RAD_ERR("%s takes %d whole numbers separated by commas, not '%s'", flag, n, v);
+        return false;
+    }
+    return true;
+}
+
 /* Sampler defaults are checked against the request range (server::sampler_value_ok) at startup;
- * an out-of-range default would 400 every request that omits the field. */
-static bool sampler_num(const char* flag, const char* field, const char* v, double* out) {
+ * an out-of-range default would 400 every request that omits the field. */static bool sampler_num(const char* flag, const char* field, const char* v, double* out) {
     if (!parse_num(flag, v, out)) return false;
     std::string why;
     if (!server::sampler_value_ok(field, *out, &why)) {
@@ -910,6 +955,23 @@ int config_parse(int argc, char** argv, Config* c) {
             if (!(v = need(i))) return RAD_E_INVAL;
             if (!std::strcmp(v, "auto")) c->draft_short_from = -1;
             else if (!parse_int(a.c_str(), v, 0, INT32_MAX, &c->draft_short_from)) return RAD_E_INVAL;
+        }
+        else if (S("--draft-ctx-borders")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            int64_t b[2] = {};
+            if (!parse_int_list(a.c_str(), v, 2, 0, INT32_MAX, b)) return RAD_E_INVAL;
+            if (b[0] <= 0 || b[1] <= b[0]) {
+                RAD_ERR("--draft-ctx-borders takes two increasing token counts (B1 >= 1, B2 > B1), "
+                        "not '%s'", v);
+                return RAD_E_INVAL;
+            }
+            c->draft_ctx_borders = v;
+        }
+        else if (S("--draft-ctx-depths")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            int64_t d[3] = {};
+            if (!parse_int_list(a.c_str(), v, 3, 0, 64, d)) return RAD_E_INVAL;   /* RAD_SCHED_MAX_SPEC */
+            c->draft_ctx_depths = v;
         }
         else if (S("--draft-coupling")) {
             if (!(v = need(i))) return RAD_E_INVAL;
@@ -1525,6 +1587,8 @@ const ShowRow kShow[] = {
     { "--draft-short-from",   [](const Config& c) {
           return c.draft_short_from < 0 ? std::string("auto")
                : c.draft_short_from > 0 ? num(c.draft_short_from) : std::string("0 (never)"); } },
+    { "--draft-ctx-borders",  [](const Config& c) { return or_none(c.draft_ctx_borders, "off (one bucket)"); } },
+    { "--draft-ctx-depths",   [](const Config& c) { return or_none(c.draft_ctx_depths, "off (the row rule)"); } },
     { "--draft-coupling",     [](const Config& c) { return onoff(c.draft_coupling); } },
     { "--draft-model",        [](const Config&) { return std::string("not implemented (the container's own drafter)"); } },
     { "--host",               [](const Config& c) { return c.host; } },

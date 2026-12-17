@@ -5999,13 +5999,19 @@ static void attn_sel_perf(const Plugin& pl, const char* path, int64_t rows_want,
  * the walk's o, int8 codes and scales byte for byte against today's (the walk writes today's partials and runs today's
  * merge), us a call each, the tiles served from the ring vs the cache, and the bytes each form reads. Arms R (rows a
  * workgroup) x M (pages a round; ring 2 M). The union lists are built here on the host (the engine form would build
- * them on the card from the selection); their cost is not in the walk's time. */
+ * them on the card from the selection); their cost is not in the walk's time. Digest 17.12. item 12 adds the list's card
+ * form (r4d_attn_walk_union_build, libr4d/r4d_attn_walk_union.h): each arm also builds the same lists on the card, holds
+ * them to the host build's (the offsets, the list's entries, every entry's place) and times the builder, the walk over
+ * the card's lists and the pair, so the list's price can be read beside the host list's walk. */
 static void attn_walk_perf(const Plugin& pl, const char* path, int64_t rows_want, int iters) {
     if (iters <= 0) iters = 20;
     const char* rowname = "attn_decode_gq_h256_gqa6_bs4_fp8kv";
     const RadKernelInfo* rk = find(pl, rowname);
     typedef int (*WalkFn)(const RadArgs*, RadStream, const int*, const int*, const int*, int, int, int*, int);
     const WalkFn wf = (WalkFn)dlsym(pl.h, "r4d_attn_walk_gq6_bench");
+    /* the list's card form (digest 17.12. item 12): absent from an older libr4d, and the arm is skipped then */
+    typedef int (*UnionFn)(const RadArgs*, RadStream, int, int, int*, int*, int*, int*, int*);
+    const UnionFn uf = (UnionFn)dlsym(pl.h, "r4d_attn_walk_union_build");
     if (!rk || !wf) { std::printf("--perfatwalk: %s or r4d_attn_walk_gq6_bench absent\n", rowname); return; }
     FILE* f = std::fopen(path, "rb");
     if (!f) { std::printf("--perfatwalk: cannot open %s\n", path); return; }
@@ -6204,7 +6210,11 @@ static void attn_walk_perf(const Plugin& pl, const char* path, int64_t rows_want
     /* 16 bytes of tile counters + the stamp records (8 words a wave, R4 / R8 / R16 groups of R + 4 waves) */
     const size_t ws_bytes = 16 + (size_t)((S + 3) / 4) * 8 * 8 * 8;
     void* d_ws = dalloc(ws_bytes);
-    if (!d_ul || !d_uo || !d_up || !d_ws) { std::printf("  alloc failed\n"); return; }
+    /* the list's card form (digest 17.12. item 12): the lists it builds, the offsets and the places, reused by every
+     * arm; its own scratch (a group's staging and the groups' lengths) is sized by the arm's capacity below */
+    void* d_ul2 = dalloc((size_t)S * W * 4 * 2); void* d_uo2 = dalloc((size_t)((S + 3) / 4) * 4 + 64);
+    void* d_up2 = dalloc((size_t)S * W * 4);
+    if (!d_ul || !d_uo || !d_up || !d_ws || !d_ul2 || !d_uo2 || !d_up2) { std::printf("  alloc failed\n"); return; }
     /* R, M, the load list (0 the plain union, 1 with re-loads: r4d_attn_walk_sched.h) */
     const int cfg[][3] = { { 4, 15, 0 }, { 8, 15, 0 }, { 16, 15, 0 }, { 8, 7, 0 }, { 16, 7, 0 }, { 8, 15, 1 }, { 16, 15, 1 } };
     std::vector<int32_t> lastp;
@@ -6290,6 +6300,79 @@ static void attn_walk_perf(const Plugin& pl, const char* path, int64_t rows_want
                         nl, ml(0), ml(2), ml(3), ml(4), ml(5), ml(6), ml(0) - ml(2) - ml(3) - ml(4) - ml(5) - ml(6),
                         rounds > 0 ? ml(2) / rounds : 0.0, rounds > 0 ? ml(3) / rounds : 0.0, rounds > 0 ? ml(4) / rounds : 0.0,
                         rounds > 0 ? ml(5) / rounds : 0.0, rounds > 0 ? ml(6) / rounds : 0.0);
+        }
+        /* The list on the card (digest 17.12. item 12; libr4d/r4d_attn_walk_union.h): a group's entries sorted and
+         * deduped in LDS, the offsets' scan, the copy into the walk's plane. The walk's line above leaves the host
+         * build's list out of its time; this arm builds the same lists on the card, holds them to the host build's
+         * (offsets, the entries, every place) and times the builder, the walk over the card's lists and the pair. */
+        if (uf) {
+            /* the capacity a group's entries need: the smallest power of two >= the largest group's entry count, at
+             * least 1024 and at most 8192 (r4d_walk_union_k's rule in libr4d/r4d_attn_walk_union.h) */
+            int worst = 0;
+            for (int64_t g0 = 0; g0 < S; g0 += R) {
+                int n = 0;
+                for (int64_t r = g0; r < g0 + R && r < S; ++r) n += (int)((used[(size_t)r] + bs - 1) / bs);
+                worst = std::max(worst, n);
+            }
+            int kk = 1024;
+            while (kk < worst) kk <<= 1;
+            const int groups = (int)((S + R - 1) / R);
+            if (worst > 8192) {
+                std::printf("  walk R%-2d M%-2d device list: a group of %d entries is past the LDS form (8192): the lists stay the host's\n",
+                            R, M, worst);
+            } else {
+                void* d_stg = dalloc((size_t)groups * (size_t)kk * 4);
+                void* d_cnt = dalloc((size_t)groups * 4);
+                if (!d_stg || !d_cnt) { std::printf("  walk R%-2d M%-2d device list: alloc failed\n", R, M); continue; }
+                st_memset(d_ul2, 0xab, (size_t)S * W * 4 * 2);
+                st_memset(d_uo2, 0xab, (size_t)(groups + 1) * 4);
+                st_memset(d_up2, 0xab, (size_t)S * W * 4);
+                const int brc = uf(&a, nullptr, R, kk, (int*)d_ul2, (int*)d_uo2, (int*)d_up2, (int*)d_stg, (int*)d_cnt);
+                if (brc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) {
+                    std::printf("  walk R%-2d M%-2d device list rc=%d (not served)\n", R, M, brc);
+                } else {
+                    std::vector<int32_t> lu((size_t)groups + 1, -1), up2((size_t)S * W, -1), cn((size_t)groups, -1);
+                    st_memcpy(lu.data(), d_uo2, lu.size() * 4, hipMemcpyDeviceToHost);
+                    st_memcpy(up2.data(), d_up2, up2.size() * 4, hipMemcpyDeviceToHost);
+                    st_memcpy(cn.data(), d_cnt, cn.size() * 4, hipMemcpyDeviceToHost);
+                    std::vector<int32_t> lul((size_t)std::max(1, lu[(size_t)groups]), -1);
+                    st_memcpy(lul.data(), d_ul2, lul.size() * 4, hipMemcpyDeviceToHost);
+                    bool marked = false;
+                    int64_t du = 0, dl = 0, dp = 0;
+                    for (int g = 0; g < groups; ++g) marked = marked || cn[(size_t)g] < 0;
+                    for (size_t i = 0; i < lu.size() && i < uoff.size(); ++i) du += lu[i] != uoff[i];
+                    du += (int64_t)(lu.size() > uoff.size() ? lu.size() - uoff.size() : uoff.size() - lu.size());
+                    for (size_t i = 0; i < lul.size() && i < ulist.size(); ++i) dl += lul[i] != ulist[i];
+                    dl += (int64_t)(lul.size() > ulist.size() ? lul.size() - ulist.size() : ulist.size() - lul.size());
+                    for (int64_t r = 0; r < S; ++r) {
+                        const int n = (int)((used[(size_t)r] + bs - 1) / bs);
+                        for (int b = 0; b < n; ++b) dp += up2[(size_t)(r * W + b)] != upos[(size_t)(r * W + b)];
+                    }
+                    poison();
+                    const int wrc = wf(&a, nullptr, (const int*)d_ul2, (const int*)d_uo2, (const int*)d_up2, R, M, nullptr, 0);
+                    st_stream_sync(nullptr);
+                    int64_t bo2 = 0, bq2 = 0, bsd2 = 0;
+                    if (wrc == RAD_OK) {
+                        fetch(got_o, got_q8, got_s);
+                        for (size_t i = 0; i < ob; ++i) bo2 += got_o[i] != ref_o[i];
+                        for (size_t i = 0; i < q8b; ++i) bq2 += got_q8[i] != ref_q8[i];
+                        for (size_t i = 0; i < sb; ++i) bsd2 += got_s[i] != ref_s[i];
+                    }
+                    const double ul_us = timed([&] { uf(&a, nullptr, R, kk, (int*)d_ul2, (int*)d_uo2, (int*)d_up2, (int*)d_stg, (int*)d_cnt); });
+                    const double uw_us = timed([&] { wf(&a, nullptr, (const int*)d_ul2, (const int*)d_uo2, (const int*)d_up2, R, M, nullptr, 0); });
+                    const double uboth = timed([&] {
+                        uf(&a, nullptr, R, kk, (int*)d_ul2, (int*)d_uo2, (int*)d_up2, (int*)d_stg, (int*)d_cnt);
+                        wf(&a, nullptr, (const int*)d_ul2, (const int*)d_uo2, (const int*)d_up2, R, M, nullptr, 0);
+                    });
+                    std::printf("  walk R%-2d M%-2d device list (K %d, %d groups%s): list %9.1f us a call, walk %9.1f us, "
+                                "together %9.1f us a call (%+.1f %% with the list's price)   lists vs the host build: "
+                                "uoff %lld / entries %lld / places %lld differ -> %s   bytes vs today: o %lld / q8 %lld / s %lld -> %s\n",
+                                R, M, kk, groups, marked ? ", a group past K" : "", ul_us, uw_us, uboth,
+                                100.0 * (uboth - us) / us, (long long)du, (long long)dl, (long long)dp,
+                                (du || dl || dp) ? "DIFFERENT" : "IDENTICAL", (long long)bo2, (long long)bq2, (long long)bsd2,
+                                (bo2 || bq2 || bsd2 || wrc != RAD_OK) ? "DIFFERENT" : "IDENTICAL");
+                }
+            }
         }
     }
     const double us1 = timed([&] { rk->launch(&a, nullptr); });
@@ -9430,6 +9513,516 @@ static void moe_iqr_case(const Plugin& pl, int B, int L, int64_t M, int64_t N, i
                                "][" + std::to_string(first % N) + "] " + std::to_string(h_bf16((uint16_t)y[(size_t)first])) +
                                " vs " + std::to_string(bfirst) + ", rms " + std::to_string(rms)
                          : "the int8 dot's to a rounding, rel_l2 " + std::to_string(rel));
+    dfree_all();
+}
+
+/* ---- the fused gate_up + gated quantiser over IQR experts (digest 17.12. items 5 + 7) ---------
+ *
+ * moe_gemm_iqr_gq does moe_gemm_iqr's gate_up GEMM and gated_had_quant_i8g's pass in one launch:
+ * the pair it replaces writes the bf16 gate_up plane [T, 2N] and quantises it. Held: the int8
+ * codes q and the f32 scales are the pair's bytes at every geometry and plain form (table, grid,
+ * zero); a repeat run is identical; a row's bytes do not depend on its position in the sorted
+ * order or on the batch's size (rule B); and a trellis table is refused by the fused op (item 7)
+ * while the pair still runs on it. Timed when asked: the pair (two launches) vs the fused op
+ * (one), before/after, on the item's own quantity. `N` here is the gated width; the op's own `N`
+ * parameter is the weight table's rows (2N, as in moe_gemm_iqr's gate_up). */
+static void moe_iqr_gq_case(const Plugin& pl, int kind, int B, int V, int64_t M, int64_t N,
+                            int64_t K, int64_t ne, int64_t tk, bool time_it) {
+    if (!sel("moe_gemm_iqr_gq") && !sel("moe_gemm_iqr")) return;
+    const RadKernelInfo* rg  = find(pl, "moe_gemm_iqr_gq");
+    const RadKernelInfo* rgu = find(pl, "moe_gemm_iqr");
+    const RadKernelInfo* rgq = find(pl, "gated_had_quant_i8g");
+    static const char* kKind[] = { "", "signed", "zero", "table", "grid", "trellis", "trellis-mad" };
+    const char* kn = kind >= 0 && kind <= 6 ? kKind[kind] : "?";
+    char vs[24] = "";
+    if (kind == 4) std::snprintf(vs, sizeof vs, " V=%d", (int)V);
+    char nm[240];
+    std::snprintf(nm, sizeof nm, "moe_gemm_iqr_gq %s B=%d%s M=%lld N=%lld K=%lld ne=%lld tk=%lld",
+                  kn, B, vs, (long long)M, (long long)N, (long long)K, (long long)ne, (long long)tk);
+    if (!rg || !rgu || !rgq || !rg->layout || !rg->relayout) {
+        ok(nm, false, "rows or hooks absent");
+        return;
+    }
+    const int64_t N2 = 2 * N, nkb = K / 128, T0 = M * tk, ns = N / 128;
+
+    /* A plain IQR form: table (uB into a scalar table), grid (uB into vectors of V) or zero (u6 under
+     * a zero), bf16 scale a (row, 128), rotated (fwht128) as the i8a8h experts are. */
+    auto make_plain = [&](int64_t rows, uint64_t seed) {
+        uint64_t z = seed;
+        auto rnd = [&]() {
+            z += 0x9E3779B97F4A7C15ull;
+            uint64_t x = z;
+            x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+            x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+            return x ^ (x >> 31);
+        };
+        static const uint32_t kU[] = { 0, RAD_U1, RAD_U2, RAD_U3, RAD_U4, RAD_U5, RAD_U6, RAD_U7, RAD_U8 };
+        Planes p;
+        p.enc = rad_enc_affine(kU[B], RAD_BF16, 1, 128);
+        if (kind == 4) {
+            p.enc.plane[0].block[1] = V;
+            rad_enc_add_table(&p.enc, "grid", RAD_I8, (int64_t)1 << B, V);
+        } else if (kind == 3) {
+            rad_enc_add_table(&p.enc, "table", RAD_I8, 1, (int64_t)1 << B);
+        } else if (kind == 2) {
+            rad_enc_add_plane(&p.enc, "zero", RAD_U6, 1, 128);
+        }
+        rad_enc_copy_str(p.enc.transform, "fwht128");
+        p.size(rows, K);
+        const int ic = p.find("codes"), is = p.find("scale");
+        const int ia = kind == 4 ? p.find("grid") : kind == 3 ? p.find("table")
+                     : kind == 2 ? p.find("zero") : -1;
+        const int64_t cols = kind == 4 ? K / V : K;
+        for (int64_t n = 0; n < rows; ++n)
+            for (int64_t c = 0; c < cols; ++c)
+                rad_store_bits(p.data[(size_t)ic].data() + (size_t)n * (size_t)p.row_bytes(ic), B, c,
+                               (uint32_t)(rnd() & ((1ull << B) - 1ull)));
+        if (kind == 2) {
+            for (int64_t n = 0; n < rows; ++n)
+                for (int64_t g = 0; g < nkb; ++g)
+                    rad_store_bits(p.data[(size_t)ia].data() + (size_t)n * (size_t)p.row_bytes(ia), 6, g,
+                                   (uint32_t)(24 + rnd() % 17));
+        } else if (ia >= 0) {
+            for (auto& x : p.data[(size_t)ia]) x = (uint8_t)(int8_t)((int)(rnd() % 255) - 127);
+        }
+        for (int64_t n = 0; n < rows; ++n)
+            for (int64_t g = 0; g < nkb; ++g)
+                rad_store_f32(p.data[(size_t)is].data(), RAD_BF16, n * nkb + g,
+                              std::ldexp(1.0f + (float)(rnd() % 64) / 64.0f, -9 - (int)(rnd() % 4)));
+        return p;
+    };
+    const char* aux_role = kind == 4 ? "grid" : kind == 3 ? "table" : "zero";
+
+    /* Two expert weight sets, alternating over the experts, so an expert-index slip shows. */
+    Planes pA = make_plain(N2, 0x1234ABCDull + (uint64_t)(kind * 97 + B * 13 + M)),
+           pB = make_plain(N2, 0x9876FEDCull + (uint64_t)(kind * 193 + B * 29 + K));
+    std::vector<RadParam> lp = { PI("N", N2), PI("K", K), PI("group", 128), PS("dtype", "i8a8h") };
+    std::vector<uint8_t> wq0, wsc0, wq1, wsc1;
+    RadLayout lw{}, ls{};
+    int rw0 = stored(rg, lp, 2, pA, { "codes", aux_role }, &wq0, &lw);
+    int rs0 = stored(rg, lp, 3, pA, { "scale" }, &wsc0, &ls);
+    int rw1 = stored(rg, lp, 2, pB, { "codes", aux_role }, &wq1, &lw);
+    int rs1 = stored(rg, lp, 3, pB, { "scale" }, &wsc1, &ls);
+    if (rw0 != RAD_OK || rs0 != RAD_OK || rw1 != RAD_OK || rs1 != RAD_OK) {
+        ok((std::string(nm) + ": relayout").c_str(), false,
+           "rc " + std::to_string(rw0) + "/" + std::to_string(rs0) + "/" + std::to_string(rw1) + "/" + std::to_string(rs1));
+        return;
+    }
+    if (kind >= 2 && kind <= 4) {
+        /* The arch declares the fused op with N the weight table's rows (2N, the same N as the
+         * pair's gate_up op): the layout hook describes the one stored weight from the op's
+         * geometry, so it must accept those dims and name the form the pair's claim stored, and
+         * refuse a bare gated width. (Digest 17.12 card run defect 2.) Run for every plain form
+         * (zero, table, grid), and compare the fused row's tag with the PAIR's own tag through
+         * moe_gemm_iqr, not with the fused op's own relayout, which is trivially the same. */
+        std::vector<RadParam> lpg = { PI("N", N2), PI("K", K), PI("group", 128), PS("dtype", "i8a8h") };
+        std::vector<RadParam> lpw = { PI("N", N), PI("K", K), PI("group", 128), PS("dtype", "i8a8h") };
+        std::vector<uint8_t> tb, tw, tpair; RadLayout lg{}, lwrong{}, lpair{};
+        const int rcg = stored(rg, lpg, 2, pA, { "codes", aux_role }, &tb, &lg);
+        const int rcw = stored(rg, lpw, 2, pA, { "codes", aux_role }, &tw, &lwrong);
+        const int rcp = stored(rgu, lp, 2, pA, { "codes", aux_role }, &tpair, &lpair);
+        const bool tagok = lg.tag && lpair.tag && std::strcmp(lg.tag, lpair.tag) == 0;
+        ok((std::string(nm) + ": layout at the declared op N").c_str(),
+           rcg == RAD_OK && rcp == RAD_OK && tagok && rcw == RAD_E_SHAPE,
+           "fused rc " + std::to_string(rcg) + ", pair rc " + std::to_string(rcp) + " at N=" +
+           std::to_string((long long)N2) + " (fused tag " + (lg.tag ? lg.tag : "(none)") +
+           ", pair tag " + (lpair.tag ? lpair.tag : "(none)") + ", relayout " + std::to_string(rw0) +
+           "), bare gated N=" + std::to_string((long long)N) + " rc " + std::to_string(rcw));
+    }
+    const size_t wb = (size_t)lw.bytes, sb = (size_t)ls.bytes;
+    std::vector<uint8_t> wq_all, wsc_all;
+    wq_all.reserve(wb * (size_t)ne);
+    wsc_all.reserve(sb * (size_t)ne);
+    for (int64_t e = 0; e < ne; ++e) {
+        const std::vector<uint8_t>& wa = (e & 1) ? wq1 : wq0;
+        const std::vector<uint8_t>& sa = (e & 1) ? wsc1 : wsc0;
+        wq_all.insert(wq_all.end(), wa.begin(), wa.end());
+        wsc_all.insert(wsc_all.end(), sa.begin(), sa.end());
+    }
+
+    /* The routing: flat = token * top_k + slot; expert = (flat * 37 + 11) mod ne, sorted by expert. */
+    auto route = [&](int64_t Mr, std::vector<int32_t>& so, std::vector<int32_t>& of) {
+        const int64_t Tr = Mr * tk;
+        std::vector<std::pair<int,int32_t>> rows;
+        rows.reserve((size_t)Tr);
+        for (int64_t f = 0; f < Tr; ++f)
+            rows.emplace_back((int)((f * 37 + 11) % ne), (int32_t)f);
+        std::sort(rows.begin(), rows.end());
+        so.assign((size_t)Tr, 0);
+        of.assign((size_t)ne + 1, 0);
+        int64_t k = 0;
+        for (int64_t e = 0; e <= ne; ++e) {
+            of[(size_t)e] = (int32_t)k;
+            while (k < Tr && rows[(size_t)k].first == (int)e) { so[(size_t)k] = rows[(size_t)k].second; ++k; }
+        }
+    };
+    std::vector<int32_t> sorted_m, off_m, sorted_rv, off_rv, sorted_sm, off_sm;
+    route(M, sorted_m, off_m);
+    sorted_rv = sorted_m; off_rv = off_m;
+    for (int64_t e = 0; e < ne; ++e)
+        std::reverse(sorted_rv.begin() + off_rv[(size_t)e], sorted_rv.begin() + off_rv[(size_t)e + 1]);
+    const int64_t Mr_sm = 8, Tr_sm = Mr_sm * tk;
+    const bool do_sm = M > Mr_sm;
+    if (do_sm) route(Mr_sm, sorted_sm, off_sm);
+
+    uint64_t za = 0xC0FFEE1234ull + (uint64_t)(kind * 211 + B * 7 + K + ne);
+    auto rnda = [&]() {
+        za += 0x9E3779B97F4A7C15ull;
+        uint64_t x = za;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+        return x ^ (x >> 31);
+    };
+    std::vector<int8_t> ha((size_t)(M * K));
+    for (auto& v : ha) v = (int8_t)((int)(rnda() % 255) - 127);
+    std::vector<float> has((size_t)(M * nkb));
+    for (auto& v : has) v = std::ldexp(1.0f + (float)(rnda() % 256) / 256.0f, -7);
+
+    void* d_a = dalloc(ha.size()), *d_as = dalloc(has.size() * 4);
+    void* d_w = dalloc(wb * (size_t)ne), *d_s = dalloc(sb * (size_t)ne);
+    void* d_sorted_m = dalloc((size_t)T0 * 4), *d_off_m = dalloc((size_t)(ne + 1) * 4);
+    void* d_sorted_rv = dalloc((size_t)T0 * 4), *d_off_rv = dalloc((size_t)(ne + 1) * 4);
+    void* d_sorted_sm = do_sm ? dalloc((size_t)Tr_sm * 4) : nullptr;
+    void* d_off_sm = do_sm ? dalloc((size_t)(ne + 1) * 4) : nullptr;
+    void* d_y = dalloc((size_t)T0 * (size_t)N2 * 2), *d_pyb = dalloc((size_t)T0 * (size_t)N * 2);
+    void* d_pq = dalloc((size_t)T0 * (size_t)N), *d_ps = dalloc((size_t)T0 * (size_t)ns * 4);
+    void* d_fq = dalloc((size_t)T0 * (size_t)N), *d_fs = dalloc((size_t)T0 * (size_t)ns * 4);
+    if (!d_a || !d_as || !d_w || !d_s || !d_sorted_m || !d_off_m || !d_sorted_rv || !d_off_rv ||
+        (do_sm && (!d_sorted_sm || !d_off_sm)) || !d_y || !d_pyb || !d_pq || !d_ps || !d_fq || !d_fs) {
+        ok((std::string(nm) + ": alloc").c_str(), false, "hipMalloc failed");
+        dfree_all();
+        return;
+    }
+    st_memcpy(d_a, ha.data(), ha.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_as, has.data(), has.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_w, wq_all.data(), wq_all.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_s, wsc_all.data(), wsc_all.size(), hipMemcpyHostToDevice);
+    st_memcpy(d_sorted_m, sorted_m.data(), sorted_m.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_off_m, off_m.data(), off_m.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_sorted_rv, sorted_rv.data(), sorted_rv.size() * 4, hipMemcpyHostToDevice);
+    st_memcpy(d_off_rv, off_rv.data(), off_rv.size() * 4, hipMemcpyHostToDevice);
+    if (do_sm) {
+        st_memcpy(d_sorted_sm, sorted_sm.data(), sorted_sm.size() * 4, hipMemcpyHostToDevice);
+        st_memcpy(d_off_sm, off_sm.data(), off_sm.size() * 4, hipMemcpyHostToDevice);
+    }
+
+    RadTensor tw = T((void*)d_w, lw.dtype, { ne, N2, K });
+    tw.stride[0] = (int64_t)wb; tw.stride[1] = K; tw.stride[2] = 1;
+    RadTensor ts = T((void*)d_s, ls.dtype, { ne, N2, nkb });
+    ts.stride[0] = (int64_t)sb; ts.stride[1] = nkb; ts.stride[2] = 1;
+
+    auto prep = [&](const RadKernelInfo* k, RadArgs& a, std::vector<RadTensor>& tv, std::vector<RadParam>& pv) -> int {
+        std::memset(&a, 0, sizeof(a));
+        a.t = tv.data(); a.n_t = (int)tv.size();
+        a.p = pv.data(); a.n_p = (int)pv.size();
+        a.world_size = 1;
+        if (k->scratch) {
+            const int64_t need = k->scratch(&a);
+            if (need < 0) return (int)need;
+            if (need > 0) {
+                a.scratch = dalloc((size_t)need);
+                a.scratch_bytes = need;
+                if (!a.scratch) return RAD_E_NOMEM;
+            }
+        }
+        return RAD_OK;
+    };
+    auto run = [&](const RadKernelInfo* k, RadArgs& a) -> int {
+        const int rc0 = k->launch(&a, (RadStream)nullptr);
+        if (rc0 != RAD_OK) return rc0;
+        return st_stream_sync(nullptr) == hipSuccess ? RAD_OK : RAD_E_STATE;
+    };
+    auto zero_out = [&](int64_t Tr) {
+        st_memset(d_y, 0, (size_t)Tr * (size_t)N2 * 2);
+        st_memset(d_pyb, 0, (size_t)Tr * (size_t)N * 2);
+        st_memset(d_pq, 0, (size_t)Tr * (size_t)N);
+        st_memset(d_ps, 0, (size_t)Tr * (size_t)ns * 4);
+        st_memset(d_fq, 0, (size_t)Tr * (size_t)N);
+        st_memset(d_fs, 0, (size_t)Tr * (size_t)ns * 4);
+    };
+
+    /* Main batch: the pair (moe_gemm_iqr parts 2 into the bf16 plane, then gated_had_quant_i8g) and
+     * the fused op on the same table. */
+    RadTensor ta_m = T((void*)d_a, RAD_I8, { M, K });
+    RadTensor tas_m = T((void*)d_as, RAD_F32, { M, nkb });
+    RadTensor ty_m = T((void*)d_y, RAD_BF16, { T0, N2 });
+    RadTensor tpq_m = T((void*)d_pq, RAD_I8, { T0, N });
+    RadTensor tps_m = T((void*)d_ps, RAD_F32, { T0, ns });
+    RadTensor tpyb_m = T((void*)d_pyb, RAD_BF16, { T0, N });
+    RadTensor tfq_m = T((void*)d_fq, RAD_I8, { T0, N });
+    RadTensor tfs_m = T((void*)d_fs, RAD_F32, { T0, ns });
+    RadTensor tso_m = T((void*)d_sorted_m, RAD_I32, { T0 });
+    RadTensor tof_m = T((void*)d_off_m, RAD_I32, { ne + 1 });
+    std::vector<RadTensor> v1 = { ta_m, tas_m, tw, ts, tso_m, tof_m, ty_m };
+    std::vector<RadTensor> v2 = { ty_m, tpq_m, tps_m, tpyb_m };
+    std::vector<RadTensor> vf = { ta_m, tas_m, tw, ts, tso_m, tof_m, tfq_m, tfs_m };
+    std::vector<RadParam> p1 = { PI("M", M), PI("N", N2), PI("K", K), PI("n_expert", ne), PI("top_k", tk),
+                                 PI("group", 128), PS("a_order", "token"), PS("dtype", "i8a8h"), PI("parts", 2) };
+    std::vector<RadParam> p2 = { PI("M", T0), PI("n", N), PI("group", 128), PS("dtype", "bf16"), PS("act", "silu") };
+    std::vector<RadParam> pf = { PI("M", M), PI("N", N2), PI("K", K), PI("n_expert", ne), PI("top_k", tk),
+                                 PI("group", 128), PS("a_order", "token"), PS("dtype", "i8a8h") };
+    RadArgs am1{}, am2{}, amf{};
+    const int e1 = prep(rgu, am1, v1, p1), e2 = prep(rgq, am2, v2, p2), ef = prep(rg, amf, vf, pf);
+    if (e1 || e2 || ef) {
+        ok((std::string(nm) + ": prepare").c_str(), false,
+           "rc " + std::to_string(e1) + "/" + std::to_string(e2) + "/" + std::to_string(ef));
+        dfree_all();
+        return;
+    }
+    zero_out(T0);
+    const int rc1 = run(rgu, am1);
+    const int rc2 = rc1 == RAD_OK ? run(rgq, am2) : rc1;
+    const int rcf = rc2 == RAD_OK ? run(rg, amf) : rc2;
+    if (rc1 != RAD_OK || rc2 != RAD_OK || rcf != RAD_OK) {
+        ok((std::string(nm) + ": pair and fused launch").c_str(), false,
+           "rc gate_up " + std::to_string(rc1) + ", quant " + std::to_string(rc2) + ", fused " + std::to_string(rcf));
+        dfree_all();
+        return;
+    }
+    std::vector<uint8_t> hpq_m((size_t)T0 * (size_t)N), hfq_m((size_t)T0 * (size_t)N);
+    std::vector<float> hps_m((size_t)T0 * (size_t)ns), hfs_m((size_t)T0 * (size_t)ns);
+    st_memcpy(hpq_m.data(), d_pq, hpq_m.size(), hipMemcpyDeviceToHost);
+    st_memcpy(hps_m.data(), d_ps, hps_m.size() * 4, hipMemcpyDeviceToHost);
+    st_memcpy(hfq_m.data(), d_fq, hfq_m.size(), hipMemcpyDeviceToHost);
+    st_memcpy(hfs_m.data(), d_fs, hfs_m.size() * 4, hipMemcpyDeviceToHost);
+    int64_t dq = 0, ds = 0, liveq = 0, lives = 0;
+    for (size_t i = 0; i < hpq_m.size(); ++i) { dq += hpq_m[i] != hfq_m[i]; liveq += hfq_m[i] != 0; }
+    for (size_t i = 0; i < hps_m.size(); ++i) {
+        ds += std::memcmp(&hps_m[i], &hfs_m[i], 4) != 0;
+        lives += hfs_m[i] != 0.0f;
+    }
+    ok((std::string(nm) + ": fused is byte-identical to the pair").c_str(),
+       dq == 0 && ds == 0 && liveq > 0 && lives > 0,
+       "codes differ " + std::to_string(dq) + ", scales differ " + std::to_string(ds) +
+       ", nonzero codes " + std::to_string(liveq) + ", nonzero scales " + std::to_string(lives));
+
+    /* Determinism: the same launch again into zeroed outputs. */
+    zero_out(T0);
+    const int rcf2 = run(rg, amf);
+    std::vector<uint8_t> hfq2(hfq_m.size());
+    std::vector<float> hfs2(hfs_m.size());
+    if (rcf2 == RAD_OK) {
+        st_memcpy(hfq2.data(), d_fq, hfq2.size(), hipMemcpyDeviceToHost);
+        st_memcpy(hfs2.data(), d_fs, hfs2.size() * 4, hipMemcpyDeviceToHost);
+    }
+    int64_t ddq = 0, dds = 0;
+    for (size_t i = 0; i < hfq2.size(); ++i) ddq += hfq2[i] != hfq_m[i];
+    for (size_t i = 0; i < hfs2.size(); ++i) dds += std::memcmp(&hfs2[i], &hfs_m[i], 4) != 0;
+    ok((std::string(nm) + ": a repeat run is identical").c_str(), rcf2 == RAD_OK && ddq == 0 && dds == 0,
+       "rc " + std::to_string(rcf2) + ", codes " + std::to_string(ddq) + ", scales " + std::to_string(dds));
+
+    /* A second batch: the same (token, expert) rows in another order (each expert's run reversed),
+     * and in a smaller batch (8 tokens) inside the larger one. Each is compared with the pair and
+     * with the main batch's row bytes for the same flat (token * top_k + slot). */
+    auto run_second = [&](int64_t Mr, int64_t Tr, RadTensor& tso, RadTensor& tof,
+                          std::vector<uint8_t>& q1, std::vector<float>& s1,
+                          std::vector<uint8_t>& qf, std::vector<float>& sf,
+                          int& ra, int& rb, int& rc) {
+        zero_out(Tr);
+        RadTensor ta_r = T((void*)d_a, RAD_I8, { Mr, K });
+        RadTensor tas_r = T((void*)d_as, RAD_F32, { Mr, nkb });
+        RadTensor ty_r = T((void*)d_y, RAD_BF16, { Tr, N2 });
+        RadTensor tpq_r = T((void*)d_pq, RAD_I8, { Tr, N });
+        RadTensor tps_r = T((void*)d_ps, RAD_F32, { Tr, ns });
+        RadTensor tpyb_r = T((void*)d_pyb, RAD_BF16, { Tr, N });
+        RadTensor tfq_r = T((void*)d_fq, RAD_I8, { Tr, N });
+        RadTensor tfs_r = T((void*)d_fs, RAD_F32, { Tr, ns });
+        std::vector<RadTensor> u1 = { ta_r, tas_r, tw, ts, tso, tof, ty_r };
+        std::vector<RadTensor> u2 = { ty_r, tpq_r, tps_r, tpyb_r };
+        std::vector<RadTensor> uf = { ta_r, tas_r, tw, ts, tso, tof, tfq_r, tfs_r };
+        std::vector<RadParam> qp1 = { PI("M", Mr), PI("N", N2), PI("K", K), PI("n_expert", ne), PI("top_k", tk),
+                                      PI("group", 128), PS("a_order", "token"), PS("dtype", "i8a8h"), PI("parts", 2) };
+        std::vector<RadParam> qp2 = { PI("M", Tr), PI("n", N), PI("group", 128), PS("dtype", "bf16"), PS("act", "silu") };
+        std::vector<RadParam> qpf = { PI("M", Mr), PI("N", N2), PI("K", K), PI("n_expert", ne), PI("top_k", tk),
+                                      PI("group", 128), PS("a_order", "token"), PS("dtype", "i8a8h") };
+        RadArgs aa{}, ab{}, ac{};
+        int e = prep(rgu, aa, u1, qp1);
+        if (!e) e = prep(rgq, ab, u2, qp2);
+        if (!e) e = prep(rg, ac, uf, qpf);
+        ra = e ? e : run(rgu, aa);
+        rb = ra == RAD_OK ? run(rgq, ab) : ra;
+        rc = run(rg, ac);
+        if (ra != RAD_OK || rb != RAD_OK || rc != RAD_OK) return;
+        q1.assign((size_t)Tr * (size_t)N, 0); s1.assign((size_t)Tr * (size_t)ns, 0.0f);
+        qf.assign((size_t)Tr * (size_t)N, 0); sf.assign((size_t)Tr * (size_t)ns, 0.0f);
+        st_memcpy(q1.data(), d_pq, q1.size(), hipMemcpyDeviceToHost);
+        st_memcpy(s1.data(), d_ps, s1.size() * 4, hipMemcpyDeviceToHost);
+        st_memcpy(qf.data(), d_fq, qf.size(), hipMemcpyDeviceToHost);
+        st_memcpy(sf.data(), d_fs, sf.size() * 4, hipMemcpyDeviceToHost);
+    };
+    auto row_diff = [&](const std::vector<int32_t>& soA, const std::vector<int32_t>& soB, int64_t flats,
+                        const std::vector<uint8_t>& qA, const std::vector<float>& sA,
+                        const std::vector<uint8_t>& qB, const std::vector<float>& sB,
+                        int64_t& o_dq, int64_t& o_ds) {
+        std::vector<int64_t> pA((size_t)T0, -1), pB((size_t)T0, -1);
+        for (size_t i = 0; i < soA.size(); ++i) pA[(size_t)soA[i]] = (int64_t)i;
+        for (size_t i = 0; i < soB.size(); ++i) pB[(size_t)soB[i]] = (int64_t)i;
+        o_dq = 0; o_ds = 0;
+        for (int64_t f = 0; f < flats; ++f) {
+            const int64_t ga = pA[(size_t)f], gb = pB[(size_t)f];
+            if (ga < 0 || gb < 0) { ++o_dq; continue; }
+            for (int64_t j = 0; j < N; ++j) o_dq += qA[(size_t)(ga * N + j)] != qB[(size_t)(gb * N + j)];
+            for (int64_t j = 0; j < ns; ++j)
+                o_ds += std::memcmp(&sA[(size_t)(ga * ns + j)], &sB[(size_t)(gb * ns + j)], 4) != 0;
+        }
+    };
+
+    RadTensor tso_rv = T((void*)d_sorted_rv, RAD_I32, { T0 });
+    RadTensor tof_rv = T((void*)d_off_rv, RAD_I32, { ne + 1 });
+    std::vector<uint8_t> hpq_rv, hfq_rv;
+    std::vector<float> hps_rv, hfs_rv;
+    int ra = RAD_OK, rb = RAD_OK, rc = RAD_OK;
+    run_second(M, T0, tso_rv, tof_rv, hpq_rv, hps_rv, hfq_rv, hfs_rv, ra, rb, rc);
+    int64_t rq = 0, rs = 0, bq = 0, bs = 0;
+    if (ra == RAD_OK && rb == RAD_OK && rc == RAD_OK) {
+        for (size_t i = 0; i < hpq_rv.size(); ++i) rq += hpq_rv[i] != hfq_rv[i];
+        for (size_t i = 0; i < hps_rv.size(); ++i) rs += std::memcmp(&hps_rv[i], &hfs_rv[i], 4) != 0;
+        row_diff(sorted_m, sorted_rv, T0, hfq_m, hfs_m, hfq_rv, hfs_rv, bq, bs);
+    }
+    ok((std::string(nm) + ": rule B, the rows in reversed order").c_str(),
+       ra == RAD_OK && rb == RAD_OK && rc == RAD_OK && rq == 0 && rs == 0 && bq == 0 && bs == 0,
+       "rc " + std::to_string(ra) + "/" + std::to_string(rb) + "/" + std::to_string(rc) +
+       ", pair-vs-fused codes " + std::to_string(rq) + " scales " + std::to_string(rs) +
+       ", row bytes vs main codes " + std::to_string(bq) + " scales " + std::to_string(bs));
+    if (do_sm) {
+        RadTensor tso_sm = T((void*)d_sorted_sm, RAD_I32, { Tr_sm });
+        RadTensor tof_sm = T((void*)d_off_sm, RAD_I32, { ne + 1 });
+        std::vector<uint8_t> hpq_sm, hfq_sm;
+        std::vector<float> hps_sm, hfs_sm;
+        ra = rb = rc = RAD_OK;
+        run_second(Mr_sm, Tr_sm, tso_sm, tof_sm, hpq_sm, hps_sm, hfq_sm, hfs_sm, ra, rb, rc);
+        int64_t sq = 0, ss = 0, tq = 0, tsd = 0;
+        if (ra == RAD_OK && rb == RAD_OK && rc == RAD_OK) {
+            for (size_t i = 0; i < hpq_sm.size(); ++i) sq += hpq_sm[i] != hfq_sm[i];
+            for (size_t i = 0; i < hps_sm.size(); ++i) ss += std::memcmp(&hps_sm[i], &hfs_sm[i], 4) != 0;
+            row_diff(sorted_m, sorted_sm, Tr_sm, hfq_m, hfs_m, hfq_sm, hfs_sm, tq, tsd);
+        }
+        ok((std::string(nm) + ": rule B, 8 tokens vs " + std::to_string((long long)M)).c_str(),
+           ra == RAD_OK && rb == RAD_OK && rc == RAD_OK && sq == 0 && ss == 0 && tq == 0 && tsd == 0,
+           "rc " + std::to_string(ra) + "/" + std::to_string(rb) + "/" + std::to_string(rc) +
+           ", pair-vs-fused codes " + std::to_string(sq) + " scales " + std::to_string(ss) +
+           ", row bytes vs main codes " + std::to_string(tq) + " scales " + std::to_string(tsd));
+    }
+
+    /* Item 7: a computed-trellis table is refused by the fused op while the pair still runs on it. */
+    {
+        const int64_t Nt = 256, Kt = 512, net = 2, tkt = 8, Mt = 8, Nt2 = 2 * Nt, Tt = Mt * tkt;
+        Planes pt;
+        uint64_t zt = 0x7E11F00Dull;
+        auto rnd = [&]() {
+            zt += 0x9E3779B97F4A7C15ull;
+            uint64_t x = zt;
+            x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+            x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+            return x ^ (x >> 31);
+        };
+        rad_enc_clear(&pt.enc);
+        rad_enc_copy_str(pt.enc.scheme, "trellis");
+        rad_enc_add_plane(&pt.enc, "codes", RAD_U4, 1, 1);
+        rad_enc_add_plane(&pt.enc, "scale", RAD_F32, 1, 0);
+        const int tti = rad_enc_add_table(&pt.enc, "trellis", RAD_I8, (int64_t)1 << 16, 1);
+        pt.enc.plane[tti].block[0] = 256;
+        pt.enc.plane[tti].block[1] = 0;
+        rad_enc_add_table(&pt.enc, "trellis.mad", RAD_U32, 2, 1);
+        rad_enc_add_plane(&pt.enc, "scale.col", RAD_F32, 0, 128);
+        rad_enc_copy_str(pt.enc.transform, "fwht128");
+        pt.size(Nt2, Kt);
+        for (auto& x : pt.data[(size_t)pt.find("codes")]) x = (uint8_t)rnd();
+        const uint32_t A = (uint32_t)(rnd() & 0xFFFFFFu) | 1u, Bc = (uint32_t)rnd();
+        uint32_t* ab = (uint32_t*)pt.data[(size_t)pt.find("trellis.mad")].data();
+        ab[0] = A; ab[1] = Bc;
+        const int itr = pt.find("trellis");
+        for (uint32_t st = 0; st < (1u << 16); ++st) {
+            const uint32_t h = ((st & 0xFFFFFFu) * A + Bc) & 0x3F3F3F3Fu;
+            pt.data[(size_t)itr][st] = (uint8_t)(int8_t)((int)((h & 0xFFu) + ((h >> 8) & 0xFFu) +
+                                                                  ((h >> 16) & 0xFFu) + (h >> 24)) - 126);
+        }
+        for (int64_t n = 0; n < Nt2; ++n)
+            ((float*)pt.data[(size_t)pt.find("scale")].data())[n] = std::ldexp(1.0f + (float)(rnd() % 64) / 64.0f, -9 - (int)(rnd() % 4));
+        for (int64_t g = 0; g < Kt / 128; ++g)
+            ((float*)pt.data[(size_t)pt.find("scale.col")].data())[g] = std::ldexp(1.0f, (int)(rnd() % 4) - 1);
+        std::vector<RadParam> lpt = { PI("N", Nt2), PI("K", Kt), PI("group", 128), PS("dtype", "i8a8h") };
+        std::vector<uint8_t> twq, twsc; RadLayout tlw{}, tls{};
+        const int t1 = stored(rg, lpt, 2, pt, { "codes", "trellis", "trellis.mad" }, &twq, &tlw);
+        const int t2 = stored(rg, lpt, 3, pt, { "scale", "scale.col" }, &twsc, &tls);
+        if (t1 != RAD_OK || t2 != RAD_OK) {
+            ok((std::string(nm) + ": trellis relayout").c_str(), false, "rc " + std::to_string(t1) + "/" + std::to_string(t2));
+        } else {
+            std::vector<uint8_t> twa, tsa;
+            for (int64_t e = 0; e < net; ++e) { twa.insert(twa.end(), twq.begin(), twq.end()); tsa.insert(tsa.end(), twsc.begin(), twsc.end()); }
+            std::vector<int32_t> sot, oft;
+            {
+                std::vector<std::pair<int,int32_t>> rows;
+                for (int64_t f = 0; f < Tt; ++f) rows.emplace_back((int)((f * 37 + 11) % net), (int32_t)f);
+                std::sort(rows.begin(), rows.end());
+                sot.resize((size_t)Tt); oft.assign((size_t)net + 1, 0);
+                int64_t k = 0;
+                for (int64_t e = 0; e <= net; ++e) {
+                    oft[(size_t)e] = (int32_t)k;
+                    while (k < Tt && rows[(size_t)k].first == (int)e) { sot[(size_t)k] = rows[(size_t)k].second; ++k; }
+                }
+            }
+            void* d_tw = dalloc(twa.size()); void* d_ts = dalloc(tsa.size());
+            void* d_ta = dalloc((size_t)(Mt * Kt)); void* d_tas = dalloc((size_t)(Mt * (Kt / 128)) * 4);
+            void* d_tso = dalloc((size_t)Tt * 4); void* d_tof = dalloc((size_t)(net + 1) * 4);
+            void* d_ty = dalloc((size_t)Tt * (size_t)Nt2 * 2);
+            void* d_tfq = dalloc((size_t)Tt * (size_t)Nt); void* d_tfs = dalloc((size_t)Tt * (size_t)(Nt / 128) * 4);
+            std::vector<int8_t> tha((size_t)(Mt * Kt));
+            for (auto& x : tha) x = (int8_t)((int)(rnd() % 255) - 127);
+            std::vector<float> thas((size_t)(Mt * (Kt / 128)), 0.01f);
+            if (d_tw && d_ts && d_ta && d_tas && d_tso && d_tof && d_ty && d_tfq && d_tfs) {
+                st_memcpy(d_ta, tha.data(), tha.size(), hipMemcpyHostToDevice);
+                st_memcpy(d_tas, thas.data(), thas.size() * 4, hipMemcpyHostToDevice);
+                st_memcpy(d_tw, twa.data(), twa.size(), hipMemcpyHostToDevice);
+                st_memcpy(d_ts, tsa.data(), tsa.size(), hipMemcpyHostToDevice);
+                st_memcpy(d_tso, sot.data(), sot.size() * 4, hipMemcpyHostToDevice);
+                st_memcpy(d_tof, oft.data(), oft.size() * 4, hipMemcpyHostToDevice);
+                RadTensor ttw = T(d_tw, tlw.dtype, { net, Nt2, Kt });
+                ttw.stride[0] = (int64_t)tlw.bytes; ttw.stride[1] = Kt; ttw.stride[2] = 1;
+                RadTensor tts = T(d_ts, tls.dtype, { net, Nt2, Kt / 128 });
+                tts.stride[0] = (int64_t)tls.bytes; tts.stride[1] = Kt / 128; tts.stride[2] = 1;
+                RadTensor tta = T(d_ta, RAD_I8, { Mt, Kt }), ttas = T(d_tas, RAD_F32, { Mt, Kt / 128 });
+                RadTensor ttso = T(d_tso, RAD_I32, { Tt }), ttof = T(d_tof, RAD_I32, { net + 1 });
+                RadTensor tty = T(d_ty, RAD_BF16, { Tt, Nt2 }), ttfq = T(d_tfq, RAD_I8, { Tt, Nt });
+                RadTensor ttfs = T(d_tfs, RAD_F32, { Tt, Nt / 128 });
+                std::vector<RadTensor> zf = { tta, ttas, ttw, tts, ttso, ttof, ttfq, ttfs };
+                std::vector<RadParam> zpf = { PI("M", Mt), PI("N", Nt2), PI("K", Kt), PI("n_expert", net),
+                                              PI("top_k", tkt), PI("group", 128), PS("a_order", "token"), PS("dtype", "i8a8h") };
+                RadArgs zaf{}; prep(rg, zaf, zf, zpf);
+                const int rcfz = run(rg, zaf);
+                std::vector<RadTensor> zp = { tta, ttas, ttw, tts, ttso, ttof, tty };
+                std::vector<RadParam> zpp = { PI("M", Mt), PI("N", Nt2), PI("K", Kt), PI("n_expert", net),
+                                              PI("top_k", tkt), PI("group", 128), PS("a_order", "token"),
+                                              PS("dtype", "i8a8h"), PI("parts", 2) };
+                RadArgs zap{}; prep(rgu, zap, zp, zpp);
+                const int rcp = run(rgu, zap);
+                std::vector<uint16_t> hty((size_t)Tt * (size_t)Nt2);
+                if (rcp == RAD_OK) st_memcpy(hty.data(), d_ty, hty.size() * 2, hipMemcpyDeviceToHost);
+                int64_t ynz = 0;
+                for (uint16_t x : hty) ynz += x != 0;
+                ok((std::string(nm) + ": item 7, fused refuses a trellis table").c_str(),
+                   rcfz == RAD_E_UNSUPPORTED, "rc " + std::to_string(rcfz));
+                ok((std::string(nm) + ": item 7, the pair still runs on that trellis table").c_str(),
+                   rcp == RAD_OK && ynz > 0, "rc " + std::to_string(rcp) + ", nonzero y " + std::to_string(ynz));
+            } else {
+                ok((std::string(nm) + ": item 7 trellis alloc").c_str(), false, "hipMalloc failed");
+            }
+        }
+    }
+
+    if (time_it) {
+        const int iters = 24;
+        const double t_gu = st_time_us([&](int) { (void)rgu->launch(&am1, (RadStream)nullptr); }, iters, nullptr);
+        const double t_gq = st_time_us([&](int) { (void)rgq->launch(&am2, (RadStream)nullptr); }, iters, nullptr);
+        const double t_p  = st_time_us([&](int) { (void)rgu->launch(&am1, (RadStream)nullptr);
+                                                  (void)rgq->launch(&am2, (RadStream)nullptr); }, iters, nullptr);
+        const double t_f  = st_time_us([&](int) { (void)rg->launch(&amf, (RadStream)nullptr); }, iters, nullptr);
+        const double save = t_p - t_f;
+        std::printf("  moe_gemm_iqr_gq timing %s: pair %.1f us (gate_up %.1f + gated_quant %.1f), fused %.1f us a call; "
+                    "before/after %+.1f us (%+.1f %%) = %.2f %% of a 55.8 ms c32 step\n",
+                    nm, t_p, t_gu, t_gq, t_f, t_f - t_p, 100.0 * (t_f - t_p) / (t_p > 0 ? t_p : 1.0),
+                    100.0 * (save > 0 ? save : 0.0) / 55800.0);
+    }
     dfree_all();
 }
 
@@ -43296,6 +43889,17 @@ static void device_phase(const Plugin& pl) {
          * chunk (K 512 over the tile's 256). */
         moe_iqr_case(pl, 2, 16, 40, 256, 256);
         moe_iqr_case(pl, 2, 16, 32, 256, 512);
+        /* The fused gate_up + gated quantiser over IQR experts (digest 17.12. items 5 + 7): plain
+         * forms against the pair, rule B, the trellis refusal, and the pair-vs-fused time at
+         * Qwen4-35B-A3B's widths (hidden 2048, 512-wide experts, top-8). */
+        if (sel("moe_gemm_iqr_gq") || sel("moe_gemm_iqr")) {
+            moe_iqr_gq_case(pl, 3, 4, 0, 32, 512, 2048, 8, 8, true);     /* c32 TP4: 256 rows, runs ~32 */
+            moe_iqr_gq_case(pl, 3, 4, 0, 32, 512, 2048, 64, 8, true);    /* c32 TP4: 64 experts, 4 rows each */
+            moe_iqr_gq_case(pl, 3, 4, 0, 8, 512, 2048, 256, 8, true);    /* TP1 c8: 64 rows, 256 experts */
+            moe_iqr_gq_case(pl, 3, 4, 0, 11, 256, 512, 4, 8, false);     /* ragged: 88 rows, runs 22 */
+            moe_iqr_gq_case(pl, 4, 8, 4, 16, 512, 512, 16, 8, false);    /* grid B=8 V=4 */
+            moe_iqr_gq_case(pl, 2, 6, 0, 8, 256, 512, 8, 8, false);      /* zero B=6 */
+        }
         /* The bias GEMM: three shapes on the 128 x 128 kernel (ragged N with an unaligned pitch;
          * an aligned ragged N with a K tail; K below one tile) and one on the 64 x 64 kernel. */
         bias_gemm_numeric(pl, 1100, 1001, 200, 1, true, false);
